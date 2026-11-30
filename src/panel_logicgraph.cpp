@@ -14,6 +14,7 @@
 #include <memory>
 #include <cmath>
 #include <cstring>
+#include <cctype>
 #include <algorithm>
 #include <filesystem>
 
@@ -79,6 +80,11 @@ namespace
             case kScriptNodeType::SetLinearVelocity:
             case kScriptNodeType::SetAngularVelocity:
             case kScriptNodeType::SetPhysicsGravity:
+            case kScriptNodeType::PlayCinematic:
+            case kScriptNodeType::PauseCinematic:
+            case kScriptNodeType::StopCinematic:
+            case kScriptNodeType::SetCinematicTime:
+            case kScriptNodeType::SetCinematicSpeed:
             case kScriptNodeType::MoveCharacter:   return NodeCategory::Action;
             case kScriptNodeType::GetSelf:
             case kScriptNodeType::GetPosition:
@@ -103,6 +109,9 @@ namespace
             case kScriptNodeType::GetPhysicsPosition:
             case kScriptNodeType::GetPhysicsGravity:
             case kScriptNodeType::GetTag:
+            case kScriptNodeType::GetCinematicTime:
+            case kScriptNodeType::IsCinematicPlaying:
+            case kScriptNodeType::GetCinematicSpeed:
             case kScriptNodeType::IsPhysicsActive: return NodeCategory::Getter;
             case kScriptNodeType::LiteralFloat:
             case kScriptNodeType::LiteralBool:
@@ -137,6 +146,7 @@ namespace
             case kScriptPinType::String: return IM_COL32(206, 156, 96, 255);
             case kScriptPinType::Vec3:   return IM_COL32(150, 150, 232, 255);
             case kScriptPinType::Object: return IM_COL32(224, 200, 120, 255);
+            case kScriptPinType::Cinematic: return IM_COL32(226, 124, 200, 255);
             default:                     return IM_COL32(200, 200, 200, 255);
         }
     }
@@ -170,6 +180,41 @@ namespace
         for (auto &p : n->outputs)
             if (p.id == pinId) { if (isOutput) *isOutput = true; return &p; }
         return nullptr;
+    }
+
+    /**
+     * @brief Normalises an asset path for storage in a cinematic field.
+     *
+     * Project assets are stored project-relative (e.g. "Assets/Foo.cinematic")
+     * so the generated playCinematic() call works from the project root; paths
+     * outside the project keep their absolute form.
+     *
+     * @param manager   Editor manager (project root). May be null.
+     * @param assetPath Path reported by the project asset registry.
+     * @return The path to store in the field (never opens a file dialog).
+     */
+    std::string cinematicAssetPath(Manager *manager, const std::string &assetPath)
+    {
+        if (assetPath.empty())
+            return std::string();
+        fs::path p(assetPath);
+        if (p.is_absolute() && manager)
+        {
+            std::error_code ec;
+            fs::path rel = fs::relative(p, manager->projectPath, ec);
+            std::string relStr = rel.generic_string();
+            if (!ec && !relStr.empty() && relStr.rfind("..", 0) != 0)
+                return relStr;
+        }
+        return p.generic_string();
+    }
+
+    /** @brief Lower-cases an ASCII string for case-insensitive list filtering. */
+    std::string lowerAscii(std::string s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        return s;
     }
 }
 
@@ -531,7 +576,7 @@ void PanelLogicGraph::drawVariablesPanel()
 {
     static const char *varTypeNames[] = {
         "int", "float", "bool", "vector3", "string",
-        "object", "animator", "audio source", "material",
+        "object", "animator", "audio source", "material", "cinematic",
     };
 
     ImGui::BeginChild("##scriptvars", ImVec2(variablesPanelWidth, 0.0f), true);
@@ -656,6 +701,28 @@ void PanelLogicGraph::drawVariablesPanel()
                         if (ImGui::DragFloat3("##def", v.defVec, 0.05f))
                             graph.dirty = true;
                         break;
+                    case kScriptVarType::Cinematic:
+                    {
+                        // Asset reference: the default value is the path of a
+                        // .cinematic document, picked from the project assets.
+                        std::string label = v.defStr.empty()
+                                                ? std::string("(select .cinematic)")
+                                                : fs::path(v.defStr).filename().string();
+                        ImGui::SetNextItemWidth(-FLT_MIN);
+                        if (ImGui::Button((label + "##def").c_str(), ImVec2(-FLT_MIN, 0.0f)))
+                        {
+                            cinematicPickerTarget   = CinematicPickerTarget::VariableDefault;
+                            cinematicPickerVarName  = v.name;
+                            cinematicPickerSelected = v.defStr;
+                            cinematicPickerSearch[0] = '\0';
+                            cinematicPickerRequest  = true;
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", v.defStr.empty()
+                                                        ? "Pick a .cinematic asset from the project"
+                                                        : v.defStr.c_str());
+                        break;
+                    }
                     default:
                         ImGui::TextDisabled("null");
                         break;
@@ -826,6 +893,27 @@ void PanelLogicGraph::drawNode(ImDrawList *dl, kScriptGraphNode &node, ImVec2 or
                     p.defStr = buf;
                     graph.dirty = true;
                 }
+            }
+            else if (p.type == kScriptPinType::Cinematic)
+            {
+                // Unconnected cinematic input: pick the .cinematic asset from
+                // the project via the shared modal.
+                std::string label = p.defStr.empty()
+                                        ? std::string("(pick)##d")
+                                        : fs::path(p.defStr).filename().string() + "##d";
+                if (ImGui::Button(label.c_str(), ImVec2(78.0f * z, 0.0f)))
+                {
+                    cinematicPickerTarget   = CinematicPickerTarget::NodePin;
+                    cinematicPickerNodeId   = node.id;
+                    cinematicPickerPinId    = p.id;
+                    cinematicPickerSelected = p.defStr;
+                    cinematicPickerSearch[0] = '\0';
+                    cinematicPickerRequest  = true;
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", p.defStr.empty()
+                                                ? "Pick a .cinematic asset from the project"
+                                                : p.defStr.c_str());
             }
             ImGui::PopID();
         }
@@ -1271,6 +1359,16 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
         {"Get Float", kScriptNodeType::GetAnimatorFloat},
         {"Get Integer", kScriptNodeType::GetAnimatorInt},
     };
+    static const Entry cinematic[] = {
+        {"Play Cinematic", kScriptNodeType::PlayCinematic},
+        {"Pause Cinematic", kScriptNodeType::PauseCinematic},
+        {"Stop Cinematic", kScriptNodeType::StopCinematic},
+        {"Set Cinematic Time", kScriptNodeType::SetCinematicTime},
+        {"Get Cinematic Time", kScriptNodeType::GetCinematicTime},
+        {"Is Cinematic Playing", kScriptNodeType::IsCinematicPlaying},
+        {"Set Cinematic Speed", kScriptNodeType::SetCinematicSpeed},
+        {"Get Cinematic Speed", kScriptNodeType::GetCinematicSpeed},
+    };
     static const Entry physics[] = {
         {"Get Physics Object", kScriptNodeType::GetPhysicsObject},
         {"Apply Force", kScriptNodeType::ApplyForce},
@@ -1337,6 +1435,7 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
     submenu("Input",    input,   IM_ARRAYSIZE(input));
     submenu("Audio",    audio,   IM_ARRAYSIZE(audio));
     submenu("Animation", animation, IM_ARRAYSIZE(animation));
+    submenu("Cinematic", cinematic, IM_ARRAYSIZE(cinematic));
     submenu("Physics",  physics, IM_ARRAYSIZE(physics));
     submenu("Values",   values,  IM_ARRAYSIZE(values));
     submenu("Math/Logic", math,  IM_ARRAYSIZE(math));
@@ -1728,6 +1827,124 @@ void PanelLogicGraph::syncVariableNodePins()
 }
 
 // ---------------------------------------------------------------------------
+// Cinematic asset picker
+// ---------------------------------------------------------------------------
+
+void PanelLogicGraph::drawCinematicPicker()
+{
+    // Deferred open: the request comes from variable/pin widgets that live
+    // under PushID scopes, while this modal is drawn at the window root.
+    if (cinematicPickerRequest)
+    {
+        ImGui::OpenPopup("Select Cinematic##logicinepick");
+        cinematicPickerRequest = false;
+    }
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420, 460), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Select Cinematic##logicinepick", nullptr))
+        return;
+
+    if (ImGui::IsWindowAppearing())
+        ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint("##logicinefilter", "Search...",
+                             cinematicPickerSearch, sizeof(cinematicPickerSearch));
+    const std::string filter = lowerAscii(cinematicPickerSearch);
+
+    // Project .cinematic assets, as stored value + display label.
+    std::vector<std::pair<std::string, std::string>> items;
+    if (manager)
+    {
+        for (const auto &kv : manager->fileMap)
+        {
+            if (kv.second.type != "cinematic")
+                continue;
+            std::string value = cinematicAssetPath(manager, kv.second.path);
+            std::string label = fs::path(kv.second.path).filename().string();
+            if (!filter.empty() && lowerAscii(label).find(filter) == std::string::npos)
+                continue;
+            items.emplace_back(value, label);
+        }
+    }
+    std::sort(items.begin(), items.end(),
+              [](const auto &a, const auto &b) { return a.second < b.second; });
+
+    auto applySelection = [&](const std::string &value)
+    {
+        if (cinematicPickerTarget == CinematicPickerTarget::VariableDefault)
+        {
+            for (auto &v : graph.variables)
+            {
+                if (v.name != cinematicPickerVarName)
+                    continue;
+                v.defStr    = value;
+                graph.dirty = true;
+                break;
+            }
+        }
+        else if (cinematicPickerTarget == CinematicPickerTarget::NodePin)
+        {
+            if (kScriptGraphNode *n = graph.findNode(cinematicPickerNodeId))
+            {
+                for (auto &pin : n->inputs)
+                {
+                    if (pin.id != cinematicPickerPinId)
+                        continue;
+                    pin.defStr  = value;
+                    graph.dirty = true;
+                    break;
+                }
+            }
+        }
+        cinematicPickerTarget = CinematicPickerTarget::None;
+    };
+
+    bool  doApply = false;
+    float footer  = ImGui::GetFrameHeightWithSpacing() +
+                    ImGui::GetStyle().WindowPadding.y;
+
+    ImGui::BeginChild("##logicineList", ImVec2(0, -footer), true);
+    if (ImGui::Selectable("(None)", cinematicPickerSelected.empty()))
+        cinematicPickerSelected.clear();
+    if (ImGui::IsItemHovered() &&
+        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        doApply = true;
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        ImGui::PushID((int)i);
+        const bool sel = (items[i].first == cinematicPickerSelected);
+        if (ImGui::Selectable(items[i].second.c_str(), sel))
+            cinematicPickerSelected = items[i].first;
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("%s", items[i].first.c_str());
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                doApply = true;
+        }
+        ImGui::PopID();
+    }
+    if (items.empty())
+        ImGui::TextDisabled(manager ? "No .cinematic assets in the project"
+                                    : "No project open");
+    ImGui::EndChild();
+
+    if (ImGui::Button("Select", ImVec2(120, 0)))
+        doApply = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120, 0)))
+        ImGui::CloseCurrentPopup();
+
+    if (doApply)
+    {
+        applySelection(cinematicPickerSelected);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// ---------------------------------------------------------------------------
 // Panel entry point
 // ---------------------------------------------------------------------------
 
@@ -1760,6 +1977,7 @@ void PanelLogicGraph::draw(bool &isOpened)
     syncVariableNodePins();
     drawVariablesSplitter();
     drawCanvas();
+    drawCinematicPicker();
 
     // Record any settled graph edit as an undo step (shared with the editor's
     // Ctrl+Z / Ctrl+Y history).

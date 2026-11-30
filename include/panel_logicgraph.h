@@ -159,6 +159,16 @@ private:
     void drawAddNodeMenu(ImVec2 canvasSpawnPos);
 
     /**
+     * @brief Draws the shared cinematic asset picker modal.
+     *
+     * Opened by the variable Default cell and by an unconnected Cinematic pin.
+     * The modal lists the project's .cinematic assets so the editor never falls
+     * back to an OS file dialog. Drawn at the window root ID scope so the
+     * popup ID matches the deferred OpenPopup request.
+     */
+    void drawCinematicPicker();
+
+    /**
      * @brief Attempts to connect two pins; silently ignores invalid pairings.
      * @param nodeA Source node id.
      * @param pinA  Source pin index.
@@ -231,6 +241,17 @@ private:
     // Copy/paste clipboard (single node).
     bool            hasClipboard  = false;
     kScriptGraphNode clipboardNode;
+
+    // Cinematic asset picker modal. The request is deferred to the window root
+    // scope (drawCinematicPicker) so OpenPopup and BeginPopupModal share IDs.
+    enum class CinematicPickerTarget { None, VariableDefault, NodePin };
+    CinematicPickerTarget cinematicPickerTarget = CinematicPickerTarget::None;
+    bool         cinematicPickerRequest = false;
+    std::string  cinematicPickerVarName;   ///< Variable whose default is being picked.
+    int          cinematicPickerNodeId = 0;///< Node whose Cinematic pin is being picked.
+    int          cinematicPickerPinId  = 0;///< Cinematic input pin being picked.
+    std::string  cinematicPickerSelected;  ///< Currently highlighted path ("" = None).
+    char         cinematicPickerSearch[128] = ""; ///< Name filter for the modal list.
 
     std::string statusLine; ///< Last status message (fallback when no console exists).
 

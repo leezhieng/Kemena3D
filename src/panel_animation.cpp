@@ -359,6 +359,9 @@ void PanelAnimation::setCinematicEditing(bool enabled)
         projectSavedBeforeEdit = manager ? manager->projectSaved : true;
         SceneStateSnapshot::capture(manager, sceneSnapshot);
         cinematicEditing = true;
+
+        // Force the first preview pass so the scene matches the timeline again.
+        lastPreviewTime = -1.0f;
     }
     else
     {
@@ -373,6 +376,7 @@ void PanelAnimation::setCinematicEditing(bool enabled)
             manager->refreshWindowTitle();
         }
         cinematicEditing = false;
+        lastPreviewTime  = -1.0f;
     }
 }
 
@@ -401,6 +405,7 @@ void PanelAnimation::newDoc()
     selectedTrackIdx = -1;
     selectedKeyframeIdx = -1;
     activeTab        = 0;
+    lastPreviewTime  = -1.0f;
 }
 
 // ===========================================================================
@@ -426,6 +431,7 @@ void PanelAnimation::loadDoc(const std::string& path)
         isPlaying        = false;
         selectedTrackIdx = -1;
         selectedKeyframeIdx = -1;
+        lastPreviewTime  = -1.0f;
     }
     catch (...) {}
 }
@@ -535,12 +541,14 @@ void PanelAnimation::addDefaultTracksForObject(kObject* obj)
     kString objName = obj->getName().empty() ? objUuid : obj->getName();
 
     doc.addKeyframe(objUuid, objName, AnimTrackProperty::Position, currentTime, obj->getPosition());
-    kQuat rot = obj->getRotation();
-    doc.addKeyframe(objUuid, objName, AnimTrackProperty::Rotation, currentTime, kVec3(rot.x, rot.y, rot.z));
+    // Rotation tracks store Euler angles in degrees so values stay readable,
+    // editable and unambiguous (a quaternion xyz alone has no recoverable w).
+    doc.addKeyframe(objUuid, objName, AnimTrackProperty::Rotation, currentTime, obj->getRotationEuler());
     doc.addKeyframe(objUuid, objName, AnimTrackProperty::Scale,    currentTime, obj->getScale());
     doc.dirty = true;
+    lastPreviewTime = -1.0f;
 
-    // Auto-select the new Position track so "+ Key" is immediately usable.
+    // Auto-select the new Position track so "Set Key" is immediately usable.
     selectedTrackIdx    = -1;
     selectedKeyframeIdx = -1;
     for (int i = 0; i < (int)doc.tracks.size(); ++i)
@@ -552,6 +560,54 @@ void PanelAnimation::addDefaultTracksForObject(kObject* obj)
             break;
         }
     }
+}
+
+void PanelAnimation::applyCinematicPreview(float time)
+{
+    if (!manager) return;
+
+    // Index the scene once instead of walking it per track (this runs every
+    // frame while playing or scrubbing).
+    std::unordered_map<std::string, kObject*> objectsByUuid;
+    for (auto* obj : getSceneObjects())
+        objectsByUuid[obj->getUuid()] = obj;
+
+    for (const auto& track : doc.tracks)
+    {
+        if (track.property == AnimTrackProperty::Event || track.keyframes.empty())
+            continue;
+
+        auto it = objectsByUuid.find(track.objectUuid);
+        if (it == objectsByUuid.end() || !it->second) continue;
+        kObject* obj = it->second;
+
+        kVec3 v = doc.evaluate(track.objectUuid, track.property, time);
+        switch (track.property)
+        {
+            case AnimTrackProperty::Position:
+                obj->setPositionForced(v);
+                break;
+            case AnimTrackProperty::Rotation:
+            {
+                // Stored in degrees; glm::quat(vec3) expects radians.
+                const float d2r = 3.14159265358979f / 180.0f;
+                kVec3 rad(v.x * d2r, v.y * d2r, v.z * d2r);
+                obj->setRotationForced(kQuat(rad));
+                break;
+            }
+            case AnimTrackProperty::Scale:
+                obj->setScaleForced(v);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void PanelAnimation::setStatusMessage(const std::string& msg, double seconds)
+{
+    statusMessage      = msg;
+    statusMessageUntil = ImGui::GetTime() + seconds;
 }
 
 // ===========================================================================
@@ -915,10 +971,15 @@ void PanelAnimation::drawTimelineTab()
     snprintf(timeBuf, sizeof(timeBuf), "Time: %.2fs", currentTime);
     ImGui::TextUnformatted(timeBuf);
 
-    ImGui::SameLine();
-    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
-    ImGui::SameLine();
+    if (!statusMessage.empty() && ImGui::GetTime() < statusMessageUntil)
+    {
+        ImGui::SameLine();
+        ImGui::TextColored({1.0f, 0.85f, 0.30f, 1.0f}, "| %s", statusMessage.c_str());
+    }
 
+    // Second row: track filters and editing actions. Splitting these keeps the
+    // action buttons inside the panel even when the window is narrow (they used
+    // to be clipped off the right edge of a single, very long row).
     ImGui::Checkbox("Pos", &showPositionTracks); ImGui::SameLine();
     ImGui::Checkbox("Rot", &showRotationTracks); ImGui::SameLine();
     ImGui::Checkbox("Scl", &showScaleTracks);    ImGui::SameLine();
@@ -934,10 +995,13 @@ void PanelAnimation::drawTimelineTab()
     if (ImGui::Button("+ Add Event"))
         requestAddEventKeyframe = true; // deferred: see drawPopups()
     ImGui::SameLine();
-    if (ImGui::Button("+ Key"))
+    if (ImGui::Button("Set Key"))
         addKeyframeAtCursor();
-    if (ImGui::IsItemHovered() && selectedTrackIdx < 0)
-        ImGui::SetTooltip("Select a track row first (click a row in the timeline)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Set Key (K): keys the selected track, or the object selected in the Hierarchy");
+    ImGui::SameLine();
+    if (ImGui::Button("Delete Key"))
+        deleteSelectedKeyframe();
 
     ImGui::Separator();
 
@@ -1148,7 +1212,8 @@ void PanelAnimation::drawTimelineTab()
         {
             // Select the track row under the cursor. Clicking the label column
             // selects without moving the playhead; clicking the timeline side
-            // also scrubs.
+            // also scrubs. Clicking the ruler or empty space keeps the current
+            // selection so "Set Key" keeps working after scrubbing.
             float relY = mouse.y - (canvasTL.y + headerH);
             int rowIdx = (int)floorf(relY / TRACK_ROW_H);
             bool overRow = (relY >= 0.0f && rowIdx >= 0 &&
@@ -1160,17 +1225,17 @@ void PanelAnimation::drawTimelineTab()
                 selectedTrackIdx    = (ti >= 0) ? ti : -1;
                 selectedKeyframeIdx = -1;
             }
-            else
-            {
-                selectedTrackIdx    = -1;
-                selectedKeyframeIdx = -1;
-            }
 
             if (mouse.x >= timeX)
             {
                 currentTime = screenToTime(mouse.x, timeX, timeW);
                 currentTime = std::max(0.0f, std::min(currentTime, doc.duration));
                 isDraggingTime = true;
+
+                // Scrubbing poses the scene, which is isolated cinematic editing
+                // territory: enter it on demand (Play does the same).
+                if (!cinematicEditing)
+                    setCinematicEditing(true);
             }
         }
     }
@@ -1239,6 +1304,11 @@ void PanelAnimation::drawTimelineTab()
     if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Delete))
         deleteSelectedKeyframe();
 
+    // Keyboard shortcut for "Set Key" (skipped while typing in a text field).
+    if (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput &&
+        ImGui::IsKeyPressed(ImGuiKey_K))
+        addKeyframeAtCursor();
+
     if (isPlaying)
     {
         float dt = ImGui::GetIO().DeltaTime;
@@ -1252,6 +1322,18 @@ void PanelAnimation::drawTimelineTab()
                 currentTime = doc.duration;
                 isPlaying = false;
             }
+        }
+    }
+
+    // Push the evaluated pose into the scene so scrubbing and playback are
+    // visible. Only done when the time actually changed (or while playing) so a
+    // gizmo edit is not immediately overwritten by the curve values.
+    if (cinematicEditing || isPlaying)
+    {
+        if (isPlaying || std::abs(currentTime - lastPreviewTime) > 0.0001f)
+        {
+            applyCinematicPreview(currentTime);
+            lastPreviewTime = currentTime;
         }
     }
 
@@ -1290,15 +1372,38 @@ void PanelAnimation::drawPlaybackCursor(ImDrawList* dl, float cursorX, float top
 
 void PanelAnimation::addKeyframeAtCursor()
 {
-    if (selectedTrackIdx < 0 || selectedTrackIdx >= (int)doc.tracks.size()) return;
+    // Nothing selected in the timeline: fall back to the object selected in the
+    // Hierarchy, which is the usual "Set Key" workflow (move object, set key).
+    if (selectedTrackIdx < 0 || selectedTrackIdx >= (int)doc.tracks.size())
+    {
+        kObject* obj = manager ? manager->getActiveSelectedObject() : nullptr;
+        if (!obj)
+        {
+            setStatusMessage("Set Key: select a track row or a scene object first");
+            return;
+        }
+
+        std::string objName = obj->getName().empty() ? obj->getUuid() : obj->getName();
+        addDefaultTracksForObject(obj);
+
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Set Key: %s Position/Rotation/Scale @ %.2fs",
+                 objName.c_str(), currentTime);
+        setStatusMessage(msg);
+        return;
+    }
 
     // Copy what is needed: addKeyframe() below may reallocate doc.tracks.
     const std::string objUuid   = doc.tracks[selectedTrackIdx].objectUuid;
     const std::string objName   = doc.tracks[selectedTrackIdx].objectName;
     const AnimTrackProperty prop = doc.tracks[selectedTrackIdx].property;
-    if (prop == AnimTrackProperty::Event) return;
+    if (prop == AnimTrackProperty::Event)
+    {
+        setStatusMessage("Set Key: the Events track cannot hold transform keys");
+        return;
+    }
 
-    // Prefer the object's live transform so "+ Key" records the pose the user
+    // Prefer the object's live transform so Set Key records the pose the user
     // actually sees; fall back to the curve value when the object is gone.
     kVec3 val = doc.evaluate(objUuid, prop, currentTime);
     if (kObject* obj = findSceneObject(objUuid))
@@ -1309,11 +1414,8 @@ void PanelAnimation::addKeyframeAtCursor()
                 val = obj->getPosition();
                 break;
             case AnimTrackProperty::Rotation:
-            {
-                kQuat rot = obj->getRotation();
-                val = kVec3(rot.x, rot.y, rot.z);
+                val = obj->getRotationEuler(); // degrees, see applyCinematicPreview()
                 break;
-            }
             case AnimTrackProperty::Scale:
                 val = obj->getScale();
                 break;
@@ -1324,6 +1426,7 @@ void PanelAnimation::addKeyframeAtCursor()
 
     doc.addKeyframe(objUuid, objName, prop, currentTime, val);
     doc.dirty = true;
+    lastPreviewTime = -1.0f;
 
     // Select the keyframe that was just added/updated.
     if (AnimTrack* track = doc.findTrack(objUuid, prop))
@@ -1338,6 +1441,11 @@ void PanelAnimation::addKeyframeAtCursor()
             }
         }
     }
+
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Set Key: %s %s @ %.2fs",
+             objName.c_str(), trackPropName(prop), currentTime);
+    setStatusMessage(msg);
 }
 
 void PanelAnimation::deleteSelectedKeyframe()
@@ -1349,6 +1457,7 @@ void PanelAnimation::deleteSelectedKeyframe()
     track.keyframes.erase(track.keyframes.begin() + selectedKeyframeIdx);
     selectedKeyframeIdx = -1;
     doc.dirty = true;
+    lastPreviewTime = -1.0f;
 }
 
 // ===========================================================================

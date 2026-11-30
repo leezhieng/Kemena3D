@@ -198,6 +198,15 @@ private:
     int    selectedTrackIdx   = -1;
     int    selectedKeyframeIdx = -1;
 
+    // Last time the cinematic pose was pushed into the scene. Used so scrubbing
+    // and playback pose the scene, while gizmo edits are not immediately
+    // overwritten on every UI frame.
+    float  lastPreviewTime = -1.0f;
+
+    // Transient feedback shown in the dopesheet toolbar (e.g. after "Set Key").
+    std::string statusMessage;
+    double      statusMessageUntil = 0.0;
+
     // Deferred popup open requests. OpenPopup() must be called at the same ID
     // scope as BeginPopup(); the toolbar buttons live inside a tab item (which
     // pushes an extra ID), so requests are queued and flushed by drawPopups()
@@ -269,6 +278,12 @@ private:
 
     /** @brief Create Position/Rotation/Scale tracks for a scene object and select them. */
     void addDefaultTracksForObject(kObject* obj);
+
+    /** @brief Pose the scene objects from this document at the given time. */
+    void applyCinematicPreview(float time);
+
+    /** @brief Show a short-lived message in the dopesheet toolbar. */
+    void setStatusMessage(const std::string& msg, double seconds = 3.0);
 
     /** @brief Look up a scene object by UUID, or nullptr when it is not in the scene. */
     kObject* findSceneObject(const std::string& uuid) const;

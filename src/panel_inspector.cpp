@@ -2146,6 +2146,11 @@ namespace
             if (eq == std::string::npos)
                 continue;
 
+            // The logic-graph compiler tags cinematic-typed variables with a
+            // trailing "// @cinematic" comment. They are strings to AngelScript
+            // but must surface as an asset-reference input in the Inspector.
+            const bool cinematicMarker = stmt.find("// @cinematic") != std::string::npos;
+
             std::string lhs = decl.substr(0, eq);
             while (!lhs.empty() && (lhs.back() == ' ' || lhs.back() == '\t'))
                 lhs.pop_back();
@@ -2166,12 +2171,36 @@ namespace
 
                 ScriptVariableDecl d;
                 d.name     = name;
-                d.typeName = t;
+                d.typeName = (cinematicMarker && t == "string") ? "cinematic" : t;
                 out.push_back(d);
                 break;
             }
         }
         return out;
+    }
+
+    /**
+     * @brief Converts an asset path into the value stored for a cinematic
+     *        script variable.
+     *
+     * Cinematic variables are passed to the runtime as a path, so the Inspector
+     * stores a project-relative path when the asset lives under the project root
+     * and the original path otherwise.
+     */
+    std::string cinematicStoredPath(Manager *manager, const std::string &assetPath)
+    {
+        if (assetPath.empty())
+            return std::string();
+        fs::path p(assetPath);
+        if (p.is_absolute() && manager)
+        {
+            std::error_code ec;
+            fs::path rel = fs::relative(p, manager->projectPath, ec);
+            std::string relStr = rel.generic_string();
+            if (!ec && !relStr.empty() && relStr.rfind("..", 0) != 0)
+                return relStr;
+        }
+        return p.generic_string();
     }
 
     // True when the given object matches a script-global handle-type variable:
@@ -2907,6 +2936,15 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
         {
             auto &scripts = obj->getScripts();
             kString toRemove;
+
+            // Cinematic-variable picker state. The modal is opened after the
+            // per-script PushID scopes unwind so OpenPopup and BeginPopupModal
+            // share the same ID scope (see UI_Rules.md).
+            static bool        s_cinePickerRequest = false;
+            static std::string s_cineScriptUuid;
+            static std::string s_cineVarName;
+            static std::string s_cineSelected;
+            static char        s_cineSearch[128] = "";
             for (auto &s : scripts)
             {
                 ImGui::PushID(s.uuid.c_str());
@@ -3000,6 +3038,52 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                                 manager->projectSaved = false;
                             }
                         }
+                        else if (decl.typeName == "cinematic")
+                        {
+                            // Cinematic asset reference. Clicking always opens
+                            // the project-asset picker; a .cinematic dragged from
+                            // the Project panel can also be dropped here.
+                            std::string caption = "(None)";
+                            if (!binding->valueStr.empty())
+                                caption = fs::path(binding->valueStr).filename().string();
+
+                            if (ImGui::Button((caption + "##scvar").c_str(), ImVec2(-FLT_MIN, 0.0f)))
+                            {
+                                s_cinePickerRequest = true;
+                                s_cineScriptUuid    = s.uuid;
+                                s_cineVarName       = decl.name;
+                                s_cineSelected      = binding->valueStr;
+                                s_cineSearch[0]     = '\0';
+                            }
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip(
+                                    "Click to choose a .cinematic asset from the project");
+
+                            if (ImGui::BeginDragDropTarget())
+                            {
+                                if (const ImGuiPayload *pl = ImGui::AcceptDragDropPayload(
+                                        "PROJECT_ASSET", ImGuiDragDropFlags_AcceptBeforeDelivery))
+                                {
+                                    if (pl->IsDelivery())
+                                    {
+                                        std::string dropped((const char *)pl->Data);
+                                        auto nl = dropped.find('\n');
+                                        if (nl != std::string::npos)
+                                            dropped = dropped.substr(0, nl);
+                                        auto fit = manager->fileMap.find(dropped);
+                                        if (fit != manager->fileMap.end() &&
+                                            fit->second.type == "cinematic")
+                                        {
+                                            binding->valueStr = cinematicStoredPath(
+                                                manager, fit->second.path);
+                                            binding->assigned = true;
+                                            manager->projectSaved = false;
+                                        }
+                                    }
+                                }
+                                ImGui::EndDragDropTarget();
+                            }
+                        }
                         else
                         {
                             // Handle types: a read-only field the user links by
@@ -3066,6 +3150,106 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
             {
                 obj->removeScript(toRemove);
                 manager->projectSaved = false;
+            }
+
+            // --- Cinematic asset picker modal (shared by every slot) ---------
+            if (s_cinePickerRequest)
+            {
+                ImGui::OpenPopup("Select Cinematic##cinepick");
+                s_cinePickerRequest = false;
+            }
+            {
+                ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+                ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+                ImGui::SetNextWindowSize(ImVec2(420, 460), ImGuiCond_Appearing);
+                if (ImGui::BeginPopupModal("Select Cinematic##cinepick", nullptr))
+                {
+                    if (ImGui::IsWindowAppearing())
+                        ImGui::SetKeyboardFocusHere();
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    ImGui::InputTextWithHint("##cinesearch", "Search...",
+                                             s_cineSearch, sizeof(s_cineSearch));
+
+                    std::string filter = s_cineSearch;
+                    std::transform(filter.begin(), filter.end(), filter.begin(),
+                                   [](unsigned char c) { return (char)std::tolower(c); });
+
+                    // Project .cinematic assets, stored value + display label.
+                    std::vector<std::pair<std::string, std::string>> items;
+                    for (const auto &kv : manager->fileMap)
+                    {
+                        if (kv.second.type != "cinematic")
+                            continue;
+                        std::string value = cinematicStoredPath(manager, kv.second.path);
+                        std::string label = fs::path(kv.second.path).filename().string();
+                        if (!filter.empty())
+                        {
+                            std::string ln = label;
+                            std::transform(ln.begin(), ln.end(), ln.begin(),
+                                           [](unsigned char c) { return (char)std::tolower(c); });
+                            if (ln.find(filter) == std::string::npos)
+                                continue;
+                        }
+                        items.emplace_back(value, label);
+                    }
+                    std::sort(items.begin(), items.end(),
+                              [](const auto &a, const auto &b) { return a.second < b.second; });
+
+                    bool  doApply = false;
+                    float footer  = ImGui::GetFrameHeightWithSpacing() +
+                                    ImGui::GetStyle().WindowPadding.y;
+                    ImGui::BeginChild("##cinelist", ImVec2(0, -footer), true);
+                    if (ImGui::Selectable("(None)", s_cineSelected.empty()))
+                        s_cineSelected.clear();
+                    if (ImGui::IsItemHovered() &&
+                        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                        doApply = true;
+                    for (size_t i = 0; i < items.size(); ++i)
+                    {
+                        ImGui::PushID((int)i);
+                        bool sel = (items[i].first == s_cineSelected);
+                        if (ImGui::Selectable(items[i].second.c_str(), sel))
+                            s_cineSelected = items[i].first;
+                        if (ImGui::IsItemHovered())
+                        {
+                            ImGui::SetTooltip("%s", items[i].first.c_str());
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                                doApply = true;
+                        }
+                        ImGui::PopID();
+                    }
+                    if (items.empty())
+                        ImGui::TextDisabled("No .cinematic assets in the project");
+                    ImGui::EndChild();
+
+                    if (ImGui::Button("Select", ImVec2(120, 0)))
+                        doApply = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(120, 0)))
+                        ImGui::CloseCurrentPopup();
+
+                    if (doApply)
+                    {
+                        const bool assigned = !s_cineSelected.empty();
+                        for (auto &scr : scripts)
+                        {
+                            if (scr.uuid != s_cineScriptUuid)
+                                continue;
+                            for (auto &b : scr.variableBindings)
+                            {
+                                if (b.name != s_cineVarName)
+                                    continue;
+                                b.valueStr = assigned ? s_cineSelected : std::string();
+                                b.assigned = assigned;
+                                manager->projectSaved = false;
+                                break;
+                            }
+                            break;
+                        }
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndPopup();
+                }
             }
         }
         gui->spacing();
