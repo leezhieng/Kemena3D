@@ -78,6 +78,14 @@ class PanelConsole
 		void addLog(LogLevel level, const char* fmt, ...);
 
 		/**
+		 * @brief Returns the full list of console entries (read-only).
+		 *
+		 * Used by the embedded MCP server to expose the console log to external
+		 * clients without duplicating the panel's storage.
+		 */
+		const std::vector<ConsoleItem>& getItems() const { return consoleItems; }
+
+		/**
 		 * @brief ImGui input text callback for the command field.
 		 *
 		 * Reserved for history browsing or autocompletion; currently a no-op.

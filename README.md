@@ -45,17 +45,48 @@ connections from other machines, and enable **Require Bearer Token** before doin
 
 Available tools:
 
+### Editor / scene
+
 | Tool | Purpose |
 | --- | --- |
 | `kemena_editor_status` | Report server/project state, scene object count and selection. |
 | `kemena_list_panels` | List editor panels and their visibility. |
-| `kemena_list_scene_objects` | List top-level objects (UUID, name, type) in the active scene. |
 | `kemena_set_panel_visibility` | Show or hide an editor panel. |
-| `kemena_console_log` | Write an informational/warning/error line to the Console panel. |
+| `kemena_list_scene_objects` | List every object in the active scene (UUID, name, type, parent, active). |
+| `kemena_get_object` | Return an object's transform, hierarchy, tags and attached scripts. |
+| `kemena_create_object` | Create an empty/mesh primitive/light/camera/audio object. |
+| `kemena_delete_object` | Delete an object (and its children). |
+| `kemena_duplicate_object` | Duplicate an object and select the duplicate. |
+| `kemena_rename_object` | Rename an object. |
+| `kemena_set_object_transform` | Set local position, Euler rotation (degrees) and/or scale. |
+| `kemena_set_object_active` | Activate/deactivate an object. |
+| `kemena_reparent_object` | Reparent an object, preserving its world transform. |
 | `kemena_select_object` | Select a scene object by UUID. |
+| `kemena_console_log` | Write an informational/warning/error line to the Console panel. |
+| `kemena_get_console_log` | Read recent Console lines (optionally filtered by severity). |
+| `kemena_undo` / `kemena_redo` | Undo or redo the last editor action. |
+| `kemena_save_scene` | Save the active world/scene to disk. |
+| `kemena_list_assets` | List project assets, optionally filtered by type. |
+
+### AngelScript
+
+| Tool | Purpose |
+| --- | --- |
+| `kemena_script_api` | Enumerate every AngelScript type, method, global function, property, enum and lifecycle event available to scripts. |
+| `kemena_list_scripts` | List `.as` and `.logic` script assets with their UUIDs and attached objects. |
+| `kemena_read_script` | Read a script's source. |
+| `kemena_write_script` | Create or overwrite a `.as` script inside `Assets/`. |
+| `kemena_compile_script` | Compile a script to bytecode and return compiler diagnostics. |
+| `kemena_attach_script` | Attach a `.as`/`.logic` script to a scene object. |
+| `kemena_detach_script` | Remove a script component from an object. |
+| `kemena_list_object_scripts` | List the script components attached to an object. |
+| `kemena_set_script_active` | Enable or disable a script component. |
+| `kemena_play_mode` | Play, pause, resume, stop or query the in-editor game. |
 
 Tools that mutate editor state are marshalled onto the main thread, so they are
-safe to call while the editor is rendering.
+safe to call while the editor is rendering. `kemena_script_api` reflects the
+live `kScriptManager` engine, so it always matches the bindings actually loaded
+by the running editor.
 
 ## Game Export & Asset Packaging
 

@@ -111,6 +111,11 @@ Manager::Manager(kWindow *setWindow, kWorld *setWorld, kRenderer *setRenderer)
 
 Manager::~Manager()
 {
+    // A deferred world load may still have its JSON parse worker running. Join
+    // it before any members are destroyed so the lambda cannot touch freed state.
+    if (worldLoadParseThread.joinable())
+        worldLoadParseThread.join();
+
     if (inputManager)
     {
         inputManager->shutdown();
@@ -540,7 +545,7 @@ bool Manager::openProject()
     {
         fs::path last = loadLastWorldPath();
         if (!last.empty())
-            loadWorld(last.string());
+            requestLoadWorld(last.string());
         else
             resetToFreshWorld();
     }
@@ -638,7 +643,7 @@ bool Manager::openProjectFromPath(const kString &path)
     {
         fs::path last = loadLastWorldPath();
         if (!last.empty())
-            loadWorld(last.string());
+            requestLoadWorld(last.string());
         else
             resetToFreshWorld();
     }
@@ -7185,10 +7190,30 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
     return result;
 }
 
-void Manager::loadWorld(const kString &path)
+// ---------------------------------------------------------------------------
+// Incremental (non-blocking) world loading
+// ---------------------------------------------------------------------------
+//
+// Loading a large .world used to run start-to-finish inside a single call,
+// freezing the editor until every object, material and terrain tile had been
+// rebuilt. The load is now driven by a small state machine that the main loop
+// pumps once per frame with a time budget, so the UI keeps rendering a progress
+// overlay while the scene streams in. File parsing happens on a worker thread
+// (pure CPU, no GL); every step that touches the scene graph or GPU runs on the
+// main thread with the world driver current.
+
+void Manager::requestLoadWorld(const kString &path)
 {
     if (!projectOpened || !world)
         return;
+
+    // Refuse a second request while one is running rather than tearing down a
+    // half-built scene. The user can retry once the current load finishes.
+    if (worldLoading)
+    {
+        std::cerr << "requestLoadWorld: a world load is already in progress\n";
+        return;
+    }
 
     fs::path loadPath = path;
     if (!fs::exists(loadPath))
@@ -7197,247 +7222,585 @@ void Manager::loadWorld(const kString &path)
         return;
     }
 
-    // Stop a running game first: the Play snapshot and the physics/script
-    // runtimes drive the very scene objects that are about to be deleted.
-    if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
-        panelGame->pressStop();
+    // Reset all per-load state.
+    worldLoading = true;
+    worldLoadPhase = 1;
+    worldLoadProgress = 0.0f;
+    worldLoadStatus = "Reading world file...";
+    worldLoadPath = loadPath;
+    worldLoadData = json();
+    worldLoadParseError.clear();
+    worldLoadParseDone.store(false);
+    worldLoadOldScenes.clear();
+    worldLoadScenes.clear();
+    worldLoadTerrainTiles.clear();
+    worldLoadOldSceneIndex = 1;
+    worldLoadSceneIndex = 0;
+    worldLoadObjectIndex = 0;
+    worldLoadTotalObjects = 0;
+    worldLoadLoadedObjects = 0;
+    worldLoadTileIndex = 0;
+    worldLoadPopupOpened = false;
 
-    // Old baked nav meshes are keyed by now-stale object UUIDs — drop them.
-    clearAllNavMeshes();
-    stopAnimators();
-
-    // Rebuilt from the world file below; drop stale Ingame UI (.ui) links.
-    clearObjectUiAssets();
-
-    json data;
-    try
-    {
-        std::ifstream f(loadPath);
-        data = json::parse(f);
-    }
-    catch (const std::exception &e)
-    {
-        std::cerr << "loadWorld: parse error: " << e.what() << "\n";
-        return;
-    }
-
-    // Unload the previous world's terrain BEFORE its scene is destroyed:
-    // kTerrain owns the mesh it registered in that scene, so unloading later
-    // (or deleting the mesh through the scene graph) is a double-free. Dropping
-    // the manager also makes the block below re-init it against the new scene.
-    if (terrainManager)
-    {
-        terrainManager->clear();
-        delete terrainManager;
-        terrainManager = nullptr;
-    }
-
-    // Remove non-editor cameras from world first (before deleting scene objects)
-    {
-        auto cams = world->getCameras();
-        for (kCamera *c : cams)
-            if (c != editorCamera)
-                world->removeCamera(c);
-    }
-
-    // Clear game scenes (keep editor scene at index 0)
-    {
-        auto scenes = world->getScenes();
-        for (size_t i = 1; i < scenes.size(); ++i)
+    // Parse the (potentially large) JSON on a worker thread. Parsing is pure CPU
+    // work and never touches GL; the main thread joins it once it is done.
+    if (worldLoadParseThread.joinable())
+        worldLoadParseThread.join();
+    worldLoadParseThread = std::thread([this, loadPath]() {
+        json data;
+        std::string err;
+        try
         {
-            kScene *s = scenes[i];
-            if (s && s->getRootNode())
+            std::ifstream f(loadPath);
+            if (!f.is_open())
+                throw std::runtime_error("cannot open file");
+            data = json::parse(f);
+        }
+        catch (const std::exception &e)
+        {
+            err = e.what();
+        }
+        std::lock_guard<std::mutex> lock(worldLoadParseMutex);
+        worldLoadData = std::move(data);
+        worldLoadParseError = err;
+        worldLoadParseDone.store(true);
+    });
+}
+
+void Manager::updateWorldLoading()
+{
+    if (!worldLoading)
+        return;
+
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point start = Clock::now();
+    const auto overBudget = [&start]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Clock::now() - start).count() >= 10;
+    };
+
+    while (worldLoading)
+    {
+        switch (worldLoadPhase)
+        {
+        case 1: // Parse (async) and start teardown of the previous world.
+        {
+            if (!worldLoadParseDone.load())
+                return;
+            if (worldLoadParseThread.joinable())
+                worldLoadParseThread.join();
+
+            if (!worldLoadParseError.empty())
             {
-                for (kObject *child : s->getRootNode()->getChildren())
-                    deleteObjectRecursive(child);
-                delete s->getRootNode();
+                std::cerr << "loadWorld: parse error: " << worldLoadParseError << "\n";
+                worldLoading = false;
+                worldLoadPhase = 0;
+                return;
             }
-            world->removeScene(s);
-            delete s;
-        }
-    }
-    defaultGameCamera = nullptr;
-    selectedObject = nullptr;
-    selectedScene = nullptr;
-    selectedObjects.clear();
-
-    kAssetManager *am = getAssetManager();
-
-    // Restore the physics layers stored in the world file (fall back to the
-    // project's layer settings when the world predates layer support).
-    if (data.contains("physics_layers") && data["physics_layers"].is_array())
-    {
-        std::vector<std::string> layers;
-        for (const auto &l : data["physics_layers"])
-            if (l.is_string())
-                layers.push_back(l.get<std::string>());
-        if (!layers.empty())
-        {
-            layerSettings.layers = layers;
-            saveLayerSettings();
-        }
-    }
-    world->setPhysicsLayers(layerSettings.layers);
-
-    if (!data.contains("scenes") || !data["scenes"].is_array())
-    {
-        std::cerr << "loadWorld: no scenes array in file\n";
-        return;
-    }
-
-    for (const auto &sceneJson : data["scenes"])
-    {
-        std::string sceneUuid = sceneJson.value("uuid", "");
-        std::string sceneName = sceneJson.value("name", "Scene");
-        bool sceneActive = sceneJson.value("active", true);
-
-        kScene *scene = world->createScene(sceneName, sceneUuid);
-        scene->setActive(sceneActive);
-
-        if (sceneJson.contains("ambient_light"))
-        {
-            const auto &al = sceneJson["ambient_light"];
-            scene->setAmbientLightColor(kVec3(al.value("r", 0.1f), al.value("g", 0.1f), al.value("b", 0.1f)));
-        }
-        scene->setShadowsEnabled(sceneJson.value("shadows_enabled", true));
-        scene->setShadowBias(sceneJson.value("shadow_bias", 0.0006f));
-        scene->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0015f));
-        scene->setShadowNormalOffset(sceneJson.value("shadow_normal_offset", 1.5f));
-        scene->setShadowMapResolution(sceneJson.value("shadow_map_resolution", 2048));
-        scene->setShadowSoftness(sceneJson.value("shadow_softness", 1.5f));
-        scene->setSkyboxAmbientEnabled(sceneJson.value("skybox_ambient_enabled", false));
-        scene->setSkyboxAmbientStrength(sceneJson.value("skybox_ambient_strength", 1.0f));
-
-        // Ensure every loaded scene has the default skybox so the editor view is
-        // never sky-less (the .world doesn't yet persist a custom skybox).
-        if (scene->getSkyboxMaterial() == nullptr)
-            applyDefaultSkybox(scene);
-
-        // Pre-initialise the terrain manager if the scene contains terrain
-        // objects.  This must happen BEFORE the object loop so that
-        // loadObjectFromJson receives a non-null terrainMgr pointer (pass-by-
-        // value) and can create kTerrain tiles through it.
-        if (!terrainManager && sceneJson.contains("objects") && sceneJson["objects"].is_array())
-        {
-            for (const auto &objJson : sceneJson["objects"])
+            if (!worldLoadData.contains("scenes") || !worldLoadData["scenes"].is_array())
             {
-                if (objJson.value("type", "") == "terrain")
+                std::cerr << "loadWorld: no scenes array in file\n";
+                worldLoading = false;
+                worldLoadPhase = 0;
+                return;
+            }
+
+            // Count objects for the progress bar.
+            worldLoadTotalObjects = 0;
+            for (const auto &sj : worldLoadData["scenes"])
+                if (sj.contains("objects") && sj["objects"].is_array())
+                    worldLoadTotalObjects += sj["objects"].size();
+
+            // Stop a running game first: the Play snapshot and the physics/script
+            // runtimes drive the very scene objects that are about to be deleted.
+            if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
+                panelGame->pressStop();
+
+            // Old baked nav meshes are keyed by now-stale object UUIDs — drop them.
+            clearAllNavMeshes();
+            stopAnimators();
+
+            // Rebuilt from the world file below; drop stale Ingame UI (.ui) links.
+            clearObjectUiAssets();
+
+            // Unload the previous world's terrain BEFORE its scene is destroyed:
+            // kTerrain owns the mesh it registered in that scene, so unloading
+            // later (or deleting the mesh through the scene graph) is a double-free.
+            if (terrainManager)
+            {
+                terrainManager->clear();
+                delete terrainManager;
+                terrainManager = nullptr;
+            }
+
+            // Remove non-editor cameras before deleting scene objects.
+            {
+                auto cams = world->getCameras();
+                for (kCamera *c : cams)
+                    if (c != editorCamera)
+                        world->removeCamera(c);
+            }
+
+            // Snapshot the previous scenes (index 0 is the editor scene and is
+            // kept). Their objects are deleted incrementally in phase 2 so a
+            // large outgoing scene does not freeze the editor either.
+            worldLoadOldScenes = world->getScenes();
+            worldLoadOldSceneIndex = (worldLoadOldScenes.size() > 1) ? 1 : worldLoadOldScenes.size();
+            defaultGameCamera = nullptr;
+            selectedObject = nullptr;
+            selectedScene = nullptr;
+            selectedObjects.clear();
+
+            worldLoadPhase = 2;
+            worldLoadStatus = "Closing previous scene...";
+            worldLoadProgress = 0.02f;
+            break;
+        }
+        case 2: // Delete the previous game-scene objects, a few per frame.
+        {
+            bool finished = true;
+            while (worldLoadOldSceneIndex < worldLoadOldScenes.size())
+            {
+                kScene *oldScene = worldLoadOldScenes[worldLoadOldSceneIndex];
+                kObject *root = oldScene ? oldScene->getRootNode() : nullptr;
+                std::vector<kObject *> children =
+                    root ? root->getChildren() : std::vector<kObject *>();
+                if (!children.empty() && children.front())
                 {
-                    terrainManager = new kTerrainManager();
-                    terrainManager->init(scene, am,
-                                         objJson.value("worldSize", 256.0f),
-                                         objJson.value("heightRes", 513));
-                    break;
+                    kObject *child = children.front();
+                    // detachFromParent() keeps the parent's child list free of
+                    // dangling pointers while the deletion is spread over frames.
+                    child->detachFromParent();
+                    deleteObjectRecursive(child);
+                    if (overBudget())
+                    {
+                        finished = false;
+                        break;
+                    }
+                    continue;
+                }
+                ++worldLoadOldSceneIndex;
+            }
+
+            // The renderer's spatial index may still reference the objects we
+            // just deleted; force it to rebuild before the next render pass.
+            if (getRenderer())
+                getRenderer()->setOctreeDirty();
+
+            if (!finished)
+            {
+                // The hierarchy keeps raw pointers to the objects we just
+                // deleted; rebuild its list before the panels draw this frame.
+                if (panelHierarchy)
+                    panelHierarchy->refreshList();
+                return;
+            }
+
+            // Shells are now empty. Remove them and immediately create the new
+            // (still empty) scenes in the same step, so the editor never observes
+            // a null current scene while the rest of the world streams in.
+            for (size_t i = 1; i < worldLoadOldScenes.size(); ++i)
+            {
+                kScene *oldScene = worldLoadOldScenes[i];
+                if (!oldScene)
+                    continue;
+                if (oldScene->getRootNode())
+                    delete oldScene->getRootNode();
+                world->removeScene(oldScene);
+                if (scene == oldScene)
+                    scene = nullptr;
+                delete oldScene;
+            }
+            worldLoadOldScenes.clear();
+            worldLoadOldSceneIndex = 1;
+
+            // Restore the physics layers stored in the world file (fall back to
+            // the project's layer settings when the world predates layer support).
+            if (worldLoadData.contains("physics_layers") && worldLoadData["physics_layers"].is_array())
+            {
+                std::vector<std::string> layers;
+                for (const auto &l : worldLoadData["physics_layers"])
+                    if (l.is_string())
+                        layers.push_back(l.get<std::string>());
+                if (!layers.empty())
+                {
+                    layerSettings.layers = layers;
+                    saveLayerSettings();
                 }
             }
-        }
+            world->setPhysicsLayers(layerSettings.layers);
 
-        if (sceneJson.contains("objects") && sceneJson["objects"].is_array())
-        {
-            for (const auto &objJson : sceneJson["objects"])
+            // Create the new scenes with their per-scene settings.
+            worldLoadStatus = "Creating scenes...";
+            worldLoadProgress = 0.1f;
+
+            kAssetManager *am = getAssetManager();
+            worldLoadScenes.clear();
+            kScene *lastScene = nullptr;
+            for (const auto &sceneJson : worldLoadData["scenes"])
             {
-                loadObjectFromJson(objJson, scene, world, am, projectPath, editorCamera, nullptr, terrainManager);
+                std::string sceneUuid = sceneJson.value("uuid", "");
+                std::string sceneName = sceneJson.value("name", "Scene");
+                bool sceneActive = sceneJson.value("active", true);
+
+                kScene *newScene = world->createScene(sceneName, sceneUuid);
+                if (!newScene)
+                {
+                    // Preserve index alignment with the JSON scene array.
+                    worldLoadScenes.push_back(nullptr);
+                    continue;
+                }
+                newScene->setActive(sceneActive);
+
+                if (sceneJson.contains("ambient_light"))
+                {
+                    const auto &al = sceneJson["ambient_light"];
+                    newScene->setAmbientLightColor(kVec3(al.value("r", 0.1f), al.value("g", 0.1f), al.value("b", 0.1f)));
+                }
+                newScene->setShadowsEnabled(sceneJson.value("shadows_enabled", true));
+                newScene->setShadowBias(sceneJson.value("shadow_bias", 0.0006f));
+                newScene->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0015f));
+                newScene->setShadowNormalOffset(sceneJson.value("shadow_normal_offset", 1.5f));
+                newScene->setShadowMapResolution(sceneJson.value("shadow_map_resolution", 2048));
+                newScene->setShadowSoftness(sceneJson.value("shadow_softness", 1.5f));
+                newScene->setSkyboxAmbientEnabled(sceneJson.value("skybox_ambient_enabled", false));
+                newScene->setSkyboxAmbientStrength(sceneJson.value("skybox_ambient_strength", 1.0f));
+
+                // Ensure every loaded scene has the default skybox so the editor
+                // view is never sky-less.
+                if (newScene->getSkyboxMaterial() == nullptr)
+                    applyDefaultSkybox(newScene);
+
+                // Pre-initialise the terrain manager if the scene contains terrain
+                // objects. This must happen BEFORE the object loop so that
+                // loadObjectFromJson receives a non-null terrainMgr pointer and
+                // can create kTerrain tiles through it.
+                if (!terrainManager && sceneJson.contains("objects") && sceneJson["objects"].is_array())
+                {
+                    for (const auto &objJson : sceneJson["objects"])
+                    {
+                        if (objJson.value("type", "") == "terrain")
+                        {
+                            terrainManager = new kTerrainManager();
+                            terrainManager->init(newScene, am,
+                                                 objJson.value("worldSize", 256.0f),
+                                                 objJson.value("heightRes", 513));
+                            break;
+                        }
+                    }
+                }
+
+                worldLoadScenes.push_back(newScene);
+                lastScene = newScene;
             }
+
+            // Fallback: never leave the editor without a current scene.
+            if (!lastScene)
+            {
+                lastScene = world->createScene("Scene");
+                if (lastScene)
+                    applyDefaultSkybox(lastScene);
+            }
+            if (lastScene)
+                setScene(lastScene);
+            if (panelHierarchy)
+                panelHierarchy->refreshList();
+
+            worldLoadSceneIndex = 0;
+            worldLoadObjectIndex = 0;
+            worldLoadPhase = 4;
+            worldLoadStatus = "Loading objects...";
+            worldLoadProgress = 0.15f;
+            break;
         }
+        case 4: // Instantiate scene objects with a per-frame time budget.
+        {
+            const auto &scenesJson = worldLoadData["scenes"];
+            kAssetManager *am = getAssetManager();
 
-        // Use this scene as the main game scene
-        setScene(scene);
+            while (worldLoadSceneIndex < scenesJson.size())
+            {
+                const auto &sceneJson = scenesJson[worldLoadSceneIndex];
+                kScene *target = (worldLoadSceneIndex < worldLoadScenes.size())
+                                     ? worldLoadScenes[worldLoadSceneIndex]
+                                     : nullptr;
+                if (!sceneJson.contains("objects") || !sceneJson["objects"].is_array())
+                {
+                    ++worldLoadSceneIndex;
+                    worldLoadObjectIndex = 0;
+                    continue;
+                }
+
+                const auto &objects = sceneJson["objects"];
+                while (worldLoadObjectIndex < objects.size())
+                {
+                    // A missing scene (createScene failure) has no target to add
+                    // objects to; still advance so the load can complete.
+                    if (target)
+                        loadObjectFromJson(objects[worldLoadObjectIndex], target, world, am,
+                                           projectPath, editorCamera, nullptr, terrainManager);
+                    ++worldLoadObjectIndex;
+                    ++worldLoadLoadedObjects;
+                    if (worldLoadTotalObjects > 0)
+                        worldLoadProgress = 0.15f + 0.65f *
+                            ((float)worldLoadLoadedObjects / (float)worldLoadTotalObjects);
+                    worldLoadStatus = "Loading objects... (" +
+                                      std::to_string(worldLoadLoadedObjects) + " / " +
+                                      std::to_string(worldLoadTotalObjects) + ")";
+                    if (overBudget())
+                        return;
+                }
+                ++worldLoadSceneIndex;
+                worldLoadObjectIndex = 0;
+            }
+
+            worldLoadSceneIndex = 0;
+            worldLoadObjectIndex = 0;
+            worldLoadPhase = 5;
+            worldLoadStatus = "Applying materials...";
+            worldLoadProgress = 0.8f;
+            break;
+        }
+        case 5: // Re-apply stored materials, one top-level object at a time.
+        {
+            // Second pass: rebuild runtime materials from the per-object material
+            // UUIDs restored during load. Done here (not in loadObjectFromJson)
+            // because it needs fileMap to resolve a UUID to its .mat path.
+            auto scenes = world->getScenes();
+            while (worldLoadSceneIndex < scenes.size())
+            {
+                kScene *s = scenes[worldLoadSceneIndex];
+                kObject *root = s ? s->getRootNode() : nullptr;
+                std::vector<kObject *> children =
+                    root ? root->getChildren() : std::vector<kObject *>();
+                while (worldLoadObjectIndex < children.size())
+                {
+                    reapplyMaterialsRecursive(this, children[worldLoadObjectIndex], projectPath);
+                    ++worldLoadObjectIndex;
+                    if (worldLoadTotalObjects > 0)
+                        worldLoadProgress = 0.8f + 0.05f *
+                            ((float)worldLoadLoadedObjects / (float)worldLoadTotalObjects);
+                    if (overBudget())
+                        return;
+                }
+                ++worldLoadSceneIndex;
+                worldLoadObjectIndex = 0;
+            }
+
+            // The prefab editor renders its own isolated world; rebuild that
+            // world's materials too. Its shaders/textures belong to the prefab
+            // driver's context, so make that driver current for the rebuild.
+            if (prefabEditing && prefabWorld)
+            {
+                kDriver *savedDriver = kDriver::getCurrent();
+                if (prefabRenderer && prefabRenderer->getDriver())
+                {
+                    prefabRenderer->getDriver()->makeCurrent(window);
+                    kDriver::setCurrent(prefabRenderer->getDriver());
+                }
+                reapplyStoredMaterialsInWorld(prefabWorld);
+                if (savedDriver)
+                {
+                    savedDriver->makeCurrent(window);
+                    kDriver::setCurrent(savedDriver);
+                }
+            }
+
+            worldLoadSceneIndex = 0;
+            worldLoadObjectIndex = 0;
+            worldLoadPhase = 6;
+            worldLoadStatus = "Restoring view...";
+            worldLoadProgress = 0.87f;
+            break;
+        }
+        case 6: // Restore the editor camera pose, then prepare terrain passes.
+        {
+            if (editorCamera && worldLoadData.contains("editor_camera") &&
+                worldLoadData["editor_camera"].is_object())
+            {
+                const json &ec = worldLoadData["editor_camera"];
+                if (ec.contains("position"))
+                {
+                    const auto &p = ec["position"];
+                    editorCamera->setPosition(kVec3(p.value("x", 0.0f), p.value("y", 0.0f), p.value("z", 0.0f)));
+                }
+                if (ec.contains("rotation"))
+                {
+                    const auto &r = ec["rotation"];
+                    // glm::quat ctor is (w, x, y, z).
+                    editorCamera->setRotation(kQuat(
+                        r.value("w", 1.0f), r.value("x", 0.0f), r.value("y", 0.0f), r.value("z", 0.0f)));
+                }
+                if (ec.contains("orbit_pivot"))
+                {
+                    const auto &op = ec["orbit_pivot"];
+                    editorCamOrbitPivot = kVec3(op.value("x", 0.0f), op.value("y", 0.0f), op.value("z", 0.0f));
+                }
+                editorCamOrbitDistance = ec.value("orbit_distance", editorCamOrbitDistance);
+                if (ec.contains("fov"))
+                    editorCamera->setFOV(ec.value("fov", 60.0f));
+                if (ec.contains("near_clip"))
+                    editorCamera->setNearClip(ec.value("near_clip", 0.1f));
+                if (ec.contains("far_clip"))
+                    editorCamera->setFarClip(ec.value("far_clip", 10000.0f));
+                editorCamLoadPending = true;
+            }
+
+            worldLoadStatus = "Loading terrain data...";
+            worldLoadProgress = 0.9f;
+            worldLoadTerrainTiles.clear();
+            worldLoadTileIndex = 0;
+
+            if (!terrainManager || !projectOpened)
+            {
+                worldLoadPhase = 9;
+                break;
+            }
+
+            // Foliage layer definitions are terrain-wide, so they are read once
+            // here rather than per tile.
+            if (panelTerrain)
+                panelTerrain->loadFoliageLayers(projectPath / "Library" / "Terrains");
+
+            for (const auto &pair : terrainManager->getTiles())
+                worldLoadTerrainTiles.push_back(pair.second.get());
+
+            worldLoadPhase = 7;
+            break;
+        }
+        case 7: // Terrain pass 1 — read every tile payload before building.
+        {
+            // Reading all payloads before any mesh is built matters: stitching
+            // averages each shared edge with its neighbour, so interleaving
+            // load/rebuild made tiles stitch against neighbours that still held
+            // construction-time zeros, leaving seams.
+            fs::path libDir = projectPath / "Library" / "Terrains";
+            while (worldLoadTileIndex < worldLoadTerrainTiles.size())
+            {
+                kTerrain *tile = worldLoadTerrainTiles[worldLoadTileIndex++];
+                if (!tile || !tile->getMesh())
+                    continue;
+
+                kString uuid = tile->getMesh()->getUuid();
+                kString hFile = libDir.string() + "/" + uuid + ".height";
+                kString sFile = libDir.string() + "/" + uuid + ".splat";
+                if (fs::exists(hFile))
+                    tile->loadHeightData(hFile);
+                if (fs::exists(sFile))
+                    tile->loadSplatMap(sFile);
+
+                if (worldLoadTerrainTiles.size() > 0)
+                    worldLoadProgress = 0.9f + 0.05f *
+                        ((float)worldLoadTileIndex / (float)worldLoadTerrainTiles.size());
+                if (overBudget())
+                    return;
+            }
+            worldLoadTileIndex = 0;
+            worldLoadPhase = 8;
+            worldLoadStatus = "Building terrain...";
+            break;
+        }
+        case 8: // Terrain pass 2 — build the GPU meshes.
+        {
+            while (worldLoadTileIndex < worldLoadTerrainTiles.size())
+            {
+                kTerrain *tile = worldLoadTerrainTiles[worldLoadTileIndex++];
+                if (tile && tile->getMesh())
+                    tile->reload(true);
+
+                worldLoadProgress = 0.95f + 0.05f *
+                    ((float)worldLoadTileIndex / (float)worldLoadTerrainTiles.size());
+                if (overBudget())
+                    return;
+            }
+            if (getRenderer())
+                getRenderer()->setOctreeDirty();
+            worldLoadPhase = 9;
+            break;
+        }
+        case 9: // Finish.
+        {
+            worldName = worldLoadPath.stem().string();
+            worldPath = worldLoadPath;
+            projectSaved = true;
+            refreshWindowTitle();
+
+            if (panelHierarchy)
+                panelHierarchy->refreshList();
+
+            std::cout << "World loaded: " << worldLoadPath << "\n";
+
+            worldLoadProgress = 1.0f;
+            worldLoading = false;
+            worldLoadPhase = 0;
+            worldLoadData = json();
+            worldLoadScenes.clear();
+            worldLoadTerrainTiles.clear();
+            return;
+        }
+        default:
+            worldLoading = false;
+            worldLoadPhase = 0;
+            return;
+        }
     }
+}
 
-    // Second pass: rebuild runtime materials from the per-object material UUIDs
-    // restored during load. Done here (not in loadObjectFromJson) because it
-    // needs fileMap to resolve a UUID to its .mat path.
-    reapplyStoredMaterials();
-
-    // Restore the editor viewport camera to where it was when saved. Orbit
-    // pivot/distance are staged for main.cpp via editorCamLoadPending so its
-    // interaction state matches the restored pose.
-    if (editorCamera && data.contains("editor_camera") && data["editor_camera"].is_object())
+void Manager::loadWorld(const kString &path)
+{
+    // Synchronous compatibility entry point: queue the load, then pump the
+    // state machine to completion. Interactive callers use requestLoadWorld()
+    // so the main loop can render the progress overlay while the work runs.
+    requestLoadWorld(path);
+    while (worldLoading)
     {
-        const json &ec = data["editor_camera"];
-        if (ec.contains("position"))
-        {
-            const auto &p = ec["position"];
-            editorCamera->setPosition(kVec3(p.value("x", 0.0f), p.value("y", 0.0f), p.value("z", 0.0f)));
-        }
-        if (ec.contains("rotation"))
-        {
-            const auto &r = ec["rotation"];
-            // glm::quat ctor is (w, x, y, z).
-            editorCamera->setRotation(kQuat(
-                r.value("w", 1.0f), r.value("x", 0.0f), r.value("y", 0.0f), r.value("z", 0.0f)));
-        }
-        if (ec.contains("orbit_pivot"))
-        {
-            const auto &op = ec["orbit_pivot"];
-            editorCamOrbitPivot = kVec3(op.value("x", 0.0f), op.value("y", 0.0f), op.value("z", 0.0f));
-        }
-        editorCamOrbitDistance = ec.value("orbit_distance", editorCamOrbitDistance);
-        if (ec.contains("fov"))
-            editorCamera->setFOV(ec.value("fov", 60.0f));
-        if (ec.contains("near_clip"))
-            editorCamera->setNearClip(ec.value("near_clip", 0.1f));
-        if (ec.contains("far_clip"))
-            editorCamera->setFarClip(ec.value("far_clip", 10000.0f));
-        editorCamLoadPending = true;
+        updateWorldLoading();
+        // The first phase waits on the parse worker; yield so it can finish.
+        if (worldLoading && worldLoadPhase == 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+}
 
-    worldName = loadPath.stem().string();
-    worldPath = loadPath;
-    projectSaved = true;
-    refreshWindowTitle();
-
-    // Walk all loaded terrain tiles and load their height/splat data.
-    // (The kTerrain objects were created by loadObjectFromJson but the
-    // data files need to be loaded from Library/Terrains/.)
-    if (terrainManager && projectOpened)
+void Manager::drawWorldLoadingOverlay()
+{
+    if (worldLoading && !worldLoadPopupOpened)
     {
-        // Pass 1 — read every tile's payload BEFORE any mesh is built. Stitching
-        // averages each shared edge with its neighbour, so interleaving
-        // "load tile / rebuild tile" made a tile stitch against neighbours that
-        // still held their construction-time zeros, and the tile whose data got
-        // folded afterwards never had its mesh refreshed. That is what left hard
-        // steps ("seams") between loaded tiles.
-        fs::path libDir = projectPath / "Library" / "Terrains";
-
-        // Foliage layer definitions are terrain-wide, so they are read once here
-        // rather than per tile.
-        if (panelTerrain)
-            panelTerrain->loadFoliageLayers(libDir);
-
-        for (auto &pair : terrainManager->getTiles())
-        {
-            kTerrain *tile = pair.second.get();
-            if (!tile || !tile->getMesh())
-                continue;
-
-            kString uuid = tile->getMesh()->getUuid();
-            kString hFile = libDir.string() + "/" + uuid + ".height";
-            kString sFile = libDir.string() + "/" + uuid + ".splat";
-            if (fs::exists(hFile))
-                tile->loadHeightData(hFile);
-            if (fs::exists(sFile))
-                tile->loadSplatMap(sFile);
-        }
-
-        // Pass 2 — build the meshes now that every neighbour's data is final.
-        // loadHeightData only updates the CPU arrays; reload() builds the GPU mesh
-        // and stitches the seams against complete data.
-        for (auto &pair : terrainManager->getTiles())
-        {
-            kTerrain *tile = pair.second.get();
-            if (tile && tile->getMesh())
-                tile->reload(true);
-        }
-
-        if (getRenderer())
-            getRenderer()->setOctreeDirty();
+        ImGui::OpenPopup("Loading World##kemena_worldload");
+        worldLoadPopupOpened = true;
     }
+    if (!worldLoadPopupOpened)
+        return;
 
-    if (panelHierarchy)
-        panelHierarchy->refreshList();
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
+                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Appearing);
 
-    std::cout << "World loaded: " << loadPath << "\n";
+    if (ImGui::BeginPopupModal("Loading World##kemena_worldload", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+    {
+        if (worldLoading)
+        {
+            ImGui::TextUnformatted(worldLoadStatus.c_str());
+
+            float p = worldLoadProgress;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            ImGui::ProgressBar(p, ImVec2(380.0f, 0.0f));
+
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", worldLoadPath.filename().string().c_str());
+        }
+        else
+        {
+            ImGui::CloseCurrentPopup();
+            worldLoadPopupOpened = false;
+        }
+        ImGui::EndPopup();
+    }
+    else
+    {
+        worldLoadPopupOpened = false;
+    }
 }
 
 void Manager::loadDefaultWorkspace()

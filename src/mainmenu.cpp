@@ -682,7 +682,7 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 											{"World Files", "*.world", "All Files", "*"})
 								 .result();
 				if (!files.empty())
-					manager->loadWorld(files[0]);
+					manager->requestLoadWorld(files[0]);
 			}
 			if (gui->menuItem("Open Recent World", "", false, manager->projectOpened))
 			{

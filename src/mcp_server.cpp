@@ -850,7 +850,34 @@ nlohmann::json McpServer::invokeTool(const std::string &name, const nlohmann::js
         "kemena_list_scene_objects",
         "kemena_set_panel_visibility",
         "kemena_console_log",
-        "kemena_select_object"};
+        "kemena_select_object",
+        // AngelScript / scripting
+        "kemena_script_api",
+        "kemena_list_scripts",
+        "kemena_read_script",
+        "kemena_write_script",
+        "kemena_compile_script",
+        "kemena_attach_script",
+        "kemena_detach_script",
+        "kemena_list_object_scripts",
+        "kemena_set_script_active",
+        // Play mode
+        "kemena_play_mode",
+        // Scene editing
+        "kemena_create_object",
+        "kemena_delete_object",
+        "kemena_duplicate_object",
+        "kemena_rename_object",
+        "kemena_set_object_transform",
+        "kemena_get_object",
+        "kemena_set_object_active",
+        "kemena_reparent_object",
+        // Console / history / assets
+        "kemena_get_console_log",
+        "kemena_undo",
+        "kemena_redo",
+        "kemena_save_scene",
+        "kemena_list_assets"};
 
     if (std::find(queuedTools.begin(), queuedTools.end(), name) != queuedTools.end())
     {
@@ -1120,6 +1147,440 @@ nlohmann::json McpServer::buildToolList()
             {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
                          {"openWorldHint", false}}}});
+
+    // =======================================================================
+    // AngelScript scripting API
+    // =======================================================================
+
+    tools.push_back({
+        {"name", "kemena_script_api"},
+        {"title", "AngelScript API Reference"},
+        {"description",
+         "Return every type, method, global function, global property, enum and "
+         "lifecycle event registered with the running world's AngelScript host. "
+         "This is the authoritative list of everything a Kemena3D script can call."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"typeFilter", {
+                    {"type", "string"},
+                    {"description", "Optional case-insensitive substring used to filter type names."}}},
+                {"includeMethods", {
+                    {"type", "boolean"},
+                    {"description", "Include per-type method declarations."},
+                    {"default", true}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_list_scripts"},
+        {"title", "List Script Assets"},
+        {"description",
+         "List the project's AngelScript (.as) and visual-script (.logic) assets, "
+         "including each script's path, registered asset UUID (when known) and the "
+         "scene objects it is attached to."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_read_script"},
+        {"title", "Read Script Source"},
+        {"description",
+         "Read the AngelScript source of a script by path. Paths may be relative "
+         "to the project's Assets/ folder or absolute."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {
+                    {"type", "string"},
+                    {"description", "Script path (.as). Relative to Assets/ or absolute."}}}}},
+            {"required", nlohmann::json::array({"path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_write_script"},
+        {"title", "Write Script Source"},
+        {"description",
+         "Create or overwrite an AngelScript (.as) source file inside the project's "
+         "Assets/ folder. Parent folders are created as needed and the asset registry "
+         "is refreshed afterwards."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {
+                    {"type", "string"},
+                    {"description", "Destination .as path, relative to Assets/ or absolute."}}},
+                {"source", {
+                    {"type", "string"},
+                    {"description", "Full AngelScript source to write."}}},
+                {"overwrite", {
+                    {"type", "boolean"},
+                    {"description", "Allow replacing an existing file."},
+                    {"default", true}}}}},
+            {"required", nlohmann::json::array({"path", "source"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_compile_script"},
+        {"title", "Compile Script"},
+        {"description",
+         "Compile one AngelScript source file to bytecode and return the compiler "
+         "diagnostics. On success the bytecode is written under Library/Scripts/."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {
+                    {"type", "string"},
+                    {"description", "Script path (.as). Relative to Assets/ or absolute."}}}}},
+            {"required", nlohmann::json::array({"path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_attach_script"},
+        {"title", "Attach Script"},
+        {"description",
+         "Attach an AngelScript asset to a scene object as a script component."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the scene object to attach the script to."}}},
+                {"path", {
+                    {"type", "string"},
+                    {"description", "Script path (.as or .logic). Relative to Assets/ or absolute."}}},
+                {"active", {
+                    {"type", "boolean"},
+                    {"description", "Whether the script component starts enabled."},
+                    {"default", true}}}}},
+            {"required", nlohmann::json::array({"objectUuid", "path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_detach_script"},
+        {"title", "Detach Script"},
+        {"description", "Remove one script component from a scene object by component UUID."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the scene object."}}},
+                {"componentUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the script component (attachment) to remove."}}}}},
+            {"required", nlohmann::json::array({"objectUuid", "componentUuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_list_object_scripts"},
+        {"title", "List Object Scripts"},
+        {"description", "List every script component attached to a scene object."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the scene object."}}}}},
+            {"required", nlohmann::json::array({"objectUuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_script_active"},
+        {"title", "Enable/Disable Script"},
+        {"description", "Enable or disable one script component on a scene object."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the scene object."}}},
+                {"componentUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the script component."}}},
+                {"active", {
+                    {"type", "boolean"},
+                    {"description", "true to enable, false to disable."}}}}},
+            {"required", nlohmann::json::array({"objectUuid", "componentUuid", "active"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    // =======================================================================
+    // Play-mode / runtime control
+    // =======================================================================
+
+    tools.push_back({
+        {"name", "kemena_play_mode"},
+        {"title", "Play Mode Control"},
+        {"description",
+         "Control the in-editor game panel: play, pause, resume, stop, or query the "
+         "current play state. Play compiles and starts attached scripts and physics."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"action", {
+                    {"type", "string"},
+                    {"description", "Play-mode action to perform."},
+                    {"enum", nlohmann::json::array({"play", "pause", "resume", "stop", "status"})},
+                    {"default", "status"}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    // =======================================================================
+    // Scene-object editing
+    // =======================================================================
+
+    tools.push_back({
+        {"name", "kemena_create_object"},
+        {"title", "Create Scene Object"},
+        {"description",
+         "Create a scene object (empty, a mesh primitive, a light, a camera or an "
+         "audio emitter) in the active scene and select it."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"type", {
+                    {"type", "string"},
+                    {"description", "Kind of object to create."},
+                    {"enum", nlohmann::json::array({
+                        "empty", "cube", "sphere", "capsule", "cylinder", "plane",
+                        "sun", "pointlight", "spotlight", "camera", "audio"})},
+                    {"default", "empty"}}},
+                {"name", {
+                    {"type", "string"},
+                    {"description", "Optional display name for the new object."}}},
+                {"parentUuid", {
+                    {"type", "string"},
+                    {"description", "Optional UUID of an object to parent the new object under."}}},
+                {"position", {
+                    {"type", "array"},
+                    {"description", "Optional local position [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_delete_object"},
+        {"title", "Delete Scene Object"},
+        {"description", "Delete a scene object (and its children) by UUID."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to delete."}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_duplicate_object"},
+        {"title", "Duplicate Scene Object"},
+        {"description", "Duplicate a scene object by UUID and select the duplicate."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to duplicate."}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_rename_object"},
+        {"title", "Rename Scene Object"},
+        {"description", "Rename a scene object by UUID."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to rename."}}},
+                {"name", {
+                    {"type", "string"},
+                    {"description", "New display name."}}}}},
+            {"required", nlohmann::json::array({"uuid", "name"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_object_transform"},
+        {"title", "Set Object Transform"},
+        {"description",
+         "Set an object's local position, Euler rotation (degrees) and/or scale."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to transform."}}},
+                {"position", {
+                    {"type", "array"},
+                    {"description", "Local position [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}},
+                {"rotationEuler", {
+                    {"type", "array"},
+                    {"description", "Local Euler rotation in degrees [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}},
+                {"scale", {
+                    {"type", "array"},
+                    {"description", "Local scale [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_get_object"},
+        {"title", "Get Scene Object"},
+        {"description",
+         "Return detailed information about one scene object: transform, parent, "
+         "children, tags/layer, attached scripts and prefab reference."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to inspect."}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_object_active"},
+        {"title", "Activate/Deactivate Object"},
+        {"description", "Show or hide (activate/deactivate) a scene object by UUID."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object."}}},
+                {"active", {
+                    {"type", "boolean"},
+                    {"description", "true to activate, false to deactivate."}}}}},
+            {"required", nlohmann::json::array({"uuid", "active"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_reparent_object"},
+        {"title", "Reparent Object"},
+        {"description",
+         "Reparent a scene object under another object (or the scene root when "
+         "parentUuid is empty), preserving its world transform."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the object to reparent."}}},
+                {"parentUuid", {
+                    {"type", "string"},
+                    {"description", "UUID of the new parent, or empty for scene root."}}}}},
+            {"required", nlohmann::json::array({"uuid", "parentUuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    // =======================================================================
+    // Console, undo/redo, save, assets
+    // =======================================================================
+
+    tools.push_back({
+        {"name", "kemena_get_console_log"},
+        {"title", "Read Console Log"},
+        {"description",
+         "Return the most recent lines from the editor Console, optionally filtered "
+         "to a single severity level."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"tail", {
+                    {"type", "integer"},
+                    {"description", "Number of trailing lines to return."},
+                    {"default", 100},
+                    {"minimum", 1}}},
+                {"level", {
+                    {"type", "string"},
+                    {"description", "Optional severity filter."},
+                    {"enum", nlohmann::json::array({"info", "warning", "error"})}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_undo"},
+        {"title", "Undo"},
+        {"description", "Undo the most recent editor action."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_redo"},
+        {"title", "Redo"},
+        {"description", "Redo the most recently undone editor action."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_save_scene"},
+        {"title", "Save Scene"},
+        {"description", "Save the active world/scene to disk."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_list_assets"},
+        {"title", "List Project Assets"},
+        {"description",
+         "List project assets tracked by the asset registry, optionally filtered by "
+         "type (mesh, material, image, script, animator, world, ...)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"type", {
+                    {"type", "string"},
+                    {"description", "Optional asset type filter (case-insensitive)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
 
     return tools;
 }

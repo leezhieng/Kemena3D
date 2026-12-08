@@ -14,6 +14,9 @@
 #include <sstream>
 #include <iomanip>
 #include <memory>
+#include <thread>
+#include <mutex>
+#include <atomic>
 
 #include <kemena/kwindow.h>
 #include <kemena/kworld.h>
@@ -605,6 +608,34 @@ public:
      *  context and with the prefab asset manager (see the note in the impl). */
     void applyDefaultSkyboxToPrefab();
     void loadWorld(const kString &path);
+
+    /**
+     * @brief Queues a .world file to be loaded incrementally.
+     *
+     * Unlike the synchronous loadWorld(), this returns immediately; the actual
+     * load is advanced a little each frame by updateWorldLoading() so the editor
+     * keeps rendering a progress overlay instead of freezing on large scenes.
+     * The request is ignored while a load is already in progress.
+     *
+     * @param path Absolute path to the .world file.
+     */
+    void requestLoadWorld(const kString &path);
+
+    /**
+     * @brief Advances the pending incremental world load.
+     *
+     * Call once per frame from the main loop, with the world renderer's driver
+     * current (object/terrain creation uploads GPU resources). Work is capped by
+     * a small per-frame time budget.
+     */
+    void updateWorldLoading();
+
+    /** @brief Draws the modal "Loading World" progress overlay if a load is active. */
+    void drawWorldLoadingOverlay();
+
+    /** @brief True while a deferred world load is in progress. */
+    bool isWorldLoading() const { return worldLoading; }
+
     void loadDefaultWorldInto(kScene *target);
     void loadDefaultWorkspace();
     void loadProjectWorkspace();
@@ -1109,6 +1140,31 @@ public:
     kVec3 editorCamOrbitPivot = kVec3(0.0f, 3.5f, 0.0f);
     float editorCamOrbitDistance = 14.0f;
     bool editorCamLoadPending = false;
+
+    // --- Incremental world loading -----------------------------------------
+    // A large world is streamed in across frames by updateWorldLoading(). The
+    // parsed JSON, the created scenes and the terrain tiles are held here so a
+    // load can be paused and resumed between frames without losing progress.
+    bool worldLoading = false;              ///< True while a deferred load is active.
+    int worldLoadPhase = 0;                 ///< State machine phase (0 = idle).
+    float worldLoadProgress = 0.0f;         ///< 0..1 progress for the overlay.
+    kString worldLoadStatus;                ///< Human-readable phase description.
+    fs::path worldLoadPath;                 ///< File currently being loaded.
+    json worldLoadData;                     ///< Parsed .world JSON (owned during load).
+    std::thread worldLoadParseThread;       ///< Worker that reads/parses the .world.
+    std::mutex worldLoadParseMutex;         ///< Guards worldLoadData / error during parse.
+    std::atomic<bool> worldLoadParseDone{false}; ///< Set when the worker finishes.
+    kString worldLoadParseError;            ///< Parse error reported by the worker.
+    std::vector<kScene *> worldLoadOldScenes;   ///< Previous scenes being torn down.
+    std::vector<kScene *> worldLoadScenes;      ///< Newly created scenes, by JSON index.
+    std::vector<kTerrain *> worldLoadTerrainTiles; ///< Terrain tiles for the data passes.
+    size_t worldLoadOldSceneIndex = 1;      ///< Current old scene during teardown.
+    size_t worldLoadSceneIndex = 0;         ///< Current scene during object/material load.
+    size_t worldLoadObjectIndex = 0;        ///< Current object within the scene.
+    size_t worldLoadTotalObjects = 0;       ///< Object count for the progress bar.
+    size_t worldLoadLoadedObjects = 0;      ///< Objects loaded so far.
+    size_t worldLoadTileIndex = 0;          ///< Current terrain tile during data passes.
+    bool worldLoadPopupOpened = false;      ///< Whether the overlay popup was opened.
 
     // --- Preview world (for prefab / particle / animator preview) ---
     kWorld *previewWorld = nullptr;    ///< Standalone world for asset preview, separate from the game world.

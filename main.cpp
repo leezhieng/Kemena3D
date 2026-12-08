@@ -229,8 +229,9 @@ int main()
 		}
 		else if (endsWith(".world"))
 		{
-			// Load the world into the viewport, then show and focus the World panel.
-			manager->loadWorld(path);
+			// Queue the world load; the main loop streams it in with a progress
+			// overlay so a large scene does not freeze the editor.
+			manager->requestLoadWorld(path);
 			showPanel.world = true;
 			pendingFocusWindow = "World";
 		}
@@ -984,6 +985,13 @@ int main()
 			}
 		}
 
+		// Drive a pending incremental world load. This runs on the main thread
+		// with the world driver current because object/terrain creation uploads
+		// GPU resources. updateWorldLoading() is time-budgeted, so the editor
+		// keeps rendering while a large scene streams in.
+		if (manager->isWorldLoading())
+			manager->updateWorldLoading();
+
 		renderer->clear();
 
 		// PrefabPreview mode is now handled by its OWN renderer + world
@@ -1457,6 +1465,9 @@ int main()
 		mainmenu->drawAbout();
 
 		manager->drawNewProjectDialog();
+
+		// Progress overlay shown while a world load is streamed in.
+		manager->drawWorldLoadingOverlay();
 
 		gui->canvasEnd();
 
