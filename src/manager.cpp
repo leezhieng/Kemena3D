@@ -7,6 +7,7 @@
 #include "mainmenu.h" // for showPanel / savedWorkspaceFileName
 
 #include <kemena/kpackage.h>
+#include <kemena/kscriptbindings.h>
 
 #include <stb/stb_image.h>
 #include <stb/stb_image_write.h>
@@ -20,6 +21,7 @@
 #include <kemena/klight.h>
 #include <kemena/kcamera.h>
 #include <kemena/kdecal.h>
+#include <kemena/klightingprobe.h>
 #include <kemena/kmeshgenerator.h>
 #include <kemena/kshadernode.h>
 #include <kemena/kscriptgraph.h>
@@ -35,6 +37,10 @@
 #include <ctime>
 #include <cstdlib>
 #include <cmath>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -359,6 +365,8 @@ bool Manager::executeNewProject(const kString& name, const fs::path& dir, bool c
         renderer->setEnableObjectPicking(true);
 
     projectPath = fullPath;
+    kemena::setCinematicBasePath(projectPath.string());
+    kemena::setParticleAssetBasePath(projectPath.string());
     currentDir.clear();
     currentDir.push_back("Assets");
 
@@ -375,7 +383,7 @@ bool Manager::executeNewProject(const kString& name, const fs::path& dir, bool c
 
     // Initialize publish settings with the project name
     publishSettings = PublishSettings();
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         publishSettings.platforms[i].gameName = name;
         publishSettings.platforms[i].title = name;
@@ -506,6 +514,8 @@ bool Manager::openProject()
         renderer->setEnableObjectPicking(true);
 
     projectPath = path;
+    kemena::setCinematicBasePath(projectPath.string());
+    kemena::setParticleAssetBasePath(projectPath.string());
     currentDir.clear();
     currentDir.push_back("Assets");
 
@@ -608,6 +618,8 @@ bool Manager::openProjectFromPath(const kString &path)
         renderer->setEnableObjectPicking(true);
 
     projectPath = path;
+    kemena::setCinematicBasePath(projectPath.string());
+    kemena::setParticleAssetBasePath(projectPath.string());
     currentDir.clear();
     currentDir.push_back("Assets");
 
@@ -1887,6 +1899,7 @@ void Manager::startBatchImport(const std::vector<ImportTask> &tasks)
 				opt.scaleFactor = settings.value("scaleFactor", 1.0f);
 				opt.tangents = settings.value("tangents", 0);
 				opt.importAnimation = settings.value("importAnimation", true);
+				opt.generateLightmapUV = settings.value("generateLightmapUV", false);
 
 				std::string err;
 				task.success = convertMeshToGlbEx(task.inputPath, task.outputPath, opt, &err, &task.warnings);
@@ -4383,52 +4396,461 @@ void Manager::collectWorldAssetPaths(const fs::path &worldPath, std::set<kString
     walkJson(worldJson);
 }
 
+// ---------------------------------------------------------------------------
+// Publish helpers
+// ---------------------------------------------------------------------------
+
+/** @brief Directory containing the running editor executable. */
+static fs::path publishExeDir()
+{
+#ifdef _WIN32
+    char buf[MAX_PATH] = {0};
+    DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH)
+        return fs::path(buf).parent_path();
+#endif
+    return fs::current_path();
+}
+
+/** @brief Finds the built generic player next to the editor or in the source tree. */
+static fs::path findRuntimeTemplateFolder()
+{
+    const char *rels[] = {
+        "Kemena3D-Runtime/bin/Release/Kemena3DRuntime.exe",
+        "Kemena3D-Runtime/bin/Release/Kemena3DRuntime",
+        "Kemena3D-Runtime/bin/Debug/Kemena3DRuntime.exe",
+        "Kemena3D-Runtime/bin/Debug/Kemena3DRuntime"};
+
+    std::vector<fs::path> starts = {publishExeDir(), fs::current_path()};
+    for (const fs::path &start : starts)
+    {
+        fs::path dir = start;
+        for (int depth = 0; depth < 6; ++depth)
+        {
+            for (const char *rel : rels)
+            {
+                std::error_code ec;
+                fs::path p = dir / rel;
+                if (fs::exists(p, ec))
+                    return p.parent_path();
+            }
+            fs::path parent = dir.parent_path();
+            if (parent == dir || parent.empty())
+                break;
+            dir = parent;
+        }
+    }
+    return {};
+}
+
+/** @brief Locates a tool in the Android SDK build-tools directory. */
+static fs::path findAndroidBuildTool(const std::string &toolName)
+{
+#ifdef _WIN32
+    std::vector<std::string> sdkRoots;
+    const char *envs[] = {"ANDROID_HOME", "ANDROID_SDK_ROOT"};
+    for (const char *e : envs)
+    {
+        const char *v = std::getenv(e);
+        if (v != nullptr && *v != '\0')
+            sdkRoots.push_back(v);
+    }
+    const char *profile = std::getenv("USERPROFILE");
+    if (profile != nullptr && *profile != '\0')
+        sdkRoots.push_back(std::string(profile) + "\\AppData\\Local\\Android\\Sdk");
+    sdkRoots.push_back("C:\\Android\\Sdk");
+    for (const std::string &root : sdkRoots)
+    {
+        fs::path buildTools = fs::path(root) / "build-tools";
+        std::error_code ec;
+        if (!fs::is_directory(buildTools, ec))
+            continue;
+        std::vector<fs::path> versions;
+        for (const auto &entry : fs::directory_iterator(buildTools, ec))
+            if (entry.is_directory(ec))
+                versions.push_back(entry.path());
+        std::sort(versions.begin(), versions.end(),
+                  [](const fs::path &a, const fs::path &b)
+                  {
+                      return a.filename().string() > b.filename().string();
+                  });
+        for (const auto &dir : versions)
+        {
+            fs::path p = dir / (toolName + ".bat");
+            if (fs::exists(p, ec))
+                return p;
+            p = dir / (toolName + ".exe");
+            if (fs::exists(p, ec))
+                return p;
+        }
+    }
+#else
+    (void)toolName;
+#endif
+    return {};
+}
+
+static std::string quotePath(const fs::path &p)
+{
+    return "\"" + p.string() + "\"";
+}
+
+/** @brief Runs a shell command. On Windows the whole command is wrapped in
+ *  extra quotes so MSVC's system() does not let cmd strip the leading quote of
+ *  a quoted executable path (e.g. zipalign under the Android SDK). */
+static int runShell(const std::string &cmd)
+{
+#ifdef _WIN32
+    return std::system(("\"" + cmd + "\"").c_str());
+#else
+    return std::system(cmd.c_str());
+#endif
+}
+
+/** @brief Injects the game package into a template APK, then aligns and signs it. */
+static bool buildAndroidApkFromTemplate(const fs::path &templateApk,
+                                        const fs::path &pakPath,
+                                        const fs::path &configPath,
+                                        const fs::path &outDir,
+                                        const fs::path &debugKeystore,
+                                        const std::string &gameName,
+                                        std::string &message)
+{
+    std::error_code ec;
+    fs::path work = outDir / ("_apk_" + gameName);
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+
+#ifdef _WIN32
+    std::string extract = "tar -xf " + quotePath(templateApk) + " -C " + quotePath(work);
+#else
+    std::string extract = "unzip -q -o " + quotePath(templateApk) + " -d " + quotePath(work);
+#endif
+    if (runShell(extract) != 0)
+    {
+        message = "Android publish failed: could not extract the template APK.";
+        return false;
+    }
+
+    // The player may look for the package under the game name, "game.pak" or
+    // "data.pak"; provide all of them so any template convention works.
+    fs::path assets = work / "assets";
+    fs::create_directories(assets, ec);
+    for (const char *name : {".pak", "data.pak", "game.pak"})
+    {
+        std::string filename = std::string(name) == ".pak" ? gameName + ".pak" : std::string(name);
+        fs::copy_file(pakPath, assets / filename, fs::copy_options::overwrite_existing, ec);
+    }
+    if (fs::exists(configPath, ec))
+        fs::copy_file(configPath, assets / "game.config", fs::copy_options::overwrite_existing, ec);
+    if (ec)
+    {
+        message = "Android publish failed: could not inject the package into the APK.";
+        return false;
+    }
+
+    fs::path unsignedApk = outDir / (gameName + "_unsigned.apk");
+    fs::remove(unsignedApk, ec);
+#ifdef _WIN32
+    fs::path zipPath = outDir / (gameName + "_unsigned.zip");
+    fs::remove(zipPath, ec);
+    // List the top-level entries explicitly: passing "." would prefix every
+    // zip entry with "./", which is not valid for an APK.
+    std::string entries;
+    for (const auto &entry : fs::directory_iterator(work, ec))
+        entries += " " + quotePath(entry.path().filename());
+    std::string zipCmd = "tar -a -cf " + quotePath(zipPath) + " -C " + quotePath(work) + entries;
+    if (runShell(zipCmd) != 0)
+    {
+        message = "Android publish failed: could not repackage the APK.";
+        return false;
+    }
+    fs::rename(zipPath, unsignedApk, ec);
+#else
+    std::string zipCmd = "cd " + quotePath(work) + " && zip -qr " + quotePath(unsignedApk) + " .";
+    if (runShell(zipCmd) != 0)
+    {
+        message = "Android publish failed: could not repackage the APK.";
+        return false;
+    }
+#endif
+    fs::remove_all(work, ec);
+    if (ec || !fs::exists(unsignedApk, ec))
+    {
+        message = "Android publish failed: could not write the APK.";
+        return false;
+    }
+
+    fs::path zipalign = findAndroidBuildTool("zipalign");
+    fs::path apksigner = findAndroidBuildTool("apksigner");
+    fs::path finalApk = outDir / (gameName + ".apk");
+    fs::remove(finalApk, ec);
+    bool signedOk = false;
+
+    std::cerr << "Publish(Android): zipalign=" << zipalign << " apksigner=" << apksigner << "\n";
+    if (!zipalign.empty() && !apksigner.empty())
+    {
+        fs::path aligned = outDir / (gameName + "_aligned.apk");
+        fs::remove(aligned, ec);
+        std::string alignCmd = quotePath(zipalign) + " -p -f 4 " +
+                               quotePath(unsignedApk) + " " + quotePath(aligned);
+        int alignResult = runShell(alignCmd);
+        std::cerr << "Publish(Android): zipalign exit=" << alignResult << "\n";
+        if (alignResult == 0 && fs::exists(aligned, ec))
+        {
+            if (!fs::exists(debugKeystore, ec))
+            {
+                std::string keytool = "keytool";
+                const char *jh = std::getenv("JAVA_HOME");
+                if (jh != nullptr && *jh != '\0')
+                {
+                    fs::path kt = fs::path(jh) / "bin" / "keytool.exe";
+                    if (fs::exists(kt, ec))
+                        keytool = quotePath(kt);
+                }
+                std::string gen = keytool + " -genkeypair -keystore " + quotePath(debugKeystore) +
+                                  " -storepass android -alias androiddebugkey -keypass android" +
+                                  " -keyalg RSA -keysize 2048 -validity 10000" +
+                                  " -dname \"CN=Android Debug,O=Android,C=US\"";
+                std::cerr << "Publish(Android): keytool: " << gen << "\n";
+                std::cerr << "Publish(Android): keytool exit=" << runShell(gen) << "\n";
+            }
+            if (fs::exists(debugKeystore, ec))
+            {
+                // apksigner.bat needs JAVA_HOME; running apksigner.jar through
+                // java on PATH works even when JAVA_HOME is not set.
+                fs::path apkSignerJar = apksigner.parent_path() / "lib" / "apksigner.jar";
+                std::string signer = fs::exists(apkSignerJar, ec)
+                                         ? "java -jar " + quotePath(apkSignerJar)
+                                         : quotePath(apksigner);
+                std::string signCmd = signer + " sign --ks " + quotePath(debugKeystore) +
+                                      " --ks-pass pass:android --key-pass pass:android --out " +
+                                      quotePath(finalApk) + " " + quotePath(aligned);
+                std::cerr << "Publish(Android): sign: " << signCmd << "\n";
+                int signResult = runShell(signCmd);
+                std::cerr << "Publish(Android): sign exit=" << signResult << "\n";
+                signedOk = (signResult == 0 && fs::exists(finalApk, ec));
+            }
+            fs::remove(aligned, ec);
+        }
+    }
+
+    if (!signedOk)
+    {
+        fs::copy_file(unsignedApk, finalApk, fs::copy_options::overwrite_existing, ec);
+        fs::remove(unsignedApk, ec);
+        message = "Android APK written unsigned (no signing tools/keystore; sign it before installing): " +
+                  finalApk.string();
+        return true;
+    }
+    fs::remove(unsignedApk, ec);
+    message = "Android APK signed and written: " + finalApk.string();
+    return true;
+}
+
+/** @brief Builds the APK from an Android Gradle template project. */
+static bool buildAndroidApkFromGradle(const fs::path &projectDir,
+                                      const fs::path &pakPath,
+                                      const fs::path &configPath,
+                                      const fs::path &outDir,
+                                      const std::string &gameName,
+                                      std::string &message)
+{
+    std::error_code ec;
+    fs::path work = outDir / "_android_project";
+    fs::remove_all(work, ec);
+    fs::copy(projectDir, work, fs::copy_options::recursive, ec);
+    if (ec)
+    {
+        message = "Android publish failed: could not copy the Gradle project.";
+        return false;
+    }
+
+    fs::path assets = work / "app" / "src" / "main" / "assets";
+    fs::create_directories(assets, ec);
+    fs::copy_file(pakPath, assets / (gameName + ".pak"), fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(pakPath, assets / "game.pak", fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(pakPath, assets / "data.pak", fs::copy_options::overwrite_existing, ec);
+    if (fs::exists(configPath, ec))
+        fs::copy_file(configPath, assets / "game.config", fs::copy_options::overwrite_existing, ec);
+
+#ifdef _WIN32
+    fs::path gradlew = work / "gradlew.bat";
+    if (!fs::exists(gradlew, ec))
+    {
+        message = "Android publish failed: gradlew.bat not found in the template.";
+        return false;
+    }
+    std::string cmd = "cd /d " + quotePath(work) + " && gradlew.bat assembleDebug";
+#else
+    fs::path gradlew = work / "gradlew";
+    if (!fs::exists(gradlew, ec))
+    {
+        message = "Android publish failed: gradlew not found in the template.";
+        return false;
+    }
+    std::string cmd = "cd " + quotePath(work) + " && chmod +x gradlew && ./gradlew assembleDebug";
+#endif
+    if (runShell(cmd) != 0)
+    {
+        message = "Android publish failed: Gradle build failed (check ANDROID_HOME and the template).";
+        return false;
+    }
+
+    fs::path found;
+    fs::path apkRoot = work / "app" / "build" / "outputs" / "apk";
+    if (fs::is_directory(apkRoot, ec))
+    {
+        for (const auto &entry : fs::recursive_directory_iterator(apkRoot, ec))
+        {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".apk")
+            {
+                found = entry.path();
+                break;
+            }
+        }
+    }
+    if (found.empty())
+    {
+        message = "Android publish failed: Gradle did not produce an APK.";
+        return false;
+    }
+    fs::path finalApk = outDir / (gameName + ".apk");
+    fs::copy_file(found, finalApk, fs::copy_options::overwrite_existing, ec);
+    message = "Android APK written: " + finalApk.string();
+    return true;
+}
+
 bool Manager::publishGame(int platformIdx)
 {
-    if (!projectOpened) return false;
+    lastPublishMessage.clear();
+    if (!projectOpened || platformIdx < 0 || platformIdx >= 4)
+    {
+        lastPublishMessage = "Publish failed: no project is open.";
+        return false;
+    }
 
     PublishSettings &ps = publishSettings;
     PlatformPublishSettings &plat = ps.platforms[platformIdx];
-    if (!plat.enabled) return false;
+    if (!plat.enabled)
+    {
+        lastPublishMessage = "Publish failed: this platform is disabled.";
+        return false;
+    }
 
-    if (plat.gameName.empty()) plat.gameName = projectName.empty() ? "Game" : projectName;
-    if (plat.title.empty()) plat.title = plat.gameName;
+    if (plat.gameName.empty())
+        plat.gameName = projectName.empty() ? "Game" : projectName;
+    if (plat.title.empty())
+        plat.title = plat.gameName;
+
+    // Publish directory: prompt when it has not been set yet.
     if (plat.outputDir.empty())
     {
-        auto sel = pfd::select_folder("Choose output folder").result();
-        if (sel.empty()) return false;
+        if (!publishAllowDialogs)
+        {
+            lastPublishMessage = "Publish failed: publish directory is not set.";
+            return false;
+        }
+        auto sel = pfd::select_folder("Choose publish output folder").result();
+        if (sel.empty())
+        {
+            lastPublishMessage = "Publish cancelled: no publish directory selected.";
+            return false;
+        }
         plat.outputDir = sel;
     }
 
-    if (plat.templateDir.empty()) plat.templateDir = ps.templateDir;
-    if (plat.templateDir.empty() || !fs::exists(plat.templateDir))
+    std::error_code ec;
+    const bool android = (platformIdx == 1);
+    const bool win = (platformIdx == 0);
+    fs::path outDir = plat.outputDir;
+    fs::create_directories(outDir, ec);
+
+    // ---- Resolve the runtime template --------------------------------------
+    fs::path tplPath = plat.templateDir;
+    bool androidGradle = false;
+
+    if (tplPath.empty())
     {
-        auto sel = pfd::select_folder("Choose runtime template folder").result();
-        if (sel.empty()) return false;
-        plat.templateDir = sel;
+        if (!android)
+        {
+            fs::path detected = findRuntimeTemplateFolder();
+            if (!detected.empty())
+                tplPath = detected;
+        }
+        if (tplPath.empty())
+        {
+            if (!publishAllowDialogs)
+            {
+                lastPublishMessage = android
+                    ? "Android publish failed: no template APK or Gradle project is configured."
+                    : "Publish failed: no runtime template was found.";
+                return false;
+            }
+            auto sel = pfd::select_folder(android ? "Choose Android template folder (APK or Gradle project)"
+                                                  : "Choose runtime template folder").result();
+            if (sel.empty())
+            {
+                lastPublishMessage = "Publish cancelled: no runtime template selected.";
+                return false;
+            }
+            tplPath = sel;
+        }
+        plat.templateDir = tplPath.string();
     }
 
-    std::error_code ec;
-    const bool win = (platformIdx == 0);
+    if (android)
+    {
+        if (fs::is_directory(tplPath, ec))
+        {
+            fs::path templateApk = tplPath / "Kemena3DRuntime.apk";
+            if (!fs::exists(templateApk, ec))
+                templateApk.clear();
+            if (templateApk.empty())
+            {
+                for (const auto &entry : fs::directory_iterator(tplPath, ec))
+                {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".apk")
+                    {
+                        templateApk = entry.path();
+                        break;
+                    }
+                }
+            }
+            if (!templateApk.empty())
+            {
+                tplPath = templateApk;
+            }
+            else if (fs::exists(tplPath / "gradlew.bat", ec) || fs::exists(tplPath / "gradlew", ec))
+            {
+                androidGradle = true;
+            }
+            else
+            {
+                lastPublishMessage =
+                    "Android publish failed: the template must be an .apk, a folder with an .apk, "
+                    "or a Gradle project folder.";
+                return false;
+            }
+        }
+        if (!androidGradle && !fs::exists(tplPath, ec))
+        {
+            lastPublishMessage = "Android publish failed: template not found: " + tplPath.string();
+            return false;
+        }
+    }
+    else if (!fs::is_directory(tplPath, ec))
+    {
+        lastPublishMessage = "Publish failed: runtime template folder not found: " + tplPath.string();
+        return false;
+    }
 
     buildScripts();
     saveWorld();
 
-    fs::path outDir = plat.outputDir;
-    fs::create_directories(outDir, ec);
-
-    for (const auto &entry : fs::directory_iterator(plat.templateDir, ec))
-    {
-        fs::copy(entry.path(), outDir / entry.path().filename(),
-                 fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
-    }
-
-    fs::path runExe = outDir / (win ? "Kemena3DRuntime.exe" : "Kemena3DRuntime");
-    fs::path gameExe = outDir / (win ? (plat.gameName + ".exe") : plat.gameName);
-    if (fs::exists(runExe))
-        fs::rename(runExe, gameExe, ec);
-
+    // ---- Stage the world and its assets ------------------------------------
     fs::path stagingDir = outDir / "_staging";
+    fs::remove_all(stagingDir, ec);
     fs::create_directories(stagingDir, ec);
 
     std::set<kString> allAssets;
@@ -4459,7 +4881,8 @@ bool Manager::publishGame(int platformIdx)
             fs::path defaultWorld = stagingDir / ps.defaultLevel;
             if (fs::exists(defaultWorld))
             {
-                fs::copy(defaultWorld, stagingDir / "scene.world", fs::copy_options::overwrite_existing, ec);
+                fs::copy(defaultWorld, stagingDir / "scene.world",
+                         fs::copy_options::overwrite_existing, ec);
             }
         }
     }
@@ -4475,15 +4898,37 @@ bool Manager::publishGame(int platformIdx)
         }
     }
 
-    auto copyLibIfExists = [&](const char *sub)
+    // Recursive copy that does not depend on the platform's directory-copy
+    // semantics (and creates missing parent folders).
+    auto copyTree = [&](const fs::path &srcDir, const fs::path &dstDir)
     {
-        fs::path srcDir = projectPath / "Library" / sub;
-        fs::path dstDir = stagingDir / "Library" / sub;
-        if (fs::exists(srcDir))
-            fs::copy(srcDir, dstDir, fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+        std::error_code cec;
+        if (!fs::exists(srcDir, cec) || !fs::is_directory(srcDir, cec))
+            return;
+        fs::create_directories(dstDir, cec);
+        for (const auto &entry : fs::recursive_directory_iterator(srcDir, cec))
+        {
+            if (cec)
+                break;
+            if (!entry.is_regular_file(cec))
+                continue;
+            fs::path rel = fs::relative(entry.path(), srcDir, cec);
+            fs::path dst = dstDir / rel;
+            fs::create_directories(dst.parent_path(), cec);
+            fs::copy_file(entry.path(), dst, fs::copy_options::overwrite_existing, cec);
+        }
     };
-    copyLibIfExists("ImportedAssets");
-    copyLibIfExists("Shaders");
+
+    // Assets are referenced relative to the Assets folder in the VFS, so copy
+    // the whole tree to the staging root (materials, textures, prefabs, ...).
+    copyTree(projectPath / "Assets", stagingDir);
+    copyTree(projectPath / "Library" / "ImportedAssets", stagingDir / "Library" / "ImportedAssets");
+    copyTree(projectPath / "Library" / "Terrains", stagingDir / "Library" / "Terrains");
+    copyTree(projectPath / "Library" / "Shaders", stagingDir / "Library" / "Shaders");
+    copyTree(projectPath / "Library" / "Metadata", stagingDir / "Library" / "Metadata");
+    if (fs::exists(projectPath / "Library" / "assets.json"))
+        fs::copy_file(projectPath / "Library" / "assets.json", stagingDir / "Library" / "assets.json",
+                      fs::copy_options::overwrite_existing, ec);
 
     {
         fs::path srcDir = projectPath / "Library" / "Scripts";
@@ -4506,39 +4951,130 @@ bool Manager::publishGame(int platformIdx)
         if (!ps.defaultLevel.empty())
             cfg["default_level"] = ps.defaultLevel;
         std::ofstream cf(stagingDir / "game.config");
-        if (cf.is_open()) cf << cfg.dump(4);
+        if (cf.is_open())
+            cf << cfg.dump(4);
     }
+    fs::path configPath = outDir / "game.config";
+    fs::copy_file(stagingDir / "game.config", configPath, fs::copy_options::overwrite_existing, ec);
 
+    // ---- Package the staged files into <game>.pak --------------------------
     kPackageWriter::Compression comp = kPackageWriter::Compression::Default;
     if (plat.compression == "None") comp = kPackageWriter::Compression::None;
     else if (plat.compression == "Fast") comp = kPackageWriter::Compression::Fast;
     else if (plat.compression == "Best") comp = kPackageWriter::Compression::Best;
 
-    fs::path pakPath = outDir / (plat.gameName + ".kpak");
+    fs::path pakPath = outDir / (plat.gameName + ".pak");
     {
         kPackageWriter writer;
         if (!writer.create(pakPath.string(), stagingDir.string(), comp))
         {
-            std::cerr << "Publish: failed to create package. Falling back to loose files.\n";
-            fs::path dataDir = outDir / "data";
-            fs::create_directories(dataDir, ec);
-            for (const auto &entry : fs::directory_iterator(stagingDir, ec))
-                fs::copy(entry.path(), dataDir / entry.path().filename(),
-                         fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+            fs::remove_all(stagingDir, ec);
+            lastPublishMessage = "Publish failed: could not create " + pakPath.string();
+            return false;
         }
     }
-
     fs::remove_all(stagingDir, ec);
+
+    // ---- Platform finalisation ---------------------------------------------
+    if (android)
+    {
+        std::string msg;
+        bool ok = false;
+        if (androidGradle)
+            ok = buildAndroidApkFromGradle(tplPath, pakPath, configPath, outDir, plat.gameName, msg);
+        else
+            ok = buildAndroidApkFromTemplate(tplPath, pakPath, configPath, outDir,
+                                             projectPath / "Config" / "android_debug.keystore",
+                                             plat.gameName, msg);
+        lastPublishMessage = msg;
+        if (!ok)
+            lastPublishMessage += "\nPackage still written: " + pakPath.string();
+        else
+            lastPublishMessage += "\nPackage: " + pakPath.string();
+        std::cout << "Publish complete: " << outDir << "\n";
+        return ok;
+    }
+
+    // Desktop: copy the runtime template next to the package.
+    for (const auto &entry : fs::directory_iterator(tplPath, ec))
+    {
+        fs::copy(entry.path(), outDir / entry.path().filename(),
+                 fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+    }
+
+    fs::path runExe = outDir / (win ? "Kemena3DRuntime.exe" : "Kemena3DRuntime");
+    fs::path gameExe = outDir / (win ? (plat.gameName + ".exe") : plat.gameName);
+    if (fs::exists(runExe, ec) && runExe != gameExe)
+    {
+        fs::remove(gameExe, ec);
+        fs::rename(runExe, gameExe, ec);
+        if (ec)
+        {
+            lastPublishMessage = "Publish failed: could not rename the runtime executable (" +
+                                 ec.message() + ").";
+            return false;
+        }
+    }
+    else if (!fs::exists(runExe, ec) && !fs::exists(gameExe, ec))
+    {
+        lastPublishMessage = "Publish failed: the template does not contain Kemena3DRuntime.";
+        return false;
+    }
 
     if (win && !plat.iconPath.empty() && fs::exists(plat.iconPath))
     {
-        std::string cmd = "rcedit \"" + gameExe.string() + "\" --set-icon \"" + plat.iconPath + "\"";
-        std::system(cmd.c_str());
+        std::string cmd = "rcedit " + quotePath(gameExe) + " --set-icon " + quotePath(fs::path(plat.iconPath));
+        runShell(cmd);
     }
 
+    const char *platformLabel = win ? "Windows Desktop" : (platformIdx == 2 ? "macOS" : "Linux");
+    lastPublishMessage = std::string("Published ") + plat.gameName + " for " + platformLabel +
+                         "\nExecutable: " + gameExe.string() +
+                         "\nPackage: " + pakPath.string();
     std::cout << "Publish complete: " << outDir << "\n";
     return true;
 }
+static void applyPlatformPublishJson(Manager::PlatformPublishSettings &plat, const json &pj)
+{
+    plat.enabled     = pj.value("enabled", plat.enabled);
+    plat.gameName    = pj.value("game_name", plat.gameName);
+    plat.title       = pj.value("title", plat.title);
+    plat.width       = pj.value("width", plat.width);
+    plat.height      = pj.value("height", plat.height);
+    plat.fullscreen  = pj.value("fullscreen", plat.fullscreen);
+    plat.outputDir   = pj.value("output_dir", plat.outputDir);
+    plat.templateDir = pj.value("template_dir", plat.templateDir);
+    plat.iconPath    = pj.value("icon_path", plat.iconPath);
+    plat.compression = pj.value("compression", plat.compression);
+    plat.packageName = pj.value("package_name", plat.packageName);
+    plat.versionName = pj.value("version_name", plat.versionName);
+    plat.versionCode = pj.value("version_code", plat.versionCode);
+    plat.orientation = pj.value("orientation", plat.orientation);
+}
+
+static json platformPublishJson(const Manager::PlatformPublishSettings &plat)
+{
+    json pj;
+    pj["enabled"]      = plat.enabled;
+    pj["game_name"]    = plat.gameName;
+    pj["title"]        = plat.title;
+    pj["width"]        = plat.width;
+    pj["height"]       = plat.height;
+    pj["fullscreen"]   = plat.fullscreen;
+    pj["output_dir"]   = plat.outputDir;
+    pj["template_dir"] = plat.templateDir;
+    pj["icon_path"]    = plat.iconPath;
+    pj["compression"]  = plat.compression;
+    pj["package_name"] = plat.packageName;
+    pj["version_name"] = plat.versionName;
+    pj["version_code"] = plat.versionCode;
+    pj["orientation"]  = plat.orientation;
+    return pj;
+}
+
+// Platform slot <-> config key mapping. Looked up by name so older project files
+// (windows/macos/linux) load into the right slots after Android was added.
+static const char *kPublishPlatformKeys[4] = {"windows", "android", "macos", "linux"};
 
 void Manager::loadPublishSettings()
 {
@@ -4555,21 +5091,12 @@ void Manager::loadPublishSettings()
     if (cfg.contains("publish_settings") && cfg["publish_settings"].is_object())
     {
         const json &pjs = cfg["publish_settings"];
-        const char *keys[] = {"windows", "macos", "linux"};
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
         {
-            if (!pjs.contains(keys[i])) continue;
-            const json &pj = pjs[keys[i]];
-            ps.platforms[i].enabled     = pj.value("enabled", true);
-            ps.platforms[i].gameName    = pj.value("game_name", "Game");
-            ps.platforms[i].title       = pj.value("title", "My Game");
-            ps.platforms[i].width       = pj.value("width", 1280);
-            ps.platforms[i].height      = pj.value("height", 720);
-            ps.platforms[i].fullscreen  = pj.value("fullscreen", false);
-            ps.platforms[i].outputDir   = pj.value("output_dir", "");
-            ps.platforms[i].templateDir = pj.value("template_dir", "");
-            ps.platforms[i].iconPath    = pj.value("icon_path", "");
-            ps.platforms[i].compression = pj.value("compression", "Default");
+            if (!pjs.contains(kPublishPlatformKeys[i])) continue;
+            const json &pj = pjs[kPublishPlatformKeys[i]];
+            if (!pj.is_object()) continue;
+            applyPlatformPublishJson(ps.platforms[i], pj);
         }
     }
     if (cfg.contains("publish_worlds") && cfg["publish_worlds"].is_array())
@@ -4596,22 +5123,8 @@ void Manager::savePublishSettings()
 
     PublishSettings &ps = publishSettings;
     json pjs = json::object();
-    const char *keys[] = {"windows", "macos", "linux"};
-    for (int i = 0; i < 3; ++i)
-    {
-        json pj;
-        pj["enabled"]      = ps.platforms[i].enabled;
-        pj["game_name"]    = ps.platforms[i].gameName;
-        pj["title"]        = ps.platforms[i].title;
-        pj["width"]        = ps.platforms[i].width;
-        pj["height"]       = ps.platforms[i].height;
-        pj["fullscreen"]   = ps.platforms[i].fullscreen;
-        pj["output_dir"]   = ps.platforms[i].outputDir;
-        pj["template_dir"] = ps.platforms[i].templateDir;
-        pj["icon_path"]    = ps.platforms[i].iconPath;
-        pj["compression"]  = ps.platforms[i].compression;
-        pjs[keys[i]] = pj;
-    }
+    for (int i = 0; i < 4; ++i)
+        pjs[kPublishPlatformKeys[i]] = platformPublishJson(ps.platforms[i]);
     cfg["publish_settings"] = pjs;
 
     json worldsJson = json::array();
@@ -4624,7 +5137,6 @@ void Manager::savePublishSettings()
     std::ofstream f(cfgPath);
     if (f.is_open()) f << cfg.dump(4);
 }
-
 void Manager::loadInputSettings()
 {
     if (!projectOpened) return;
@@ -6493,6 +7005,47 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         mesh->setVisible(obj.value("visible", true)); // same: restore on load
         mesh->setCastShadow(obj.value("cast_shadow", true));
         mesh->setReceiveShadow(obj.value("receive_shadow", true));
+
+        // Baked lightmap attached to this mesh (if the world saved one).
+        if (obj.contains("lightmap_file") && obj["lightmap_file"].is_string() && am)
+        {
+            const kString lmFile = obj["lightmap_file"].get<std::string>();
+            if (!lmFile.empty())
+            {
+                const fs::path lmPath = projectPath / lmFile;
+                if (fs::exists(lmPath))
+                {
+                    kTexture2D *lm = am->loadTexture2D(
+                        lmPath.string(), "lightmap", kTextureFormat::TEX_FORMAT_SRGBA);
+                    if (lm)
+                    {
+                        mesh->setLightmapTexture(lm);
+                        mesh->setLightmapFile(lmFile);
+                        mesh->setLightmapScale(obj.value("lightmap_scale", 1.0f));
+                        if (obj.contains("lightmap_uv_scale") &&
+                            obj["lightmap_uv_scale"].is_array() &&
+                            obj["lightmap_uv_scale"].size() >= 2)
+                        {
+                            mesh->setLightmapUVTransform(
+                                kVec2(obj["lightmap_uv_scale"][0].get<float>(),
+                                      obj["lightmap_uv_scale"][1].get<float>()),
+                                mesh->getLightmapUVOffset());
+                        }
+                        if (obj.contains("lightmap_uv_offset") &&
+                            obj["lightmap_uv_offset"].is_array() &&
+                            obj["lightmap_uv_offset"].size() >= 2)
+                        {
+                            mesh->setLightmapUVTransform(
+                                mesh->getLightmapUVScale(),
+                                kVec2(obj["lightmap_uv_offset"][0].get<float>(),
+                                      obj["lightmap_uv_offset"][1].get<float>()));
+                        }
+                        mesh->setLightmapUsePrimaryUV(
+                            obj.value("lightmap_use_primary_uv", false));
+                    }
+                }
+            }
+        }
         if (topLevel)
         {
             scene->addMesh(mesh, uuid);
@@ -6717,6 +7270,135 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
 
         cam->setSceneUuid(obj.value("scene_uuid", std::string("")));
 
+        if (obj.contains("screen_effects") && obj["screen_effects"].is_object())
+        {
+            const auto &fx = obj["screen_effects"];
+            kCamera::kScreenEffects effects;
+            effects.hdr = fx.value("hdr", false);
+            effects.exposure = fx.value("exposure", 1.0f);
+            effects.ssao = fx.value("ssao", false);
+            effects.ssaoRadius = fx.value("ssao_radius", 0.6f);
+            effects.ssaoIntensity = fx.value("ssao_intensity", 1.2f);
+            effects.ssr = fx.value("ssr", false);
+            effects.ssrMaxDistance = fx.value("ssr_max_distance", 25.0f);
+            effects.ssrSteps = fx.value("ssr_steps", 32);
+            effects.ssgi = fx.value("ssgi", false);
+            effects.ssgiRadius = fx.value("ssgi_radius", 2.0f);
+            effects.ssgiIntensity = fx.value("ssgi_intensity", 1.0f);
+            effects.ssaoResolution = fx.value("ssao_resolution", 1.0f);
+            effects.ssaoBlur = fx.value("ssao_blur", 1);
+            effects.ssgiResolution = fx.value("ssgi_resolution", 0.5f);
+            effects.ssgiBlur = fx.value("ssgi_blur", 1);
+            effects.ssgiRays = fx.value("ssgi_rays", 24);
+            effects.ssgiSteps = fx.value("ssgi_steps", 8);
+            effects.ssrResolution = fx.value("ssr_resolution", 1.0f);
+            effects.ssrBlur = fx.value("ssr_blur", 1);
+            effects.ssrIntensity = fx.value("ssr_intensity", 0.15f);
+            effects.ssrThickness = fx.value("ssr_thickness", 1.5f);
+            effects.ssrEdgeFade = fx.value("ssr_edge_fade", 0.05f);
+            effects.contactShadows = fx.value("contact_shadows", false);
+            effects.contactShadowDistance = fx.value("contact_shadow_distance", 0.4f);
+            effects.contactShadowIntensity = fx.value("contact_shadow_intensity", 0.5f);
+            effects.contactShadowThickness = fx.value("contact_shadow_thickness", 0.25f);
+            effects.contactShadowSteps = fx.value("contact_shadow_steps", 12);
+            effects.bloom = fx.value("bloom", false);
+            effects.bloomThreshold = fx.value("bloom_threshold", 0.8f);
+            effects.bloomIntensity = fx.value("bloom_intensity", 0.5f);
+            effects.bloomRadius = fx.value("bloom_radius", 2.0f);
+            effects.bloomResolution = fx.value("bloom_resolution", 0.5f);
+            effects.lensFlare = fx.value("lens_flare", false);
+            effects.lensFlareIntensity = fx.value("lens_flare_intensity", 0.4f);
+            effects.lensFlareGhosts = fx.value("lens_flare_ghosts", 4);
+            effects.lensFlareSpread = fx.value("lens_flare_spread", 1.0f);
+            effects.lensDirt = fx.value("lens_dirt", false);
+            effects.lensDirtIntensity = fx.value("lens_dirt_intensity", 0.5f);
+            effects.lensDirtScale = fx.value("lens_dirt_scale", 1.0f);
+            effects.waterDrops = fx.value("water_drops", false);
+            effects.waterDropIntensity = fx.value("water_drop_intensity", 1.0f);
+            effects.waterDropDensity = fx.value("water_drop_density", 1.0f);
+            effects.waterDropSpeed = fx.value("water_drop_speed", 1.0f);
+            effects.waterRain = fx.value("water_rain", 0.6f);
+            effects.depthOfField = fx.value("depth_of_field", false);
+            effects.dofFocusDistance = fx.value("dof_focus_distance", 8.0f);
+            effects.dofFocusRange = fx.value("dof_focus_range", 4.0f);
+            effects.dofIntensity = fx.value("dof_intensity", 12.0f);
+            effects.dofSamples = fx.value("dof_samples", 16);
+            effects.motionBlur = fx.value("motion_blur", false);
+            effects.motionBlurStrength = fx.value("motion_blur_strength", 1.0f);
+            effects.motionBlurSamples = fx.value("motion_blur_samples", 8);
+            effects.fogScattering = fx.value("fog_scattering", false);
+            effects.fogDensity = fx.value("fog_density", 0.02f);
+            effects.fogStart = fx.value("fog_start", 2.0f);
+            effects.fogIntensity = fx.value("fog_intensity", 0.6f);
+            effects.fogAnisotropy = fx.value("fog_anisotropy", 0.5f);
+            effects.fogSunStrength = fx.value("fog_sun_strength", 0.6f);
+            effects.refraction = fx.value("refraction", false);
+            effects.refractionStrength = fx.value("refraction_strength", 0.5f);
+            effects.refractionScale = fx.value("refraction_scale", 6.0f);
+            effects.refractionSpeed = fx.value("refraction_speed", 0.5f);
+            effects.subsurface = fx.value("subsurface", false);
+            effects.sssStrength = fx.value("sss_strength", 0.35f);
+            effects.sssRadius = fx.value("sss_radius", 8.0f);
+            effects.sssSamples = fx.value("sss_samples", 12);
+            effects.vignette = fx.value("vignette", false);
+            effects.vignetteStrength = fx.value("vignette_strength", 0.5f);
+            effects.vignetteRadius = fx.value("vignette_radius", 0.7f);
+            effects.vignetteSoftness = fx.value("vignette_softness", 0.3f);
+            effects.fisheye = fx.value("fisheye", false);
+            effects.fisheyeStrength = fx.value("fisheye_strength", 0.35f);
+            effects.fxaa = fx.value("fxaa", false);
+            effects.taa = fx.value("taa", false);
+            effects.taaBlend = fx.value("taa_blend", 0.85f);
+            effects.chromaticAberration = fx.value("chromatic_aberration", false);
+            effects.chromaticAberrationIntensity =
+                fx.value("chromatic_aberration_intensity", 0.25f);
+            effects.filmGrain = fx.value("film_grain", false);
+            effects.filmGrainIntensity = fx.value("film_grain_intensity", 0.15f);
+            effects.filmGrainSize = fx.value("film_grain_size", 1.0f);
+            effects.filmGrainSpeed = fx.value("film_grain_speed", 1.0f);
+            effects.godRays = fx.value("god_rays", false);
+            effects.godRayIntensity = fx.value("god_ray_intensity", 0.2f);
+            effects.godRayThreshold = fx.value("god_ray_threshold", 0.9f);
+            effects.godRayDecay = fx.value("god_ray_decay", 0.95f);
+            effects.godRaySamples = fx.value("god_ray_samples", 24);
+            effects.godRayResolution = fx.value("god_ray_resolution", 0.5f);
+            effects.autoExposure = fx.value("auto_exposure", false);
+            effects.autoExposureKey = fx.value("auto_exposure_key", 0.18f);
+            effects.autoExposureMin = fx.value("auto_exposure_min", 0.1f);
+            effects.autoExposureMax = fx.value("auto_exposure_max", 8.0f);
+            effects.autoExposureSpeed = fx.value("auto_exposure_speed", 2.0f);
+            effects.toneMap = fx.value("tone_map", false);
+            effects.toneMapBrightness = fx.value("tone_map_brightness", 1.0f);
+            effects.toneMapContrast = fx.value("tone_map_contrast", 1.0f);
+            effects.toneMapSaturation = fx.value("tone_map_saturation", 1.0f);
+            effects.toneMapHue = fx.value("tone_map_hue", 0.0f);
+            effects.toneMapGamma = fx.value("tone_map_gamma", 1.0f);
+            effects.toneMapBlack = fx.value("tone_map_black", 0.0f);
+            effects.toneMapWhite = fx.value("tone_map_white", 1.0f);
+            if (fx.contains("tone_map_color") && fx["tone_map_color"].is_array() &&
+                fx["tone_map_color"].size() >= 3)
+            {
+                effects.toneMapColorR = fx["tone_map_color"][0].get<float>();
+                effects.toneMapColorG = fx["tone_map_color"][1].get<float>();
+                effects.toneMapColorB = fx["tone_map_color"][2].get<float>();
+            }
+            if (fx.contains("fog_color") && fx["fog_color"].is_array() &&
+                fx["fog_color"].size() >= 3)
+            {
+                effects.fogColorR = fx["fog_color"][0].get<float>();
+                effects.fogColorG = fx["fog_color"][1].get<float>();
+                effects.fogColorB = fx["fog_color"][2].get<float>();
+            }
+            if (fx.contains("sss_color") && fx["sss_color"].is_array() &&
+                fx["sss_color"].size() >= 3)
+            {
+                effects.sssColorR = fx["sss_color"][0].get<float>();
+                effects.sssColorG = fx["sss_color"][1].get<float>();
+                effects.sssColorB = fx["sss_color"][2].get<float>();
+            }
+            cam->setScreenEffects(effects);
+        }
+
         if (topLevel)
         {
             scene->addObject(cam, uuid);
@@ -6804,6 +7486,91 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
             applyDecalIcon(decal, am);
         }
         result = decal;
+    }
+    else if (type == "light_probe_group")
+    {
+        kLightProbeGroup *group = new kLightProbeGroup();
+        group->setName(name);
+        group->setActive(active);
+        group->setStatic(obj.value("static", false));
+        if (topLevel)
+            scene->addObject(group, uuid);
+        else
+        {
+            group->setUuid(uuid.empty() ? generateUuid() : uuid);
+            group->setParent(parent);
+        }
+        result = group;
+    }
+    else if (type == "light_probe")
+    {
+        kLightProbe *probe = new kLightProbe();
+        probe->setName(name);
+        probe->setActive(active);
+        probe->setStatic(obj.value("static", false));
+        probe->setInfluenceRadius(obj.value("influence_radius", 10.0f));
+        probe->setAffectLayerMask(obj.value("affect_layer_mask", 0xFFFFFFFFu));
+        if (obj.contains("irradiance") && obj["irradiance"].is_array() &&
+            obj["irradiance"].size() >= 3)
+        {
+            probe->setBakedIrradiance(kVec3(obj["irradiance"][0].get<float>(),
+                                            obj["irradiance"][1].get<float>(),
+                                            obj["irradiance"][2].get<float>()));
+        }
+        probe->setBaked(obj.value("baked", false));
+        if (topLevel)
+            scene->addObject(probe, uuid);
+        else
+        {
+            probe->setUuid(uuid.empty() ? generateUuid() : uuid);
+            probe->setParent(parent);
+        }
+        result = probe;
+    }
+    else if (type == "reflection_probe_group")
+    {
+        kReflectionProbeGroup *group = new kReflectionProbeGroup();
+        group->setName(name);
+        group->setActive(active);
+        group->setStatic(obj.value("static", false));
+        if (topLevel)
+            scene->addObject(group, uuid);
+        else
+        {
+            group->setUuid(uuid.empty() ? generateUuid() : uuid);
+            group->setParent(parent);
+        }
+        result = group;
+    }
+    else if (type == "reflection_probe")
+    {
+        kReflectionProbe *probe = new kReflectionProbe();
+        probe->setName(name);
+        probe->setActive(active);
+        probe->setStatic(obj.value("static", false));
+        probe->setInfluenceRadius(obj.value("influence_radius", 10.0f));
+        probe->setAffectLayerMask(obj.value("affect_layer_mask", 0xFFFFFFFFu));
+        if (topLevel)
+            scene->addObject(probe, uuid);
+        else
+        {
+            probe->setUuid(uuid.empty() ? generateUuid() : uuid);
+            probe->setParent(parent);
+        }
+
+        const kString cubeBase = obj.value("cubemap_file", std::string(""));
+        if (!cubeBase.empty() && am)
+        {
+            const fs::path base = projectPath / cubeBase;
+            kTextureCube *cube = am->loadTextureCube(
+                (base.string() + "_px.png"), (base.string() + "_nx.png"),
+                (base.string() + "_py.png"), (base.string() + "_ny.png"),
+                (base.string() + "_pz.png"), (base.string() + "_nz.png"),
+                "reflection_probe");
+            if (cube)
+                probe->setBakedCubemap(cube, cubeBase);
+        }
+        result = probe;
     }
     else
     {
@@ -7722,6 +8489,14 @@ void Manager::updateWorldLoading()
         {
             worldName = worldLoadPath.stem().string();
             worldPath = worldLoadPath;
+
+            // Re-attach baked lighting from the project's lighting cache. This
+            // happens after imported sub-mesh UUIDs have been regenerated, so
+            // the root-UUID + hierarchy-path keys can resolve them correctly.
+            loadLightingCache();
+            applyLightingCacheToScene();
+            refreshLightingCacheInfo();
+
             projectSaved = true;
             refreshWindowTitle();
 
@@ -9978,6 +10753,11 @@ void Manager::setEditorMode(EditorMode mode, const kString &assetPath, const kSt
     // Switching to GameWorld — no preview world needed.
     if (mode == EditorMode::GameWorld)
     {
+        if (previewWorld)
+            previewWorld->stopParticles();
+        previewParticleObject = nullptr;
+        previewParticlesReady = false;
+        previewParticleRevision = 0;
         activeMode = EditorMode::GameWorld;
         previewAssetPath.clear();
         previewAssetType.clear();
@@ -9996,7 +10776,11 @@ void Manager::setEditorMode(EditorMode mode, const kString &assetPath, const kSt
     if (!previewScene)
         return;
 
-    // Clear previous preview contents.
+    // Clear previous preview contents (and any live particle emitters).
+    previewWorld->stopParticles();
+    previewParticleObject = nullptr;
+    previewParticlesReady = false;
+    previewParticleRevision = 0;
     {
         auto objs = previewScene->getObjects(); // copy — removeObject mutates
         for (kObject *o : objs)
@@ -10045,12 +10829,8 @@ void Manager::setEditorMode(EditorMode mode, const kString &assetPath, const kSt
     }
     else if (assetType == ".particle" && !assetPath.empty())
     {
-        // For particles, create a placeholder object — the particle panel
-        // handles the actual preview. We just show an empty object at origin
-        // with a descriptive name so the user sees something in the viewport.
-        kObject *placeholder = new kObject();
-        placeholder->setName(fs::path(assetPath).stem().string());
-        previewScene->addObject(placeholder);
+        // The particle editor streams its live emitters into the preview world
+        // via updateParticlePreview(); no static placeholder is required.
     }
 
     // Frame the camera to the loaded content.
@@ -10065,16 +10845,34 @@ void Manager::initPreviewWorld()
     previewWorld = createWorld(createAssetManager());
     kScene *previewScene = previewWorld->createScene("Preview");
 
-    // Skybox — reuse the same default skybox as the editor scene.
+    // Same default sky as the prefab and editor preview windows. The sky is
+    // built with the main asset manager (the preview world shares the editor's
+    // GL context), so it matches the other preview views.
     applyDefaultSkybox(previewScene);
 
-    // Grid — add a flat grid object (simple quad or use the same grid as editor).
-    // For simplicity, we rely on the renderer's built-in editor grid; the
-    // preview world just needs a basic ground reference. A large flat plane
-    // mesh centered at origin serves this purpose.
-    kMesh *grid = kMeshGenerator::generatePlane(50.0f);
-    grid->setName("Grid");
-    previewScene->addMesh(grid);
+    // A dedicated grid scene is rendered on top of the preview world, just
+    // like the World panel's editor scene.
+    previewGridScene = previewWorld->createScene("_PreviewGridScene_");
+    previewGridScene->setFrustumCullingEnabled(false);
+    {
+        kMesh *gridMesh = kMeshGenerator::generatePlane();
+        gridMesh->setPosition(kVec3(0.0f, -0.01f, 0.0f));
+        gridMesh->setName("Grid");
+        previewGridScene->addMesh(gridMesh);
+
+        kAssetManager *previewAssets = previewWorld->getAssetManager();
+        if (previewAssets)
+        {
+            kShader *gridShader = previewAssets->loadGlslFromResource("SHADER_GRID");
+            if (gridShader)
+            {
+                kMaterial *gridMat = previewAssets->createMaterial(gridShader);
+                gridMat->setTransparent(kTransparentType::TRANSP_TYPE_BLEND);
+                gridMat->setSingleSided(false);
+                gridMesh->setMaterial(gridMat);
+            }
+        }
+    }
 
     // Default sun light
     kLight *sun = previewScene->addSunLight(
@@ -10100,8 +10898,64 @@ void Manager::destroyPreviewWorld()
     previewCamera = nullptr;
     delete previewWorld;
     previewWorld = nullptr;
+    previewGridScene = nullptr;
+    previewParticleObject = nullptr;
+    previewParticlesReady = false;
+    previewParticleRevision = 0;
     previewAssetPath.clear();
     previewAssetType.clear();
+}
+
+void Manager::restartParticlePreview()
+{
+    if (activeMode != EditorMode::ParticlePreview || !previewWorld)
+        return;
+    if (!previewParticlesReady)
+        return; // updateParticlePreview() will (re)build on the next frame.
+    if (kParticleManager *pm = previewWorld->getParticleManager())
+        pm->restart();
+}
+
+void Manager::updateParticlePreview(float deltaTime)
+{
+    if (activeMode != EditorMode::ParticlePreview || !previewWorld || !panelParticle)
+        return;
+
+    const uint64_t rev = panelParticle->getRevision();
+    if (!previewParticlesReady || rev != previewParticleRevision)
+    {
+        previewParticleRevision = rev;
+
+        kScene *previewScene = previewWorld->getScenes().empty()
+                                   ? nullptr
+                                   : previewWorld->getScenes()[0];
+        if (!previewScene)
+            return;
+
+        if (!previewParticleObject)
+        {
+            previewParticleObject = new kObject();
+            previewParticleObject->setName("Particle Preview");
+            previewScene->addObject(previewParticleObject);
+        }
+
+        // Replace the preview object's emitters with the current document.
+        std::vector<kParticle> emitters = panelParticle->buildRuntimeEmitters();
+        auto &parts = previewParticleObject->getParticles();
+        parts.clear();
+        for (kParticle &p : emitters)
+            previewParticleObject->addParticle(p);
+
+        if (kParticleManager *pm = previewWorld->getParticleManager())
+            pm->setAssetBasePath(projectPath.string());
+
+        previewWorld->stopParticles();
+        previewWorld->startParticles();
+        previewParticlesReady = true;
+    }
+
+    if (panelParticle->isPreviewPlaying())
+        previewWorld->updateParticles(deltaTime);
 }
 
 void Manager::framePreviewCamera()
@@ -10199,6 +11053,16 @@ bool Manager::applyPrefabInstance(kObject *instanceRoot)
     // so old-template nodes keep their identity; new nodes added in-instance
     // get fresh template UUIDs assigned now.
     json instanceJson = instanceRoot->serialize();
+
+    // The instance root's transform is its world placement; keep the prefab
+    // template's own root transform. Descendant transforms (part of the prefab
+    // definition) are applied as edited.
+    {
+        const json &templateRoot = prefab.getRootJson();
+        for (const char *k : {"position", "rotation", "scale"})
+            if (templateRoot.contains(k))
+                instanceJson[k] = templateRoot[k];
+    }
 
     std::function<void(json &)> toTemplate = [&](json &node)
     {
@@ -10503,13 +11367,47 @@ void Manager::unpackPrefabInstance(kObject *instanceRoot)
 // Prefab dirty checking and revert
 // ---------------------------------------------------------------------------
 
-// Helper: recursively compare two JSON nodes ignoring transform/linkage keys
-// (uuid, position, rotation, scale, prefab_ref, template_uuid) that are
-// expected to differ between a prefab template and a live instance.
-// Also ignores camera-derived keys (look_at, up_axis) that are computed from
-// position/rotation and therefore naturally diverge on prefab instances.
-static bool jsonEqualsIgnoreTransform(const nlohmann::json &a, const nlohmann::json &b)
+// Recursively compares a prefab template node with the corresponding live
+// instance node. Linkage/identity keys (uuid, prefab_ref, template_uuid) and
+// camera-derived keys are ignored. When `ignoreTransform` is set (the instance
+// root), position/rotation/scale are skipped too: the root transform is the
+// instance's world placement, not a prefab property. Descendant transforms are
+// part of the prefab definition and are always compared.
+/** @brief True when two serialized x/y/z vectors agree within @p tolerance. */
+static bool jsonVec3NearlyEqual(const nlohmann::json &a, const nlohmann::json &b, float tolerance)
 {
+    if (!a.is_object() || !b.is_object())
+        return false;
+    return std::fabs(a.value("x", 0.0f) - b.value("x", 0.0f)) <= tolerance &&
+           std::fabs(a.value("y", 0.0f) - b.value("y", 0.0f)) <= tolerance &&
+           std::fabs(a.value("z", 0.0f) - b.value("z", 0.0f)) <= tolerance;
+}
+
+/** @brief True when two serialized Euler triples (degrees) represent the same
+ *  orientation. The same quaternion (or its negation) is the same rotation, so
+ *  e.g. -180 and +180 degrees compare equal. */
+static bool jsonRotationEquivalent(const nlohmann::json &a, const nlohmann::json &b)
+{
+    if (!a.is_object() || !b.is_object())
+        return false;
+    kQuat qa = kQuat(glm::radians(kVec3(a.value("x", 0.0f), a.value("y", 0.0f), a.value("z", 0.0f))));
+    kQuat qb = kQuat(glm::radians(kVec3(b.value("x", 0.0f), b.value("y", 0.0f), b.value("z", 0.0f))));
+    qa = glm::normalize(qa);
+    qb = glm::normalize(qb);
+    return std::fabs(glm::dot(qa, qb)) > 0.9999f;
+}
+static bool prefabJsonEquals(const nlohmann::json &a, const nlohmann::json &b, bool ignoreTransform)
+{
+    // The parser stores positive integers as unsigned while freshly serialized
+    // JSON uses signed integers / floats; compare numbers by value so such
+    // representation differences do not look like prefab overrides.
+    if (a.is_number() && b.is_number())
+    {
+        const double da = a.get<double>();
+        const double db = b.get<double>();
+        return std::fabs(da - db) <= 1e-6 * std::max(1.0, std::fabs(da));
+    }
+
     if (a.type() != b.type())
     {
         // Treat null / missing vs empty array as equivalent — older prefab
@@ -10520,16 +11418,20 @@ static bool jsonEqualsIgnoreTransform(const nlohmann::json &a, const nlohmann::j
         return false;
     }
 
-    auto isIgnored = [](const std::string &key) -> bool {
-        return key == "uuid" || key == "position" || key == "rotation" ||
-               key == "scale" || key == "prefab_ref" || key == "template_uuid" ||
-               key == "look_at" || key == "up_axis" ||
-               key == "aspect_ratio" || key == "scene_uuid";
+    auto isIgnored = [&](const std::string &key) -> bool
+    {
+        if (key == "uuid" || key == "prefab_ref" || key == "template_uuid" ||
+            key == "look_at" || key == "up_axis" ||
+            key == "aspect_ratio" || key == "scene_uuid")
+            return true;
+        if (ignoreTransform && (key == "position" || key == "rotation" || key == "scale"))
+            return true;
+        return false;
     };
 
     if (a.is_object())
     {
-        // Collect all keys from both objects
+        // Collect all keys from both objects.
         std::set<std::string> keys;
         for (auto it = a.begin(); it != a.end(); ++it)
         {
@@ -10556,7 +11458,29 @@ static bool jsonEqualsIgnoreTransform(const nlohmann::json &a, const nlohmann::j
                 continue;
             if (!aHas || !bHas)
                 return false;
-            if (!jsonEqualsIgnoreTransform(a[k], b[k]))
+
+            // Transform values are compared numerically: float round-trips and
+            // equivalent Euler triples (e.g. -180 vs +180) must not look like
+            // edits.
+            if ((k == "position" || k == "rotation" || k == "scale") &&
+                a[k].is_object() && b[k].is_object())
+            {
+                if (k == "rotation")
+                {
+                    if (!jsonRotationEquivalent(a[k], b[k]))
+                        return false;
+                }
+                else if (!jsonVec3NearlyEqual(a[k], b[k], 1e-3f))
+                {
+                    return false;
+                }
+                continue;
+            }
+
+            // Descendant transforms belong to the prefab even when the root
+            // transform (the instance placement) is ignored.
+            bool childIgnoreTransform = (k == "children") ? false : ignoreTransform;
+            if (!prefabJsonEquals(a[k], b[k], childIgnoreTransform))
                 return false;
         }
         return true;
@@ -10566,7 +11490,7 @@ static bool jsonEqualsIgnoreTransform(const nlohmann::json &a, const nlohmann::j
         if (a.size() != b.size())
             return false;
         for (size_t i = 0; i < a.size(); ++i)
-            if (!jsonEqualsIgnoreTransform(a[i], b[i]))
+            if (!prefabJsonEquals(a[i], b[i], ignoreTransform))
                 return false;
         return true;
     }
@@ -10575,7 +11499,6 @@ static bool jsonEqualsIgnoreTransform(const nlohmann::json &a, const nlohmann::j
         return a == b;
     }
 }
-
 bool Manager::isPrefabDirty(kObject *instanceRoot)
 {
     if (!instanceRoot || instanceRoot->getPrefabRef().empty())
@@ -10623,8 +11546,9 @@ bool Manager::isPrefabDirty(kObject *instanceRoot)
     // Serialize the current instance subtree.
     nlohmann::json instanceJson = instanceRoot->serialize();
 
-    // Compare, ignoring transform keys.
-    return !jsonEqualsIgnoreTransform(templateRoot, instanceJson);
+    // Compare; the instance root transform is placement and is ignored, while
+    // descendant transforms and all properties/sections are compared.
+    return !prefabJsonEquals(templateRoot, instanceJson, /*ignoreTransform*/ true);
 }
 
 void Manager::revertPrefabInstance(kObject *instanceRoot)
@@ -11086,6 +12010,7 @@ bool Manager::reimportMesh(const kString &meshUuid)
     opt.scaleFactor = settings.value("scaleFactor", 1.0f);
     opt.tangents = settings.value("tangents", 0);
     opt.importAnimation = settings.value("importAnimation", true);
+    opt.generateLightmapUV = settings.value("generateLightmapUV", false);
 
     std::error_code ec;
     fs::create_directories(glbPath.parent_path(), ec);
@@ -13124,4 +14049,1169 @@ void Manager::stepAnimators(float dt)
             }
         }
     }
+}
+
+kShader *Manager::getScreenPostShader()
+{
+    static kShader *shader = nullptr;
+    if (shader == nullptr && getAssetManager() != nullptr)
+        shader = getAssetManager()->loadGlslFromResource("SHADER_SCREEN_SPACE");
+    return shader;
+}
+
+void Manager::saveScreenEffectsSettings(const kRenderer::kScreenPostSettings &settings)
+{
+    if (!projectOpened || projectPath.empty())
+        return;
+
+    std::error_code ec;
+    fs::path dir = projectPath / "Config";
+    fs::create_directories(dir, ec);
+
+    nlohmann::json j = {
+        {"ssao", settings.ssao}, {"ssr", settings.ssr}, {"ssgi", settings.ssgi},
+        {"hdr", settings.hdr}, {"exposure", settings.exposure},
+        {"ssaoRadius", settings.ssaoRadius}, {"ssaoIntensity", settings.ssaoIntensity},
+        {"ssrMaxDistance", settings.ssrMaxDistance}, {"ssrSteps", settings.ssrSteps},
+        {"ssgiRadius", settings.ssgiRadius}, {"ssgiIntensity", settings.ssgiIntensity}};
+
+    std::ofstream out(dir / "screen_effects.json", std::ios::trunc);
+    if (out.is_open())
+        out << j.dump(2) << std::endl;
+}
+
+bool Manager::loadScreenEffectsSettings(kRenderer::kScreenPostSettings &settings)
+{
+    if (!projectOpened || projectPath.empty())
+        return false;
+
+    std::ifstream in(projectPath / "Config" / "screen_effects.json");
+    if (!in.is_open())
+        return false;
+
+    nlohmann::json j;
+    try { in >> j; } catch (...) { return false; }
+    if (!j.is_object())
+        return false;
+
+    settings.ssao = j.value("ssao", settings.ssao);
+    settings.ssr = j.value("ssr", settings.ssr);
+    settings.ssgi = j.value("ssgi", settings.ssgi);
+    settings.hdr = j.value("hdr", settings.hdr);
+    settings.exposure = j.value("exposure", settings.exposure);
+    settings.ssaoRadius = j.value("ssaoRadius", settings.ssaoRadius);
+    settings.ssaoIntensity = j.value("ssaoIntensity", settings.ssaoIntensity);
+    settings.ssrMaxDistance = j.value("ssrMaxDistance", settings.ssrMaxDistance);
+    settings.ssrSteps = j.value("ssrSteps", settings.ssrSteps);
+    settings.ssgiRadius = j.value("ssgiRadius", settings.ssgiRadius);
+    settings.ssgiIntensity = j.value("ssgiIntensity", settings.ssgiIntensity);
+    return true;
+}
+
+// ===========================================================================
+// Static lighting / probes
+// ===========================================================================
+
+namespace
+{
+    void lightingRefreshTransforms(kObject *node)
+    {
+        if (!node)
+            return;
+        node->calculateModelMatrix();
+        for (kObject *child : node->getChildren())
+            lightingRefreshTransforms(child);
+    }
+
+    void lightingCollectMeshes(kObject *node, std::vector<kMesh *> &out)
+    {
+        if (!node || !node->getActive())
+            return;
+        if (kMesh *mesh = dynamic_cast<kMesh *>(node))
+        {
+            if (mesh->getVisible())
+                out.push_back(mesh);
+        }
+        for (kObject *child : node->getChildren())
+            lightingCollectMeshes(child, out);
+    }
+
+    void lightingCollectProbes(kObject *node, std::vector<kLightProbe *> &light,
+                               std::vector<kReflectionProbe *> &reflection)
+    {
+        if (!node)
+            return;
+        if (kLightProbe *probe = dynamic_cast<kLightProbe *>(node))
+            light.push_back(probe);
+        else if (kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(node))
+            reflection.push_back(probe);
+        for (kObject *child : node->getChildren())
+            lightingCollectProbes(child, light, reflection);
+    }
+
+    void lightingCollectMeshesAll(kObject *node, std::vector<kMesh *> &out)
+    {
+        if (!node)
+            return;
+        if (kMesh *mesh = dynamic_cast<kMesh *>(node))
+            out.push_back(mesh);
+        for (kObject *child : node->getChildren())
+            lightingCollectMeshesAll(child, out);
+    }
+
+    bool lightingMeshWorldBounds(kMesh *mesh, kVec3 &bmin, kVec3 &bmax)
+    {
+        if (!mesh)
+            return false;
+        const std::vector<kVec3> &vertices = mesh->getVerticesRef();
+        if (vertices.empty())
+            return false;
+        const kMat4 world = mesh->getModelMatrixWorld();
+        bmin = kVec3(1e30f);
+        bmax = kVec3(-1e30f);
+        for (const kVec3 &v : vertices)
+        {
+            const kVec4 wp = world * kVec4(v, 1.0f);
+            const kVec3 p(wp.x, wp.y, wp.z);
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+        }
+        return true;
+    }
+
+    void lightingGroupBoxWorld(kObject *group, kVec3 &bmin, kVec3 &bmax)
+    {
+        if (!group)
+        {
+            bmin = bmax = kVec3(0.0f);
+            return;
+        }
+        const kMat4 world = group->getModelMatrixWorld();
+        bmin = kVec3(1e30f);
+        bmax = kVec3(-1e30f);
+        for (int ix = 0; ix < 2; ++ix)
+            for (int iy = 0; iy < 2; ++iy)
+                for (int iz = 0; iz < 2; ++iz)
+                {
+                    const kVec3 local(ix ? 0.5f : -0.5f,
+                                      iy ? 0.5f : -0.5f,
+                                      iz ? 0.5f : -0.5f);
+                    const kVec4 wp = world * kVec4(local, 1.0f);
+                    bmin = glm::min(bmin, kVec3(wp.x, wp.y, wp.z));
+                    bmax = glm::max(bmax, kVec3(wp.x, wp.y, wp.z));
+                }
+    }
+
+    float lightingDistancePointAABB(const kVec3 &p, const kVec3 &bmin, const kVec3 &bmax)
+    {
+        const kVec3 q(glm::clamp(p.x, bmin.x, bmax.x),
+                      glm::clamp(p.y, bmin.y, bmax.y),
+                      glm::clamp(p.z, bmin.z, bmax.z));
+        return glm::length(p - q);
+    }
+
+    bool lightingInsideAABB(const kVec3 &p, const kVec3 &bmin, const kVec3 &bmax)
+    {
+        return p.x >= bmin.x && p.x <= bmax.x &&
+               p.y >= bmin.y && p.y <= bmax.y &&
+               p.z >= bmin.z && p.z <= bmax.z;
+    }
+
+    void lightingPushChildCommand(Manager *mgr, kObject *child, kScene *scene)
+    {
+        if (!mgr || !child || !scene || !child->getParent())
+            return;
+        auto cmd = std::make_unique<InstantiateCommand>();
+        cmd->manager = mgr;
+        cmd->root = child;
+        cmd->parent = child->getParent();
+        cmd->scene = scene;
+        cmd->nextSibling = nullptr;
+        cmd->attached = true;
+        cmd->ownsSubtree = false;
+        mgr->undoRedo.push(std::move(cmd));
+    }
+
+    kString lightingTimestamp()
+    {
+        const std::time_t t = std::time(nullptr);
+        std::tm tmValue{};
+#ifdef _WIN32
+        localtime_s(&tmValue, &t);
+#else
+        localtime_r(&t, &tmValue);
+#endif
+        std::ostringstream ss;
+        ss << std::put_time(&tmValue, "%Y-%m-%d %H:%M:%S");
+        return ss.str();
+    }
+
+}
+
+void Manager::ensureLightingSettingsLoaded()
+{
+    if (!projectOpened || projectPath.empty())
+        return;
+
+    const kString project = projectPath.string();
+    if (lightingSettingsLoaded && lightingSettingsProject == project)
+        return;
+
+    lightingSettings = LightingBakeSettings{};
+    const fs::path settingsPath = projectPath / "Config" / "lighting_settings.json";
+    if (fs::exists(settingsPath))
+    {
+        std::ifstream in(settingsPath);
+        if (in.is_open())
+        {
+            nlohmann::json j;
+            try { in >> j; } catch (...) { j = nlohmann::json::object(); }
+            if (j.is_object())
+            {
+                lightingSettings.lightmapResolution = j.value("lightmap_resolution", lightingSettings.lightmapResolution);
+                lightingSettings.lightmapSamples = j.value("lightmap_samples", lightingSettings.lightmapSamples);
+                lightingSettings.lightBounces = j.value("light_bounces", lightingSettings.lightBounces);
+                lightingSettings.bakeLightmaps = j.value("bake_lightmaps", lightingSettings.bakeLightmaps);
+                lightingSettings.bakeLightProbes = j.value("bake_light_probes", lightingSettings.bakeLightProbes);
+                lightingSettings.bakeReflectionProbes = j.value("bake_reflection_probes", lightingSettings.bakeReflectionProbes);
+                lightingSettings.lightProbeSpacing = j.value("light_probe_spacing", lightingSettings.lightProbeSpacing);
+                lightingSettings.lightProbeSamples = j.value("light_probe_samples", lightingSettings.lightProbeSamples);
+                lightingSettings.reflectionProbeSpacing = j.value("reflection_probe_spacing", lightingSettings.reflectionProbeSpacing);
+                lightingSettings.reflectionProbeSamples = j.value("reflection_probe_samples", lightingSettings.reflectionProbeSamples);
+                lightingSettings.reflectionProbeResolution = j.value("reflection_probe_resolution", lightingSettings.reflectionProbeResolution);
+            }
+        }
+    }
+
+    lightingSettingsProject = project;
+    lightingSettingsLoaded = true;
+    if (lightingCacheProject != project)
+        lightingCacheLoaded = false;
+}
+
+void Manager::saveLightingSettings()
+{
+    if (!projectOpened || projectPath.empty())
+        return;
+
+    const fs::path settingsPath = projectPath / "Config" / "lighting_settings.json";
+    std::error_code ec;
+    fs::create_directories(settingsPath.parent_path(), ec);
+    nlohmann::json j;
+    j["lightmap_resolution"] = lightingSettings.lightmapResolution;
+    j["lightmap_samples"] = lightingSettings.lightmapSamples;
+    j["light_bounces"] = lightingSettings.lightBounces;
+    j["bake_lightmaps"] = lightingSettings.bakeLightmaps;
+    j["bake_light_probes"] = lightingSettings.bakeLightProbes;
+    j["bake_reflection_probes"] = lightingSettings.bakeReflectionProbes;
+    j["light_probe_spacing"] = lightingSettings.lightProbeSpacing;
+    j["light_probe_samples"] = lightingSettings.lightProbeSamples;
+    j["reflection_probe_spacing"] = lightingSettings.reflectionProbeSpacing;
+    j["reflection_probe_samples"] = lightingSettings.reflectionProbeSamples;
+    j["reflection_probe_resolution"] = lightingSettings.reflectionProbeResolution;
+    std::ofstream out(settingsPath);
+    if (out.is_open())
+        out << j.dump(4);
+    lightingSettingsProject = projectPath.string();
+    lightingSettingsLoaded = true;
+}
+
+void Manager::loadLightingCache()
+{
+    lightingLightmapCache.clear();
+    lightingLightProbeCache.clear();
+    lightingReflectionProbeCache.clear();
+    lightingLastBake.clear();
+    lightingCacheProject = projectOpened ? projectPath.string() : kString();
+    lightingCacheLoaded = true;
+
+    if (!projectOpened || projectPath.empty())
+        return;
+
+    const fs::path cachePath = projectPath / "Library" / "Lighting" / "cache.json";
+    if (!fs::exists(cachePath))
+        return;
+
+    std::ifstream in(cachePath);
+    if (!in.is_open())
+        return;
+
+    nlohmann::json j;
+    try { in >> j; } catch (...) { return; }
+    if (!j.is_object())
+        return;
+
+    lightingLastBake = j.value("last_bake", std::string(""));
+
+    if (j.contains("lightmaps") && j["lightmaps"].is_array())
+    {
+        for (const auto &lm : j["lightmaps"])
+        {
+            LightingLightmapCacheEntry e;
+            e.key = lm.value("key", std::string(""));
+            e.file = lm.value("file", std::string(""));
+            e.width = lm.value("width", 0);
+            e.height = lm.value("height", 0);
+            e.scale = lm.value("scale", 1.0f);
+            if (lm.contains("uv_scale") && lm["uv_scale"].is_array() && lm["uv_scale"].size() >= 2)
+                e.uvScale = kVec2(lm["uv_scale"][0].get<float>(), lm["uv_scale"][1].get<float>());
+            if (lm.contains("uv_offset") && lm["uv_offset"].is_array() && lm["uv_offset"].size() >= 2)
+                e.uvOffset = kVec2(lm["uv_offset"][0].get<float>(), lm["uv_offset"][1].get<float>());
+            e.usePrimaryUV = lm.value("use_primary_uv", false);
+            e.meshUuid = lm.value("mesh_uuid", std::string(""));
+            e.meshName = lm.value("mesh_name", std::string(""));
+            if (!e.key.empty() && !e.file.empty())
+                lightingLightmapCache.push_back(std::move(e));
+        }
+    }
+
+    if (j.contains("light_probes") && j["light_probes"].is_array())
+    {
+        for (const auto &lp : j["light_probes"])
+        {
+            LightingLightProbeCacheEntry e;
+            e.uuid = lp.value("uuid", std::string(""));
+            e.name = lp.value("name", std::string(""));
+            if (lp.contains("irradiance") && lp["irradiance"].is_array() && lp["irradiance"].size() >= 3)
+                e.irradiance = kVec3(lp["irradiance"][0].get<float>(),
+                                     lp["irradiance"][1].get<float>(),
+                                     lp["irradiance"][2].get<float>());
+            if (!e.uuid.empty())
+                lightingLightProbeCache.push_back(std::move(e));
+        }
+    }
+
+    if (j.contains("reflection_probes") && j["reflection_probes"].is_array())
+    {
+        for (const auto &rp : j["reflection_probes"])
+        {
+            LightingReflectionProbeCacheEntry e;
+            e.uuid = rp.value("uuid", std::string(""));
+            e.name = rp.value("name", std::string(""));
+            e.fileBase = rp.value("file_base", std::string(""));
+            e.resolution = rp.value("resolution", 0);
+            if (!e.uuid.empty())
+                lightingReflectionProbeCache.push_back(std::move(e));
+        }
+    }
+
+    lightingLightmapCount = (int)lightingLightmapCache.size();
+    lightingLightProbeCount = (int)lightingLightProbeCache.size();
+    lightingReflectionProbeCount = (int)lightingReflectionProbeCache.size();
+}
+
+void Manager::saveLightingCache()
+{
+    if (!projectOpened || projectPath.empty())
+        return;
+
+    const fs::path dir = projectPath / "Library" / "Lighting";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    nlohmann::json j;
+    j["version"] = 1;
+    j["last_bake"] = lightingLastBake;
+    j["lightmaps"] = nlohmann::json::array();
+    for (const LightingLightmapCacheEntry &e : lightingLightmapCache)
+    {
+        j["lightmaps"].push_back({
+            {"key", e.key}, {"file", e.file},
+            {"width", e.width}, {"height", e.height}, {"scale", e.scale},
+            {"uv_scale", {e.uvScale.x, e.uvScale.y}},
+            {"uv_offset", {e.uvOffset.x, e.uvOffset.y}},
+            {"use_primary_uv", e.usePrimaryUV},
+            {"mesh_uuid", e.meshUuid}, {"mesh_name", e.meshName}});
+    }
+    j["light_probes"] = nlohmann::json::array();
+    for (const LightingLightProbeCacheEntry &e : lightingLightProbeCache)
+    {
+        j["light_probes"].push_back({
+            {"uuid", e.uuid}, {"name", e.name},
+            {"irradiance", {e.irradiance.x, e.irradiance.y, e.irradiance.z}}});
+    }
+    j["reflection_probes"] = nlohmann::json::array();
+    for (const LightingReflectionProbeCacheEntry &e : lightingReflectionProbeCache)
+    {
+        j["reflection_probes"].push_back({
+            {"uuid", e.uuid}, {"name", e.name},
+            {"file_base", e.fileBase}, {"resolution", e.resolution}});
+    }
+
+    std::ofstream out(dir / "cache.json");
+    if (out.is_open())
+        out << j.dump(4);
+
+    lightingCacheLoaded = true;
+    lightingCacheProject = projectPath.string();
+}
+
+void Manager::refreshLightingCacheInfo()
+{
+    if (!projectOpened || projectPath.empty())
+    {
+        lightingLightmapCount = lightingLightProbeCount = lightingReflectionProbeCount = 0;
+        lightingCacheBytes = 0;
+        return;
+    }
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    lightingLightmapCount = (int)lightingLightmapCache.size();
+    lightingLightProbeCount = (int)lightingLightProbeCache.size();
+    lightingReflectionProbeCount = (int)lightingReflectionProbeCache.size();
+    lightingCacheBytes = 0;
+    const fs::path dir = projectPath / "Library" / "Lighting";
+    std::error_code ec;
+    if (fs::exists(dir, ec))
+    {
+        for (fs::recursive_directory_iterator it(dir, ec), end; it != end; it.increment(ec))
+        {
+            if (ec)
+                break;
+            if (it->is_regular_file(ec))
+                lightingCacheBytes += it->file_size(ec);
+        }
+    }
+}
+
+bool Manager::applyLightingCacheToScene()
+{
+    if (!projectOpened || scene == nullptr || projectPath.empty())
+        return false;
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    kAssetManager *am = getAssetManager();
+    if (!am || lightingLightmapCache.empty() && lightingLightProbeCache.empty() &&
+        lightingReflectionProbeCache.empty())
+        return false;
+
+    assignLightingCacheKeys(scene);
+
+    std::map<kString, const LightingLightmapCacheEntry *> lightmapByKey;
+    for (const LightingLightmapCacheEntry &e : lightingLightmapCache)
+        lightmapByKey[e.key] = &e;
+    std::map<kString, const LightingLightProbeCacheEntry *> lightProbeByUuid;
+    for (const LightingLightProbeCacheEntry &e : lightingLightProbeCache)
+        lightProbeByUuid[e.uuid] = &e;
+    std::map<kString, const LightingReflectionProbeCacheEntry *> reflectionByUuid;
+    for (const LightingReflectionProbeCacheEntry &e : lightingReflectionProbeCache)
+        reflectionByUuid[e.uuid] = &e;
+
+    bool applied = false;
+    std::function<void(kObject *)> applyRec = [&](kObject *node)
+    {
+        if (!node)
+            return;
+        if (kMesh *mesh = dynamic_cast<kMesh *>(node))
+        {
+            const kString &key = mesh->getLightmapCacheKey();
+            auto it = lightmapByKey.find(key);
+            if (it != lightmapByKey.end())
+            {
+                const fs::path imagePath = projectPath / it->second->file;
+                if (fs::exists(imagePath))
+                {
+                    kTexture2D *tex = am->loadTexture2D(imagePath.string(), "lightmap",
+                                                        kTextureFormat::TEX_FORMAT_SRGBA);
+                    if (tex)
+                    {
+                        mesh->setLightmapTexture(tex);
+                        mesh->setLightmapFile(it->second->file);
+                        mesh->setLightmapScale(it->second->scale);
+                        mesh->setLightmapUVTransform(it->second->uvScale, it->second->uvOffset);
+                        mesh->setLightmapUsePrimaryUV(it->second->usePrimaryUV);
+                        applied = true;
+                    }
+                }
+            }
+        }
+        else if (kLightProbe *probe = dynamic_cast<kLightProbe *>(node))
+        {
+            auto it = lightProbeByUuid.find(probe->getUuid());
+            if (it != lightProbeByUuid.end())
+            {
+                probe->setBakedIrradiance(it->second->irradiance);
+                probe->setBaked(true);
+                applied = true;
+            }
+        }
+        else if (kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(node))
+        {
+            auto it = reflectionByUuid.find(probe->getUuid());
+            if (it != reflectionByUuid.end() && !it->second->fileBase.empty())
+            {
+                const fs::path base = projectPath / it->second->fileBase;
+                kTextureCube *cube = am->loadTextureCube(
+                    base.string() + "_px.png", base.string() + "_nx.png",
+                    base.string() + "_py.png", base.string() + "_ny.png",
+                    base.string() + "_pz.png", base.string() + "_nz.png",
+                    "reflection_probe");
+                if (cube)
+                {
+                    probe->setBakedCubemap(cube, it->second->fileBase);
+                    applied = true;
+                }
+            }
+        }
+        for (kObject *child : node->getChildren())
+            applyRec(child);
+    };
+    applyRec(scene->getRootNode());
+    return applied;
+}
+
+void Manager::createLightProbeGroup()
+{
+    kScene *s = getCreationScene();
+    if (!s)
+        return;
+
+    kLightProbeGroup *group = new kLightProbeGroup();
+    group->setName("Light Probe Group");
+    group->setScaleForced(kVec3(10.0f, 10.0f, 10.0f));
+    s->addObject(group);
+    kString uuid = group->getUuid();
+
+    finishCreate(this, group, s, [this, s, group, uuid]()
+                 {
+        s->removeObject(group);
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == group) selectedObject = nullptr;
+        if (panelHierarchy) panelHierarchy->refreshList(); }, [this, s, group, uuid]()
+                 {
+        s->addObject(group, uuid);
+        selectedObject = group;
+        selectObject(uuid, true);
+        if (panelHierarchy) panelHierarchy->refreshList(); });
+}
+
+void Manager::createReflectionProbeGroup()
+{
+    kScene *s = getCreationScene();
+    if (!s)
+        return;
+
+    kReflectionProbeGroup *group = new kReflectionProbeGroup();
+    group->setName("Reflection Probe Group");
+    group->setScaleForced(kVec3(10.0f, 10.0f, 10.0f));
+    s->addObject(group);
+    kString uuid = group->getUuid();
+
+    finishCreate(this, group, s, [this, s, group, uuid]()
+                 {
+        s->removeObject(group);
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == group) selectedObject = nullptr;
+        if (panelHierarchy) panelHierarchy->refreshList(); }, [this, s, group, uuid]()
+                 {
+        s->addObject(group, uuid);
+        selectedObject = group;
+        selectObject(uuid, true);
+        if (panelHierarchy) panelHierarchy->refreshList(); });
+}
+
+void Manager::createLightProbe()
+{
+    kScene *s = getCreationScene();
+    if (!s)
+        return;
+    kLightProbe *probe = new kLightProbe();
+    probe->setName("Light Probe");
+    s->addObject(probe);
+    kString uuid = probe->getUuid();
+    finishCreate(this, probe, s, [this, s, probe, uuid]()
+                 {
+        s->removeObject(probe);
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe) selectedObject = nullptr;
+        if (panelHierarchy) panelHierarchy->refreshList(); }, [this, s, probe, uuid]()
+                 {
+        s->addObject(probe, uuid);
+        selectedObject = probe;
+        selectObject(uuid, true);
+        if (panelHierarchy) panelHierarchy->refreshList(); });
+}
+
+void Manager::createReflectionProbe()
+{
+    kScene *s = getCreationScene();
+    if (!s)
+        return;
+    kReflectionProbe *probe = new kReflectionProbe();
+    probe->setName("Reflection Probe");
+    s->addObject(probe);
+    kString uuid = probe->getUuid();
+    finishCreate(this, probe, s, [this, s, probe, uuid]()
+                 {
+        s->removeObject(probe);
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe) selectedObject = nullptr;
+        if (panelHierarchy) panelHierarchy->refreshList(); }, [this, s, probe, uuid]()
+                 {
+        s->addObject(probe, uuid);
+        selectedObject = probe;
+        selectObject(uuid, true);
+        if (panelHierarchy) panelHierarchy->refreshList(); });
+}
+
+kLightProbeGroup *Manager::getSelectedLightProbeGroup()
+{
+    kObject *sel = getActiveSelectedObject();
+    return dynamic_cast<kLightProbeGroup *>(sel);
+}
+
+kReflectionProbeGroup *Manager::getSelectedReflectionProbeGroup()
+{
+    kObject *sel = getActiveSelectedObject();
+    return dynamic_cast<kReflectionProbeGroup *>(sel);
+}
+
+void Manager::addLightProbeToSelectedGroup()
+{
+    kLightProbeGroup *group = getSelectedLightProbeGroup();
+    kScene *s = getCreationScene();
+    if (!group || !s)
+        return;
+
+    int count = 0;
+    for (kObject *child : group->getChildren())
+        if (dynamic_cast<kLightProbe *>(child))
+            ++count;
+
+    // First probe at the group centre; later clicks fan out slightly so they
+    // do not stack exactly.
+    kVec3 local(0.0f);
+    if (count > 0)
+    {
+        const int cx = count % 3;
+        const int cz = (count / 3) % 3;
+        local = kVec3((cx - 1) * 0.25f, 0.0f, (cz - 1) * 0.25f);
+    }
+
+    kLightProbe *probe = new kLightProbe();
+    probe->setName("Light Probe " + std::to_string(count + 1));
+    probe->setUuid(generateUuid());
+    probe->setParent(group);
+    probe->setPositionForced(local);
+    lightingPushChildCommand(this, probe, s);
+
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+}
+
+void Manager::addReflectionProbeToSelectedGroup()
+{
+    kReflectionProbeGroup *group = getSelectedReflectionProbeGroup();
+    kScene *s = getCreationScene();
+    if (!group || !s)
+        return;
+
+    int count = 0;
+    for (kObject *child : group->getChildren())
+        if (dynamic_cast<kReflectionProbe *>(child))
+            ++count;
+
+    kVec3 local(0.0f);
+    if (count > 0)
+    {
+        const int cx = count % 3;
+        const int cz = (count / 3) % 3;
+        local = kVec3((cx - 1) * 0.25f, 0.0f, (cz - 1) * 0.25f);
+    }
+
+    kReflectionProbe *probe = new kReflectionProbe();
+    probe->setName("Reflection Probe " + std::to_string(count + 1));
+    probe->setUuid(generateUuid());
+    probe->setParent(group);
+    probe->setPositionForced(local);
+    lightingPushChildCommand(this, probe, s);
+
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+}
+
+namespace
+{
+    void lightingAutoAddProbes(Manager *mgr, kObject *group, bool reflection,
+                               const LightingBakeSettings &settings)
+    {
+        if (!mgr || !group)
+            return;
+        kScene *s = mgr->getCreationScene();
+        if (!s || s->getRootNode() == nullptr)
+            return;
+        if (!group->getActive())
+            return;
+
+        lightingRefreshTransforms(s->getRootNode());
+
+        const float spacing = std::max(0.05f, reflection ? settings.reflectionProbeSpacing
+                                                         : settings.lightProbeSpacing);
+        const kMat4 gm = group->getModelMatrixWorld();
+        const float sx = glm::length(kVec3(gm[0][0], gm[0][1], gm[0][2]));
+        const float sy = glm::length(kVec3(gm[1][0], gm[1][1], gm[1][2]));
+        const float sz = glm::length(kVec3(gm[2][0], gm[2][1], gm[2][2]));
+        if (sx < 1e-4f || sy < 1e-4f || sz < 1e-4f)
+            return;
+
+        const int nx = std::max(1, std::min(8, (int)std::ceil(sx / spacing)));
+        const int ny = std::max(1, std::min(8, (int)std::ceil(sy / spacing)));
+        const int nz = std::max(1, std::min(8, (int)std::ceil(sz / spacing)));
+
+        kVec3 groupMin, groupMax;
+        lightingGroupBoxWorld(group, groupMin, groupMax);
+        const float proximity = spacing * 0.75f;
+
+        std::vector<kMesh *> meshes;
+        lightingCollectMeshes(s->getRootNode(), meshes);
+        struct MeshBounds { kVec3 min; kVec3 max; bool large; };
+        const float groupMaxExtent = std::max({
+            groupMax.x - groupMin.x, groupMax.y - groupMin.y, groupMax.z - groupMin.z});
+        const float largeThreshold = std::max(1.0f, groupMaxExtent * 4.0f);
+        std::vector<MeshBounds> meshBounds;
+        meshBounds.reserve(meshes.size());
+        for (kMesh *mesh : meshes)
+        {
+            kVec3 aabbMin;
+            kVec3 aabbMax;
+            if (!lightingMeshWorldBounds(mesh, aabbMin, aabbMax))
+                continue;
+            if (aabbMax.x < groupMin.x - proximity || aabbMin.x > groupMax.x + proximity ||
+                aabbMax.y < groupMin.y - proximity || aabbMin.y > groupMax.y + proximity ||
+                aabbMax.z < groupMin.z - proximity || aabbMin.z > groupMax.z + proximity)
+                continue;
+            const float meshMaxExtent = std::max({
+                aabbMax.x - aabbMin.x, aabbMax.y - aabbMin.y, aabbMax.z - aabbMin.z});
+            meshBounds.push_back({aabbMin, aabbMax, meshMaxExtent > largeThreshold});
+        }
+
+        // Existing probes under this group (of the same kind) are avoided so
+        // repeated Auto Add clicks extend the set instead of duplicating it.
+        std::vector<kVec3> existingWorld;
+        int existingCount = 0;
+        for (kObject *child : group->getChildren())
+        {
+            const bool isProbe = reflection
+                                     ? (dynamic_cast<kReflectionProbe *>(child) != nullptr)
+                                     : (dynamic_cast<kLightProbe *>(child) != nullptr);
+            if (!isProbe)
+                continue;
+            ++existingCount;
+            existingWorld.push_back(child->getGlobalPosition());
+        }
+        const int maxProbes = reflection ? 32 : 128;
+        if (existingCount >= maxProbes)
+            return;
+
+        const float minSpacing = spacing * 0.5f;
+        int added = 0;
+        bool full = false;
+        for (int iy = 0; iy < ny && !full; ++iy)
+        {
+            for (int iz = 0; iz < nz && !full; ++iz)
+            {
+                for (int ix = 0; ix < nx && !full; ++ix)
+                {
+                    const kVec3 local(-0.5f + ((float)ix + 0.5f) / (float)nx,
+                                      -0.5f + ((float)iy + 0.5f) / (float)ny,
+                                      -0.5f + ((float)iz + 0.5f) / (float)nz);
+                    const kVec4 wp4 = gm * kVec4(local, 1.0f);
+                    const kVec3 wp(wp4.x, wp4.y, wp4.z);
+
+                    bool inside = false;
+                    bool nearMesh = false;
+                    for (const MeshBounds &mb : meshBounds)
+                    {
+                        if (!mb.large && lightingInsideAABB(wp, mb.min, mb.max))
+                        {
+                            inside = true;
+                            break;
+                        }
+                        if (lightingDistancePointAABB(wp, mb.min, mb.max) <= proximity)
+                            nearMesh = true;
+                    }
+                    if (inside || !nearMesh)
+                        continue;
+
+                    bool tooClose = false;
+                    for (const kVec3 &p : existingWorld)
+                    {
+                        if (glm::length(p - wp) < minSpacing)
+                        {
+                            tooClose = true;
+                            break;
+                        }
+                    }
+                    if (tooClose)
+                        continue;
+
+                    kObject *probe = reflection ? (kObject *)new kReflectionProbe()
+                                                : (kObject *)new kLightProbe();
+                    probe->setName((reflection ? "Reflection Probe " : "Light Probe ") +
+                                   std::to_string(existingCount + added + 1));
+                    probe->setUuid(generateUuid());
+                    probe->setParent(group);
+                    probe->setPositionForced(local);
+                    lightingPushChildCommand(mgr, probe, s);
+                    existingWorld.push_back(wp);
+                    ++added;
+                    if (existingCount + added >= maxProbes)
+                    {
+                        full = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (added > 0)
+        {
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+            if (mgr->panelHierarchy)
+                mgr->panelHierarchy->refreshList();
+        }
+        if (mgr->panelConsole)
+        {
+            if (added > 0)
+                mgr->panelConsole->addLog(LogLevel::Info,
+                    "[Lighting] Auto-added %d %s probe(s) to '%s'.",
+                    added, reflection ? "reflection" : "light", group->getName().c_str());
+            else
+                mgr->panelConsole->addLog(LogLevel::Warning,
+                    "[Lighting] No probe positions found near meshes inside '%s'. "
+                    "Scale the group box over geometry or increase probe spacing.",
+                    group->getName().c_str());
+        }
+    }
+}
+
+void Manager::autoAddLightProbesToSelectedGroup()
+{
+    kLightProbeGroup *group = getSelectedLightProbeGroup();
+    if (!group)
+        return;
+    ensureLightingSettingsLoaded();
+    lightingAutoAddProbes(this, group, false, lightingSettings);
+}
+
+void Manager::autoAddReflectionProbesToSelectedGroup()
+{
+    kReflectionProbeGroup *group = getSelectedReflectionProbeGroup();
+    if (!group)
+        return;
+    ensureLightingSettingsLoaded();
+    lightingAutoAddProbes(this, group, true, lightingSettings);
+}
+
+void Manager::generateLighting()
+{
+    auto logInfo = [this](const char *message)
+    {
+        if (panelConsole)
+            panelConsole->addLog(LogLevel::Info, "[Lighting] %s", message);
+    };
+    auto logWarning = [this](const std::string &message)
+    {
+        if (panelConsole)
+            panelConsole->addLog(LogLevel::Warning, "[Lighting] %s", message.c_str());
+    };
+
+    if (!projectOpened || projectPath.empty())
+    {
+        logWarning("Open a project and a world before generating lighting.");
+        return;
+    }
+    if (worldLoading)
+    {
+        logWarning("Wait for the world to finish loading before generating lighting.");
+        return;
+    }
+    if (hierarchyShowsPrefab)
+    {
+        logWarning("Exit prefab editing before generating lighting.");
+        return;
+    }
+    if (scene == nullptr)
+    {
+        logWarning("No active scene to bake.");
+        return;
+    }
+
+    ensureLightingSettingsLoaded();
+    if (!lightingSettings.bakeLightmaps && !lightingSettings.bakeLightProbes &&
+        !lightingSettings.bakeReflectionProbes)
+    {
+        logWarning("All bake stages are disabled in the Lighting panel.");
+        return;
+    }
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    kAssetManager *am = getAssetManager();
+    if (am == nullptr)
+    {
+        logWarning("Asset manager is unavailable.");
+        return;
+    }
+
+    saveLightingSettings();
+    const fs::path lightingRoot = projectPath / "Library" / "Lighting";
+    std::error_code ec;
+
+    // Collect the scene pieces once. The bake itself uses the same stable keys
+    // assigned here so imported sub-meshes can find their lightmaps after a
+    // world reload even though their UUIDs are regenerated.
+    std::vector<kMesh *> allMeshes;
+    lightingCollectMeshesAll(scene->getRootNode(), allMeshes);
+    std::vector<kLightProbe *> lightProbes;
+    std::vector<kReflectionProbe *> reflectionProbes;
+    lightingCollectProbes(scene->getRootNode(), lightProbes, reflectionProbes);
+
+    if (lightingSettings.bakeLightmaps)
+    {
+        for (kMesh *mesh : allMeshes)
+            mesh->clearLightmap();
+        fs::remove_all(lightingRoot / "Lightmaps", ec);
+        lightingLightmapCache.clear();
+    }
+    if (lightingSettings.bakeLightProbes)
+    {
+        for (kLightProbe *probe : lightProbes)
+            probe->clearBakedData();
+        lightingLightProbeCache.clear();
+    }
+    if (lightingSettings.bakeReflectionProbes)
+    {
+        for (kReflectionProbe *probe : reflectionProbes)
+            probe->clearBakedData();
+        fs::remove_all(lightingRoot / "Probes", ec);
+        lightingReflectionProbeCache.clear();
+    }
+
+    const auto startTime = std::chrono::steady_clock::now();
+    LightingBakeResult result = bakeStaticLighting(scene, projectPath, lightingSettings);
+
+    for (const std::string &warning : result.warnings)
+        logWarning(warning);
+
+    if (!result.success)
+    {
+        lightingStatus = "Lighting bake failed.";
+        logWarning("Lighting bake failed.");
+        return;
+    }
+
+    // Load newly-baked lightmap textures and fill the cache manifest.
+    for (const BakedLightmapInfo &info : result.lightmaps)
+    {
+        if (info.mesh == nullptr)
+            continue;
+        const fs::path imagePath = projectPath / info.relativeFile;
+        if (fs::exists(imagePath))
+        {
+            kTexture2D *tex = am->loadTexture2D(imagePath.string(), "lightmap",
+                                                kTextureFormat::TEX_FORMAT_SRGBA);
+            if (tex)
+                info.mesh->setLightmapTexture(tex);
+            else
+                logWarning("Could not load baked lightmap '" + imagePath.string() + "'.");
+        }
+        LightingLightmapCacheEntry entry;
+        entry.key = info.key;
+        entry.file = info.relativeFile;
+        entry.width = info.width;
+        entry.height = info.height;
+        entry.scale = info.scale;
+        entry.uvScale = info.mesh->getLightmapUVScale();
+        entry.uvOffset = info.mesh->getLightmapUVOffset();
+        entry.usePrimaryUV = info.mesh->getLightmapUsePrimaryUV();
+        entry.meshUuid = info.mesh->getUuid();
+        entry.meshName = info.mesh->getName();
+        lightingLightmapCache.push_back(std::move(entry));
+    }
+
+    if (lightingSettings.bakeLightProbes)
+    {
+        for (const BakedLightProbeInfo &info : result.lightProbes)
+        {
+            if (info.probe == nullptr)
+                continue;
+            LightingLightProbeCacheEntry entry;
+            entry.uuid = info.probe->getUuid();
+            entry.name = info.probe->getName();
+            entry.irradiance = info.irradiance;
+            lightingLightProbeCache.push_back(std::move(entry));
+        }
+    }
+
+    if (lightingSettings.bakeReflectionProbes)
+    {
+        for (const BakedReflectionProbeInfo &info : result.reflectionProbes)
+        {
+            if (info.probe == nullptr)
+                continue;
+            const fs::path base = projectPath / info.relativeBase;
+            kTextureCube *cube = am->loadTextureCube(
+                base.string() + "_px.png", base.string() + "_nx.png",
+                base.string() + "_py.png", base.string() + "_ny.png",
+                base.string() + "_pz.png", base.string() + "_nz.png",
+                "reflection_probe");
+            if (cube)
+                info.probe->setBakedCubemap(cube, info.relativeBase);
+            else
+                logWarning("Could not load baked reflection probe '" +
+                           info.relativeBase + "'.");
+
+            LightingReflectionProbeCacheEntry entry;
+            entry.uuid = info.probe->getUuid();
+            entry.name = info.probe->getName();
+            entry.fileBase = info.relativeBase;
+            entry.resolution = info.resolution;
+            lightingReflectionProbeCache.push_back(std::move(entry));
+        }
+    }
+
+    const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - startTime).count();
+    lightingLastBake = lightingTimestamp();
+    lightingStatus = "Baked " + std::to_string(result.lightmaps.size()) +
+                     " lightmap(s), " + std::to_string(result.lightProbes.size()) +
+                     " light probe(s), " + std::to_string(result.reflectionProbes.size()) +
+                     " reflection probe(s) in " + std::to_string(elapsed).substr(0, 5) + "s.";
+    if (!result.warnings.empty())
+        lightingStatus += " " + std::to_string(result.warnings.size()) + " warning(s).";
+    if (result.skippedMeshes > 0)
+        lightingStatus += " " + std::to_string(result.skippedMeshes) + " mesh(es) skipped.";
+
+    saveLightingCache();
+    refreshLightingCacheInfo();
+    projectSaved = false;
+    refreshWindowTitle();
+    logInfo(lightingStatus.c_str());
+}
+
+void Manager::clearLightmaps()
+{
+    if (!projectOpened || projectPath.empty())
+        return;
+    if (!scene)
+        return;
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    std::vector<kMesh *> meshes;
+    lightingCollectMeshesAll(scene->getRootNode(), meshes);
+    for (kMesh *mesh : meshes)
+        mesh->clearLightmap();
+
+    std::error_code ec;
+    fs::remove_all(projectPath / "Library" / "Lighting" / "Lightmaps", ec);
+    lightingLightmapCache.clear();
+    lightingLastBake.clear();
+    lightingStatus = "Cleared all lightmaps.";
+    saveLightingCache();
+    refreshLightingCacheInfo();
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelConsole)
+        panelConsole->addLog(LogLevel::Info, "[Lighting] Cleared all lightmaps.");
+}
+
+void Manager::clearLightProbes()
+{
+    if (!projectOpened || projectPath.empty() || !scene)
+        return;
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    std::vector<kLightProbe *> lightProbes;
+    std::vector<kReflectionProbe *> reflectionProbes;
+    lightingCollectProbes(scene->getRootNode(), lightProbes, reflectionProbes);
+
+    for (kLightProbe *probe : lightProbes)
+    {
+        if (!probe)
+            continue;
+        kObject *parent = probe->getParent();
+        const kString uuid = probe->getUuid();
+        if (parent == scene->getRootNode())
+            scene->removeObject(probe);
+        else if (parent)
+            probe->detachFromParent();
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe)
+            selectedObject = nullptr;
+        deleteObjectRecursive(probe);
+    }
+
+    lightingLightProbeCache.clear();
+    lightingStatus = "Cleared all light probes.";
+    saveLightingCache();
+    refreshLightingCacheInfo();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelConsole)
+        panelConsole->addLog(LogLevel::Info, "[Lighting] Cleared all light probes.");
+}
+
+void Manager::clearReflectionProbes()
+{
+    if (!projectOpened || projectPath.empty() || !scene)
+        return;
+
+    if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+        loadLightingCache();
+
+    std::vector<kLightProbe *> lightProbes;
+    std::vector<kReflectionProbe *> reflectionProbes;
+    lightingCollectProbes(scene->getRootNode(), lightProbes, reflectionProbes);
+
+    for (kReflectionProbe *probe : reflectionProbes)
+    {
+        if (!probe)
+            continue;
+        kObject *parent = probe->getParent();
+        const kString uuid = probe->getUuid();
+        if (parent == scene->getRootNode())
+            scene->removeObject(probe);
+        else if (parent)
+            probe->detachFromParent();
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe)
+            selectedObject = nullptr;
+        deleteObjectRecursive(probe);
+    }
+
+    std::error_code ec;
+    fs::remove_all(projectPath / "Library" / "Lighting" / "Probes", ec);
+    lightingReflectionProbeCache.clear();
+    lightingStatus = "Cleared all reflection probes.";
+    saveLightingCache();
+    refreshLightingCacheInfo();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelConsole)
+        panelConsole->addLog(LogLevel::Info, "[Lighting] Cleared all reflection probes.");
 }

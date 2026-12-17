@@ -106,6 +106,7 @@ struct MeshImportOptions
     float scaleFactor     = 1.0f; ///< Uniform global scale applied on import.
     int   tangents        = 0;    ///< 0 = keep imported tangents, 1 = generate (calc tangent space).
     bool  importAnimation = true; ///< When false, animations are stripped from the .glb.
+    bool  generateLightmapUV = false; ///< Generate a second UV channel for lightmap baking when missing.
 };
 
 /**
@@ -344,4 +345,3 @@ kString getEmbeddedResourceText(const kString& resourceName);
 kString builtinShaderResource(const kString& shaderName);
 
 #endif // header guard
-

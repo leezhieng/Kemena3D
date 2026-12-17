@@ -48,6 +48,9 @@ public:
     /** @brief Make the splash screen visible again. */
     void show()         { open = true; }
 
+    /** @brief Dismiss the splash screen without running a project action. */
+    void hide()         { open = false; }
+
 private:
     kGuiManager*  gui;                    ///< GUI manager used for ImGui rendering.
     Manager*      manager;                ///< Editor manager for project actions and recent list.

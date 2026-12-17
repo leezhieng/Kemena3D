@@ -204,7 +204,7 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
         if (gui->checkbox("Gizmo", &showGizmo))
             manager->showEditorGizmo = showGizmo;
         if (gui->isItemHovered())
-            gui->setItemTooltip("Show the transform gizmo");
+            gui->setItemTooltip("Show the transform gizmo, probe gizmos and debug overlays");
 
         // Live physics cost. If Step is high while Awake is non-zero, the cost
         // is moving-body contact/solver work; when Awake drops to 0 the pile has
@@ -253,7 +253,6 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
         float orbitDist = manager->editorCamOrbitDistance;
         if (ImGui::SliderFloat("Orbit Distance", &orbitDist, 1.0f, 1000.0f, "%.1f"))
             manager->editorCamOrbitDistance = orbitDist;
-
         ImGui::Separator();
 
         if (ImGui::Button("Reset to Defaults"))

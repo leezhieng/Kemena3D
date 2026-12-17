@@ -67,6 +67,7 @@ static const char* trackPropName(AnimTrackProperty p)
         case AnimTrackProperty::Position: return "Position";
         case AnimTrackProperty::Rotation: return "Rotation";
         case AnimTrackProperty::Scale:    return "Scale";
+        case AnimTrackProperty::LookAt:   return "LookAt";
         case AnimTrackProperty::Event:    return "Event";
     }
     return "?";
@@ -79,6 +80,7 @@ static const char* trackPropShortName(AnimTrackProperty p)
         case AnimTrackProperty::Position: return "Pos";
         case AnimTrackProperty::Rotation: return "Rot";
         case AnimTrackProperty::Scale:    return "Scl";
+        case AnimTrackProperty::LookAt:   return "LA";
         case AnimTrackProperty::Event:    return "Evt";
     }
     return "?";
@@ -91,6 +93,7 @@ static ImU32 trackColor(AnimTrackProperty p)
         case AnimTrackProperty::Position: return IM_COL32(100, 180, 255, 220);
         case AnimTrackProperty::Rotation: return IM_COL32(100, 255, 140, 220);
         case AnimTrackProperty::Scale:    return IM_COL32(255, 200, 80,  220);
+        case AnimTrackProperty::LookAt:   return IM_COL32(80, 220, 255, 220);
         case AnimTrackProperty::Event:    return IM_COL32(255, 100, 100, 220);
     }
     return IM_COL32(200, 200, 200, 220);
@@ -131,6 +134,21 @@ nlohmann::json AnimationDoc::toJson() const
     j["duration"] = duration;
     j["fps"]      = fps;
 
+    // Cinematic presentation: which camera to switch to and how the start /
+    // end transitions behave.
+    j["camera"] = { {"uuid", cameraUuid}, {"name", cameraName} };
+    j["transition"] = {
+        {"type", transitionType},
+        {"duration", transitionDuration},
+        {"easing", transitionEasing},
+        {"fadeColor", { transitionFadeColor.x, transitionFadeColor.y, transitionFadeColor.z }}
+    };
+    j["end"] = {
+        {"mode", endMode},
+        {"fade", endFade},
+        {"fadeColor", { endFadeColor.x, endFadeColor.y, endFadeColor.z }}
+    };
+
     json tracksArr = json::array();
     for (const auto& t : tracks)
     {
@@ -162,6 +180,8 @@ nlohmann::json AnimationDoc::toJson() const
         ej["time"]         = e.time;
         ej["functionName"] = e.functionName;
         ej["params"]       = e.params;
+        ej["objectUuid"]   = e.objectUuid;
+        ej["objectName"]   = e.objectName;
         evts.push_back(ej);
     }
     j["events"] = evts;
@@ -178,6 +198,43 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
     duration = j.value("duration", 5.0f);
     fps      = j.value("fps", 30.0f);
 
+    cameraUuid.clear();
+    cameraName.clear();
+    transitionType = "cut";
+    transitionDuration = 1.0f;
+    transitionEasing = "Linear";
+    transitionFadeColor = {0.0f, 0.0f, 0.0f};
+    endMode = "pause";
+    endFade = 0.0f;
+    endFadeColor = {0.0f, 0.0f, 0.0f};
+
+    if (j.contains("camera") && j["camera"].is_object())
+    {
+        cameraUuid = j["camera"].value("uuid", std::string());
+        cameraName = j["camera"].value("name", std::string());
+    }
+    if (j.contains("transition") && j["transition"].is_object())
+    {
+        const auto &tr = j["transition"];
+        transitionType = tr.value("type", std::string("cut"));
+        transitionDuration = tr.value("duration", 1.0f);
+        transitionEasing = tr.value("easing", std::string("Linear"));
+        if (tr.contains("fadeColor") && tr["fadeColor"].is_array() && tr["fadeColor"].size() >= 3)
+            transitionFadeColor = { tr["fadeColor"][0].get<float>(),
+                                    tr["fadeColor"][1].get<float>(),
+                                    tr["fadeColor"][2].get<float>() };
+    }
+    if (j.contains("end") && j["end"].is_object())
+    {
+        const auto &en = j["end"];
+        endMode = en.value("mode", std::string("pause"));
+        endFade = en.value("fade", 0.0f);
+        if (en.contains("fadeColor") && en["fadeColor"].is_array() && en["fadeColor"].size() >= 3)
+            endFadeColor = { en["fadeColor"][0].get<float>(),
+                             en["fadeColor"][1].get<float>(),
+                             en["fadeColor"][2].get<float>() };
+    }
+
     tracks.clear();
     if (j.contains("tracks"))
     {
@@ -189,6 +246,7 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
             std::string propStr = tj.value("property", std::string("Position"));
             if (propStr == "Rotation")      t.property = AnimTrackProperty::Rotation;
             else if (propStr == "Scale")    t.property = AnimTrackProperty::Scale;
+            else if (propStr == "LookAt")   t.property = AnimTrackProperty::LookAt;
             else if (propStr == "Event")    t.property = AnimTrackProperty::Event;
             else                            t.property = AnimTrackProperty::Position;
 
@@ -221,6 +279,8 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
             ev.time         = ej.value("time", 0.0f);
             ev.functionName = ej.value("functionName", std::string());
             ev.params       = ej.value("params", std::string());
+            ev.objectUuid   = ej.value("objectUuid", std::string());
+            ev.objectName   = ej.value("objectName", std::string());
             events.push_back(ev);
         }
     }
@@ -447,6 +507,34 @@ void PanelAnimation::saveDoc()
     doc.dirty = false;
 }
 
+bool PanelAnimation::saveTo(const std::string &path)
+{
+    if (path.empty()) return false;
+    std::ofstream f(path);
+    if (!f.is_open()) return false;
+    f << doc.toJson().dump(4);
+    f.close();
+    filePath = path;
+    doc.dirty = false;
+    lastPreviewTime = -1.0f;
+    return true;
+}
+
+void PanelAnimation::setPreviewPlaying(bool playing)
+{
+    if (playing && !cinematicEditing)
+        setCinematicEditing(true);
+    isPlaying = playing;
+}
+
+void PanelAnimation::setPreviewTime(float time)
+{
+    if (!cinematicEditing)
+        setCinematicEditing(true);
+    currentTime = std::max(0.0f, std::min(time, doc.duration));
+    lastPreviewTime = -1.0f;
+}
+
 void SDLCALL PanelAnimation::saveAnimCallback(void* userdata,
                                                const char* const* filelist,
                                                int /*filter*/)
@@ -545,6 +633,10 @@ void PanelAnimation::addDefaultTracksForObject(kObject* obj)
     // editable and unambiguous (a quaternion xyz alone has no recoverable w).
     doc.addKeyframe(objUuid, objName, AnimTrackProperty::Rotation, currentTime, obj->getRotationEuler());
     doc.addKeyframe(objUuid, objName, AnimTrackProperty::Scale,    currentTime, obj->getScale());
+    // Cameras can also animate their look-at target (used by locked cameras).
+    if (obj->getType() == NODE_TYPE_CAMERA)
+        doc.addKeyframe(objUuid, objName, AnimTrackProperty::LookAt, currentTime,
+                        static_cast<kCamera *>(obj)->getLookAt());
     doc.dirty = true;
     lastPreviewTime = -1.0f;
 
@@ -597,6 +689,10 @@ void PanelAnimation::applyCinematicPreview(float time)
             }
             case AnimTrackProperty::Scale:
                 obj->setScaleForced(v);
+                break;
+            case AnimTrackProperty::LookAt:
+                if (obj->getType() == NODE_TYPE_CAMERA)
+                    static_cast<kCamera *>(obj)->setLookAt(v);
                 break;
             default:
                 break;
@@ -707,6 +803,11 @@ void PanelAnimation::drawPopups()
         requestAddEventKeyframe = false;
         ImGui::OpenPopup("##AddEventKeyframe");
     }
+    if (requestCinematicSettings)
+    {
+        requestCinematicSettings = false;
+        ImGui::OpenPopup("##CinematicSettings");
+    }
 
     if (ImGui::BeginPopup("##NoSceneObjects"))
     {
@@ -777,8 +878,39 @@ void PanelAnimation::drawPopups()
 
         ImGui::Text("Add Event Keyframe at %.2fs", currentTime);
         ImGui::Separator();
+
+        // Target object whose scripts (or its parents'/children's scripts) are
+        // searched for the function. "(all objects)" searches the whole scene.
+        auto objects = getSceneObjects();
+        static int evTarget = 0;
+        if (evTarget < 0 || evTarget > (int)objects.size())
+            evTarget = 0;
+        std::string targetLabel = "(all objects)";
+        if (evTarget > 0)
+            targetLabel = objects[evTarget - 1]->getName().empty()
+                        ? objects[evTarget - 1]->getUuid().c_str()
+                        : objects[evTarget - 1]->getName();
+        ImGui::SetNextItemWidth(280.0f);
+        if (ImGui::BeginCombo("Target", targetLabel.c_str()))
+        {
+            if (ImGui::Selectable("(all objects)", evTarget == 0))
+                evTarget = 0;
+            for (int oi = 0; oi < (int)objects.size(); ++oi)
+            {
+                std::string nm = objects[oi]->getName().empty() ? objects[oi]->getUuid()
+                                                                : objects[oi]->getName();
+                if (ImGui::Selectable((nm + "##evt" + std::to_string(oi)).c_str(), evTarget == oi + 1))
+                    evTarget = oi + 1;
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Function lookup order: target object, its parents, then its children.");
+
         ImGui::InputText("Function", funcBuf, sizeof(funcBuf));
         ImGui::InputText("Params (JSON)", paramsBuf, sizeof(paramsBuf));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Optional single argument: a number, bool, string, [x,y,z] vector, or an object UUID/name.");
 
         ImGui::BeginDisabled(funcBuf[0] == '\0');
         if (ImGui::Button("Add"))
@@ -787,14 +919,22 @@ void PanelAnimation::drawPopups()
             ev.time         = currentTime;
             ev.functionName = funcBuf;
             ev.params       = paramsBuf;
+            if (evTarget > 0 && evTarget <= (int)objects.size())
+            {
+                ev.objectUuid = objects[evTarget - 1]->getUuid();
+                ev.objectName = objects[evTarget - 1]->getName().empty()
+                              ? objects[evTarget - 1]->getUuid()
+                              : objects[evTarget - 1]->getName();
+            }
 
-            // Re-keying the same function at the same time updates the event
-            // instead of stacking duplicates.
+            // Re-keying the same function/target at the same time updates the
+            // event instead of stacking duplicates.
             bool replaced = false;
             for (auto& existing : doc.events)
             {
                 if (std::abs(existing.time - currentTime) < 0.001f &&
-                    existing.functionName == ev.functionName)
+                    existing.functionName == ev.functionName &&
+                    existing.objectUuid == ev.objectUuid)
                 {
                     existing.params = ev.params;
                     replaced = true;
@@ -822,6 +962,117 @@ void PanelAnimation::drawPopups()
             ImGui::CloseCurrentPopup();
         }
 
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopup("##CinematicSettings"))
+    {
+        ImGui::TextUnformatted("Camera, Transition & End");
+        ImGui::Separator();
+
+        auto objects = getSceneObjects();
+        std::vector<kCamera *> cams;
+        for (auto *o : objects)
+            if (o && o->getType() == NODE_TYPE_CAMERA)
+                cams.push_back(static_cast<kCamera *>(o));
+
+        std::string camLabel = "(keep game camera)";
+        if (!doc.cameraUuid.empty())
+            camLabel = doc.cameraName.empty() ? doc.cameraUuid : doc.cameraName;
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::BeginCombo("Cinematic Camera", camLabel.c_str()))
+        {
+            if (ImGui::Selectable("(keep game camera)", doc.cameraUuid.empty()))
+            {
+                doc.cameraUuid.clear();
+                doc.cameraName.clear();
+                doc.dirty = true;
+            }
+            for (kCamera *c : cams)
+            {
+                std::string nm = c->getName().empty() ? c->getUuid() : c->getName();
+                if (ImGui::Selectable((nm + "##cam" + c->getUuid()).c_str(), c->getUuid() == doc.cameraUuid))
+                {
+                    doc.cameraUuid = c->getUuid();
+                    doc.cameraName = nm;
+                    doc.dirty = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Camera object the cinematic switches to. Animate its Position/Rotation/LookAt tracks for the shot.");
+
+        static const char *kTransitions[] = { "Cut", "Fade", "Blend", "Fade + Blend" };
+        int transIdx = 0;
+        if (doc.transitionType == "fade") transIdx = 1;
+        else if (doc.transitionType == "blend") transIdx = 2;
+        else if (doc.transitionType == "fade_blend") transIdx = 3;
+        ImGui::SetNextItemWidth(180.0f);
+        if (ImGui::Combo("Start Transition", &transIdx, kTransitions, IM_ARRAYSIZE(kTransitions)))
+        {
+            doc.transitionType = (transIdx == 1) ? "fade" : (transIdx == 2) ? "blend" :
+                                 (transIdx == 3) ? "fade_blend" : "cut";
+            doc.dirty = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Cut = instant switch. Fade = fade to colour, switch, fade in. Blend = POV interpolation. Fade + Blend = both.");
+        if (transIdx != 0)
+        {
+            ImGui::SetNextItemWidth(120.0f);
+            if (ImGui::DragFloat("Transition Duration", &doc.transitionDuration, 0.05f, 0.05f, 30.0f, "%.2fs"))
+                doc.dirty = true;
+
+            static const char *kEasings[] = { "Linear", "Ease In", "Ease Out", "Ease In/Out",
+                                              "Cubic In", "Cubic Out", "Cubic In/Out",
+                                              "Sine In", "Sine Out", "Sine In/Out" };
+            int eIdx = 0;
+            for (int i = 0; i < IM_ARRAYSIZE(kEasings); ++i)
+                if (doc.transitionEasing == kEasings[i]) { eIdx = i; break; }
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::Combo("Blend Easing", &eIdx, kEasings, IM_ARRAYSIZE(kEasings)))
+            {
+                doc.transitionEasing = kEasings[eIdx];
+                doc.dirty = true;
+            }
+            if (transIdx == 1 || transIdx == 3)
+            {
+                float col[3] = { doc.transitionFadeColor.x, doc.transitionFadeColor.y, doc.transitionFadeColor.z };
+                if (ImGui::ColorEdit3("Start Fade Color", col))
+                {
+                    doc.transitionFadeColor = { col[0], col[1], col[2] };
+                    doc.dirty = true;
+                }
+            }
+        }
+
+        ImGui::Separator();
+        static const char *kEndModes[] = { "Hold final frame (stay paused)", "End & return to game camera" };
+        int endIdx = (doc.endMode == "return") ? 1 : 0;
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::Combo("When Cinematic Ends", &endIdx, kEndModes, IM_ARRAYSIZE(kEndModes)))
+        {
+            doc.endMode = (endIdx == 1) ? "return" : "pause";
+            doc.dirty = true;
+        }
+        if (endIdx == 1)
+        {
+            ImGui::SetNextItemWidth(120.0f);
+            if (ImGui::DragFloat("Return Fade", &doc.endFade, 0.05f, 0.0f, 10.0f, "%.2fs"))
+                doc.dirty = true;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("0 = cut straight back to the game camera.");
+            float col[3] = { doc.endFadeColor.x, doc.endFadeColor.y, doc.endFadeColor.z };
+            if (ImGui::ColorEdit3("Return Fade Color", col))
+            {
+                doc.endFadeColor = { col[0], col[1], col[2] };
+                doc.dirty = true;
+            }
+        }
+
+        ImGui::Separator();
+        ImGui::TextWrapped("Blend interpolates the POV from the current game camera to the cinematic camera's first pose. "
+                           "Fade goes through the fade colour before switching. LookAt records the camera's look-at target.");
         ImGui::EndPopup();
     }
 }
@@ -874,6 +1125,14 @@ void PanelAnimation::drawToolbar()
 
     if (ImGui::Button("Save As...") && hasProject)
         saveDocAs();
+
+    ImGui::SameLine();
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
+    ImGui::SameLine();
+    if (ImGui::Button("Cinematic Settings..."))
+        requestCinematicSettings = true;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Camera, start transition (cut / fade / blend) and end behavior");
 
     ImGui::SameLine();
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
@@ -983,6 +1242,7 @@ void PanelAnimation::drawTimelineTab()
     ImGui::Checkbox("Pos", &showPositionTracks); ImGui::SameLine();
     ImGui::Checkbox("Rot", &showRotationTracks); ImGui::SameLine();
     ImGui::Checkbox("Scl", &showScaleTracks);    ImGui::SameLine();
+    ImGui::Checkbox("LA",  &showLookAtTracks);   ImGui::SameLine();
     ImGui::Checkbox("Evt", &showEventTracks);
 
     ImGui::SameLine();
@@ -1024,6 +1284,7 @@ void PanelAnimation::drawTimelineTab()
         if (t.property == AnimTrackProperty::Position && !showPositionTracks) continue;
         if (t.property == AnimTrackProperty::Rotation && !showRotationTracks) continue;
         if (t.property == AnimTrackProperty::Scale && !showScaleTracks) continue;
+        if (t.property == AnimTrackProperty::LookAt && !showLookAtTracks) continue;
         if (t.property == AnimTrackProperty::Event && !showEventTracks) continue;
         visibleTrackIndices.push_back(i);
     }
@@ -1418,6 +1679,10 @@ void PanelAnimation::addKeyframeAtCursor()
                 break;
             case AnimTrackProperty::Scale:
                 val = obj->getScale();
+                break;
+            case AnimTrackProperty::LookAt:
+                if (obj->getType() == NODE_TYPE_CAMERA)
+                    val = static_cast<kCamera *>(obj)->getLookAt();
                 break;
             default:
                 break;

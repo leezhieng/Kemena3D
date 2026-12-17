@@ -38,6 +38,7 @@ struct ShowPanel
 	bool particleEditor = false; ///< Show the Particle editor panel.
 	bool guiEditor = false;      ///< Show the Ingame UI editor panel.
 	bool mcp = false;            ///< Show the MCP Server panel.
+	bool lighting = false;       ///< Show the static-lighting settings/cache panel.
 };
 
 inline ShowPanel showPanel;                       ///< Global panel-visibility state shared across the editor UI.
@@ -159,4 +160,3 @@ class MainMenu
 };
 
 #endif
-

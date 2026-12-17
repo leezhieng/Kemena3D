@@ -37,7 +37,7 @@ namespace
     constexpr size_t kMaxHeaderBytes = 128 * 1024;
     constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
     constexpr int kRequestTimeoutSeconds = 5;
-    constexpr int kCommandTimeoutSeconds = 10;
+    constexpr int kCommandTimeoutSeconds = 600;
 
     void closeSocket(socket_handle s)
     {
@@ -607,7 +607,29 @@ void McpServer::run()
         if (!readHttpRequest(client, request, readError))
         {
             if (readError.find("too large") != std::string::npos)
+            {
                 sendHttp(client, 413, "text/plain; charset=utf-8", readError);
+                // The client is usually still streaming the oversized body.
+                // Drain it briefly so close() cannot reset the connection and
+                // hide the 413 from the caller.
+#ifdef _WIN32
+                DWORD drainTimeout = 200;
+                ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+                             reinterpret_cast<const char *>(&drainTimeout),
+                             sizeof(drainTimeout));
+                ::shutdown(client, SD_SEND);
+#else
+                timeval drainTimeout{};
+                drainTimeout.tv_usec = 200 * 1000;
+                ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &drainTimeout,
+                             sizeof(drainTimeout));
+                ::shutdown(client, SHUT_WR);
+#endif
+                char drain[8192];
+                while (::recv(client, drain, static_cast<int>(sizeof(drain)), 0) > 0)
+                {
+                }
+            }
             closeSocket(client);
             continue;
         }
@@ -865,6 +887,25 @@ nlohmann::json McpServer::invokeTool(const std::string &name, const nlohmann::js
         "kemena_play_mode",
         // Scene editing
         "kemena_create_object",
+        "kemena_instantiate_prefab",
+        "kemena_create_terrain",
+        "kemena_set_editor_camera",
+        "kemena_set_character",
+        "kemena_create_material",
+        "kemena_set_material",
+        "kemena_set_scene_lighting",
+        "kemena_set_screen_effects",
+        // Static lighting / light probes
+        "kemena_lighting_info",
+        "kemena_set_lighting_settings",
+        "kemena_generate_lighting",
+        "kemena_clear_lighting",
+        "kemena_set_object_static",
+        "kemena_create_probe_group",
+        "kemena_add_probes",
+        "kemena_set_probe_influence",
+        "kemena_close_prefab",
+        "kemena_screenshot",
         "kemena_delete_object",
         "kemena_duplicate_object",
         "kemena_rename_object",
@@ -877,7 +918,35 @@ nlohmann::json McpServer::invokeTool(const std::string &name, const nlohmann::js
         "kemena_undo",
         "kemena_redo",
         "kemena_save_scene",
-        "kemena_list_assets"};
+        "kemena_list_assets",
+        "kemena_publish_game",
+        "kemena_get_publish_settings",
+        "kemena_apply_prefab",
+        "kemena_revert_prefab",
+        // Cinematic editor / playback
+        "kemena_cinematic_get",
+        "kemena_cinematic_open",
+        "kemena_cinematic_new",
+        "kemena_cinematic_save",
+        "kemena_cinematic_set",
+        "kemena_cinematic_add_keyframe",
+        "kemena_cinematic_remove_keyframe",
+        "kemena_cinematic_remove_track",
+        "kemena_cinematic_add_event",
+        "kemena_cinematic_remove_event",
+        "kemena_cinematic_play",
+        "kemena_cinematic_control",
+        "kemena_cinematic_preview",
+        // Particle editor / preview
+        "kemena_particle_get",
+        "kemena_particle_open",
+        "kemena_particle_new",
+        "kemena_particle_save",
+        "kemena_particle_set",
+        "kemena_particle_add_emitter",
+        "kemena_particle_remove_emitter",
+        "kemena_particle_preview",
+        "kemena_particle_attach"};
 
     if (std::find(queuedTools.begin(), queuedTools.end(), name) != queuedTools.end())
     {
@@ -1377,6 +1446,560 @@ nlohmann::json McpServer::buildToolList()
                          {"openWorldHint", false}}}});
 
     tools.push_back({
+        {"name", "kemena_instantiate_prefab"},
+        {"title", "Instantiate Prefab"},
+        {"description",
+         "Spawn a .prefab asset into the active scene and select the new instance. "
+         "Optionally override the root name and local position/rotation."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {
+                    {"type", "string"},
+                    {"description", "Prefab path (.prefab). Relative to Assets/ or absolute."}}},
+                {"name", {
+                    {"type", "string"},
+                    {"description", "Optional name for the instance root."}}},
+                {"position", {
+                    {"type", "array"},
+                    {"description", "Optional local position [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}},
+                {"rotationEuler", {
+                    {"type", "array"},
+                    {"description", "Optional local Euler rotation in degrees [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}}}},
+            {"required", nlohmann::json::array({"path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_create_terrain"},
+        {"title", "Create Terrain"},
+        {"description",
+         "Create the scene's terrain tile (default 256-unit, 513-resolution) and select "
+         "it. A scene holds a single terrain; if one already exists it is selected."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_editor_camera"},
+        {"title", "Move Editor Camera"},
+        {"description",
+         "Point the editor's World-view camera at a position without touching the "
+         "scene, so an agent can frame what it built."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"position", {
+                    {"type", "array"},
+                    {"description", "Camera world position [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}},
+                {"lookAt", {
+                    {"type", "array"},
+                    {"description", "World point to look at [x, y, z]."},
+                    {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_character"},
+        {"title", "Configure Character Controller"},
+        {"description",
+         "Adjust an object's character-controller settings (gravity factor, height, "
+         "radius, mass, friction, step height, slope limit). Takes effect at play start."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"}, {"description", "UUID of the scene object."}}},
+                {"gravityFactor", {{"type", "number"},
+                    {"description", "Multiplier on world gravity (0 disables falling)."}}},
+                {"height", {{"type", "number"}, {"description", "Total capsule height."}}},
+                {"radius", {{"type", "number"}, {"description", "Capsule radius."}}},
+                {"mass", {{"type", "number"}, {"description", "Body mass in kg."}}},
+                {"friction", {{"type", "number"}, {"description", "Surface friction (0-1)."}}},
+                {"stepHeight", {{"type", "number"}, {"description", "Step-up height."}}},
+                {"slopeLimit", {{"type", "number"}, {"description", "Walkable slope limit in degrees."}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_create_material"},
+        {"title", "Create Material"},
+        {"description",
+         "Create a .mat asset in the project's Assets/ folder (Phong shader, tinted "
+         "diffuse colour, optional albedo texture by asset path)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Material file name (without .mat)."}}},
+                {"color", {{"type", "array"},
+                    {"description", "Diffuse colour [r, g, b] in 0..1."},
+                    {"items", {{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}}},
+                {"texture", {{"type", "string"},
+                    {"description", "Optional albedo texture path (relative to Assets/)."}}},
+                {"metallic", {{"type", "number"}, {"description", "Metallic 0..1."}}},
+                {"roughness", {{"type", "number"}, {"description", "Roughness 0..1."}}},
+                {"tiling", {{"type", "number"}, {"description", "UV tiling multiplier."}}}}},
+            {"required", nlohmann::json::array({"name"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_material"},
+        {"title", "Assign Material"},
+        {"description",
+         "Assign a .mat asset to one scene object (its mesh sub-node). Terrain tiles "
+         "own their material and refuse this call."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"}, {"description", "UUID of the scene object."}}},
+                {"path", {{"type", "string"},
+                    {"description", "Material path (.mat). Relative to Assets/ or absolute."}}}}},
+            {"required", nlohmann::json::array({"uuid", "path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_scene_lighting"},
+        {"title", "Scene Lighting"},
+        {"description",
+         "Set the active scene's ambient light colour, shadow enable/distance and "
+         "skybox ambient. Use it to lift a scene that renders too dark."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"ambient", {{"type", "array"},
+                    {"description", "Ambient light colour [r, g, b]."},
+                    {"items", {{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}}},
+                {"shadows", {{"type", "boolean"}, {"description", "Enable/disable shadow mapping."}}},
+                {"skyboxAmbient", {{"type", "boolean"},
+                    {"description", "Enable skybox image-based ambient."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_lighting_info"},
+        {"title", "Lighting Info"},
+        {"description",
+         "Return the static-lighting bake settings, cache counts and manifest, "
+         "last-bake status and the currently selected probe group."},
+        {"inputSchema", {{"type", "object"}, {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_lighting_settings"},
+        {"title", "Set Lighting Settings"},
+        {"description",
+         "Update and persist the static-lighting bake settings (lightmap resolution/"
+         "samples/bounces, probe spacing/samples, reflection resolution and bake "
+         "stage toggles). Only supplied fields are changed."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"lightmapResolution", {{"type", "integer"},
+                    {"description", "Lightmap edge length in pixels (16-2048)."}}},
+                {"lightmapSamples", {{"type", "integer"},
+                    {"description", "Indirect samples per lightmap texel (1-64)."}}},
+                {"lightBounces", {{"type", "integer"},
+                    {"description", "Direct + indirect path length (1-8)."}}},
+                {"bakeLightmaps", {{"type", "boolean"}, {"description", "Bake lightmaps."}}},
+                {"bakeLightProbes", {{"type", "boolean"}, {"description", "Bake light probes."}}},
+                {"bakeReflectionProbes", {{"type", "boolean"},
+                    {"description", "Bake reflection probes."}}},
+                {"lightProbeSpacing", {{"type", "number"},
+                    {"description", "Auto-placement spacing for light probes."}}},
+                {"lightProbeSamples", {{"type", "integer"},
+                    {"description", "Rays per light probe (1-128)."}}},
+                {"reflectionProbeSpacing", {{"type", "number"},
+                    {"description", "Auto-placement spacing for reflection probes."}}},
+                {"reflectionProbeSamples", {{"type", "integer"},
+                    {"description", "Samples per reflection cubemap texel (1-32)."}}},
+                {"reflectionProbeResolution", {{"type", "integer"},
+                    {"description", "Reflection cubemap face size in pixels (8-256)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_generate_lighting"},
+        {"title", "Generate Lighting"},
+        {"description",
+         "Bake the current world's static lighting: lightmaps for static meshes, "
+         "light probes and reflection probes. The bake runs on the editor thread "
+         "and may take a while for large scenes."},
+        {"inputSchema", {{"type", "object"}, {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_clear_lighting"},
+        {"title", "Clear Lighting"},
+        {"description",
+         "Clear one category of baked lighting: lightmaps, light probe objects "
+         "and their data, or reflection probe objects and their files."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"target", {{"type", "string"},
+                    {"description", "Which baked data to clear."},
+                    {"enum", nlohmann::json::array(
+                        {"lightmaps", "light_probes", "reflection_probes"})}}}}},
+            {"required", nlohmann::json::array({"target"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_object_static"},
+        {"title", "Set Object Static"},
+        {"description",
+         "Mark a scene object as static (eligible for lightmap baking) or dynamic."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"}, {"description", "UUID of the scene object."}}},
+                {"static", {{"type", "boolean"}, {"description", "Static flag."}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_create_probe_group"},
+        {"title", "Create Probe Group"},
+        {"description",
+         "Create and select a Light Probe Group or Reflection Probe Group at the "
+         "editor's current creation position. Scale the group to define its volume."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"type", {{"type", "string"},
+                    {"description", "Group kind."},
+                    {"enum", nlohmann::json::array({"light", "reflection"})}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_add_probes"},
+        {"title", "Add Probes"},
+        {"description",
+         "Add light or reflection probes to the currently selected probe group. "
+         "Use single mode for one probe per call or auto mode to scatter probes "
+         "inside the group box near scene geometry."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"mode", {{"type", "string"},
+                    {"description", "single = one probe at a time, auto = scatter near geometry."},
+                    {"enum", nlohmann::json::array({"single", "auto"})},
+                    {"default", "single"}}},
+                {"count", {{"type", "integer"},
+                    {"description", "Number of single/auto operations to run (1-64)."},
+                    {"default", 1}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_probe_influence"},
+        {"title", "Set Probe Influence"},
+        {"description",
+         "Set the influence radius and/or affected mesh-layer mask of a light or "
+         "reflection probe. Passing a probe-group UUID updates every probe under "
+         "that group. A radius of 0 means unlimited."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"},
+                    {"description", "Probe or probe-group UUID."}}},
+                {"radius", {{"type", "number"},
+                    {"description", "Influence radius in world units; 0 = unlimited."}}},
+                {"layerMask", {{"type", "integer"},
+                    {"description", "Bitmask of mesh layers this probe affects."}}},
+                {"layers", {{"type", "array"},
+                    {"description", "Layer names to build the affect mask from; use [] for no layers."},
+                    {"items", {{"type", "string"}}}}}}},
+            {"required", nlohmann::json::array({"uuid"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_close_prefab"},
+        {"title", "Close Prefab Editor"},
+        {"description",
+         "Exit prefab editing and return the Hierarchy/Inspector to the main world. "
+         "Pass save=false to discard pending template edits."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"save", {{"type", "boolean"},
+                    {"description", "Write pending prefab changes before closing."},
+                    {"default", true}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_set_screen_effects"},
+        {"title", "Screen Space Effects"},
+        {"description",
+         "Enable/disable and tune the screen-space post effects on a camera, including "
+         "HDR tone mapping, SSAO, SSR, SSGI, contact shadows, bloom, lens flare/dirt, "
+         "water drops/rain, depth of field, motion blur, fog scattering, refraction, "
+         "subsurface scattering, vignette, fisheye, FXAA/TAA, chromatic aberration, "
+         "film grain, god rays and SSR thickness/edge fade. The effects "
+         "render only in the Game viewport, and only while that camera has them enabled. "
+         "Defaults to the Game panel's default camera; pass cameraUuid to target another camera."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"cameraUuid", {{"type", "string"},
+                    {"description", "Camera to configure. Defaults to the Game panel's default camera."}}},
+                {"ssao", {{"type", "boolean"}, {"description", "Screen-space ambient occlusion."}}},
+                {"ssr", {{"type", "boolean"}, {"description", "Screen-space reflections."}}},
+                {"ssgi", {{"type", "boolean"}, {"description", "Screen-space global illumination."}}},
+                {"hdr", {{"type", "boolean"},
+                    {"description", "HDR scene buffer with ACES tone mapping."}}},
+                {"exposure", {{"type", "number"}, {"description", "HDR exposure multiplier."}}},
+                {"ssaoRadius", {{"type", "number"}, {"description", "AO radius."}}},
+                {"ssaoIntensity", {{"type", "number"}, {"description", "AO strength."}}},
+                {"ssrMaxDistance", {{"type", "number"}, {"description", "SSR ray length."}}},
+                {"ssrSteps", {{"type", "integer"}, {"description", "SSR march steps."}}},
+                {"ssgiRadius", {{"type", "number"}, {"description", "SSGI gather radius."}}},
+                {"ssgiIntensity", {{"type", "number"}, {"description", "SSGI strength."}}},
+                {"ssaoResolution", {{"type", "number"},
+                    {"description", "SSAO buffer resolution scale relative to the screen (0.25-2.0; >1 = supersampling)."}}},
+                {"ssaoBlur", {{"type", "integer"},
+                    {"description", "SSAO box-blur radius in buffer texels (0-3)."}}},
+                {"ssgiResolution", {{"type", "number"},
+                    {"description", "SSGI buffer resolution scale relative to the screen (0.25-2.0)."}}},
+                {"ssgiBlur", {{"type", "integer"},
+                    {"description", "SSGI box-blur radius in buffer texels (0-3)."}}},
+                {"ssgiRays", {{"type", "integer"},
+                    {"description", "SSGI hemisphere rays per pixel (8-64)."}}},
+                {"ssgiSteps", {{"type", "integer"},
+                    {"description", "SSGI march steps per ray (4-16)."}}},
+                {"ssrResolution", {{"type", "number"},
+                    {"description", "SSR buffer resolution scale relative to the screen (0.25-2.0)."}}},
+                {"ssrBlur", {{"type", "integer"},
+                    {"description", "SSR box-blur radius in buffer texels (0-3)."}}},
+                {"ssrIntensity", {{"type", "number"},
+                    {"description", "SSR fresnel blend strength (default 0.15)."}}},
+                {"ssrThickness", {{"type", "number"},
+                    {"description", "Max view-space depth gap accepted as an SSR hit (default 1.5)."}}},
+                {"ssrEdgeFade", {{"type", "number"},
+                    {"description", "Fade SSR out over this screen-border width in UV units (default 0.05)."}}},
+                {"contactShadows", {{"type", "boolean"},
+                    {"description", "Screen-space contact shadows (depth march toward the sun)."}}},
+                {"contactShadowDistance", {{"type", "number"},
+                    {"description", "Contact shadow march length in world units."}}},
+                {"contactShadowIntensity", {{"type", "number"},
+                    {"description", "Contact shadow darkening strength (0-1)."}}},
+                {"contactShadowThickness", {{"type", "number"},
+                    {"description", "Max depth delta accepted as an occluder."}}},
+                {"contactShadowSteps", {{"type", "integer"},
+                    {"description", "Contact shadow ray-march steps (4-32)."}}},
+                {"bloom", {{"type", "boolean"},
+                    {"description", "HDR bloom (bright-pass plus separable blur)."}}},
+                {"bloomThreshold", {{"type", "number"},
+                    {"description", "Luminance threshold for bloom contributions."}}},
+                {"bloomIntensity", {{"type", "number"},
+                    {"description", "Additive bloom strength."}}},
+                {"bloomRadius", {{"type", "number"},
+                    {"description", "Bloom blur spread in bloom-target texels."}}},
+                {"bloomResolution", {{"type", "number"},
+                    {"description", "Bloom target resolution scale relative to the screen (0.25-1.0)."}}},
+                {"lensFlare", {{"type", "boolean"},
+                    {"description", "Screen-space lens flare ghosts driven by the bright buffer."}}},
+                {"lensFlareIntensity", {{"type", "number"},
+                    {"description", "Lens flare strength."}}},
+                {"lensFlareGhosts", {{"type", "integer"},
+                    {"description", "Number of lens flare ghosts (1-8)."}}},
+                {"lensFlareSpread", {{"type", "number"},
+                    {"description", "Lens flare ghost spread multiplier."}}},
+                {"lensDirt", {{"type", "boolean"},
+                    {"description", "Procedural lens dirt modulated by the bright buffer."}}},
+                {"lensDirtIntensity", {{"type", "number"},
+                    {"description", "Lens dirt strength."}}},
+                {"lensDirtScale", {{"type", "number"},
+                    {"description", "Lens dirt pattern scale."}}},
+                {"waterDrops", {{"type", "boolean"},
+                    {"description", "Water drops and rain on the lens."}}},
+                {"waterDropIntensity", {{"type", "number"},
+                    {"description", "Droplet refraction and highlight strength."}}},
+                {"waterDropDensity", {{"type", "number"},
+                    {"description", "Droplet coverage."}}},
+                {"waterDropSpeed", {{"type", "number"},
+                    {"description", "Droplet fall speed multiplier."}}},
+                {"waterRain", {{"type", "number"},
+                    {"description", "Rain-streak coverage."}}},
+                {"depthOfField", {{"type", "boolean"},
+                    {"description", "Depth of field (depth-driven disc blur)."}}},
+                {"dofFocusDistance", {{"type", "number"},
+                    {"description", "Focus distance in view units."}}},
+                {"dofFocusRange", {{"type", "number"},
+                    {"description", "Sharp range around the focus distance."}}},
+                {"dofIntensity", {{"type", "number"},
+                    {"description", "Max depth-of-field blur radius in pixels at 1080p."}}},
+                {"dofSamples", {{"type", "integer"},
+                    {"description", "Depth-of-field samples (4-32)."}}},
+                {"motionBlur", {{"type", "boolean"},
+                    {"description", "Camera-motion vector blur (reprojects depth through the previous view-projection)."}}},
+                {"motionBlurStrength", {{"type", "number"},
+                    {"description", "Motion blur velocity multiplier."}}},
+                {"motionBlurSamples", {{"type", "integer"},
+                    {"description", "Motion blur samples (2-16)."}}},
+                {"fogScattering", {{"type", "boolean"},
+                    {"description", "Screen-space distance fog with directional Henyey-Greenstein sun scattering."}}},
+                {"fogDensity", {{"type", "number"},
+                    {"description", "Fog extinction per world unit."}}},
+                {"fogStart", {{"type", "number"},
+                    {"description", "Distance before fog starts."}}},
+                {"fogIntensity", {{"type", "number"},
+                    {"description", "Overall fog blend strength."}}},
+                {"fogAnisotropy", {{"type", "number"},
+                    {"description", "Henyey-Greenstein anisotropy (-0.9..0.9)."}}},
+                {"fogSunStrength", {{"type", "number"},
+                    {"description", "Directional sun-scattering amount."}}},
+                {"fogColor", {{"type", "array"}, {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3},
+                    {"description", "RGB ambient fog colour."}}},
+                {"refraction", {{"type", "boolean"},
+                    {"description", "Screen-space refraction (animated ripple distortion)."}}},
+                {"refractionStrength", {{"type", "number"},
+                    {"description", "Refraction distortion strength."}}},
+                {"refractionScale", {{"type", "number"},
+                    {"description", "Refraction ripple noise scale."}}},
+                {"refractionSpeed", {{"type", "number"},
+                    {"description", "Refraction ripple animation speed."}}},
+                {"subsurface", {{"type", "boolean"},
+                    {"description", "Screen-space subsurface scattering approximation."}}},
+                {"sssStrength", {{"type", "number"},
+                    {"description", "Subsurface scatter strength."}}},
+                {"sssRadius", {{"type", "number"},
+                    {"description", "Subsurface scatter radius in pixels at 1080p."}}},
+                {"sssSamples", {{"type", "integer"},
+                    {"description", "Subsurface scatter samples (4-24)."}}},
+                {"sssColor", {{"type", "array"}, {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3},
+                    {"description", "RGB subsurface scatter tint."}}},
+                {"vignette", {{"type", "boolean"},
+                    {"description", "Lens vignette."}}},
+                {"vignetteStrength", {{"type", "number"},
+                    {"description", "Vignette darkening strength (0-1)."}}},
+                {"vignetteRadius", {{"type", "number"},
+                    {"description", "Vignette inner radius."}}},
+                {"vignetteSoftness", {{"type", "number"},
+                    {"description", "Vignette edge softness."}}},
+                {"fisheye", {{"type", "boolean"},
+                    {"description", "Fisheye / barrel lens distortion."}}},
+                {"fisheyeStrength", {{"type", "number"},
+                    {"description", "Fisheye distortion strength (0-2)."}}},
+                {"fxaa", {{"type", "boolean"},
+                    {"description", "Final-pass FXAA edge smoothing."}}},
+                {"taa", {{"type", "boolean"},
+                    {"description", "Temporal anti-aliasing with sub-pixel camera jitter and reprojected history."}}},
+                {"taaBlend", {{"type", "number"},
+                    {"description", "TAA history weight (0-0.95; default 0.85)."}}},
+                {"chromaticAberration", {{"type", "boolean"},
+                    {"description", "Radial RGB chromatic aberration."}}},
+                {"chromaticAberrationIntensity", {{"type", "number"},
+                    {"description", "Chromatic aberration strength (0-2; default 0.25)."}}},
+                {"filmGrain", {{"type", "boolean"},
+                    {"description", "Animated monochrome film grain."}}},
+                {"filmGrainIntensity", {{"type", "number"},
+                    {"description", "Film grain strength (0-1; default 0.15)."}}},
+                {"filmGrainSize", {{"type", "number"},
+                    {"description", "Film grain cell size in pixels (default 1)."}}},
+                {"filmGrainSpeed", {{"type", "number"},
+                    {"description", "Film grain animation speed multiplier (default 1)."}}},
+                {"godRays", {{"type", "boolean"},
+                    {"description", "Screen-space radial god rays toward the primary directional light."}}},
+                {"godRayIntensity", {{"type", "number"},
+                    {"description", "God-ray strength (default 0.2)."}}},
+                {"godRayThreshold", {{"type", "number"},
+                    {"description", "Brightness threshold for sky samples feeding god rays (default 0.9)."}}},
+                {"godRayDecay", {{"type", "number"},
+                    {"description", "Per-step god-ray attenuation (0.5-1; default 0.95)."}}},
+                {"godRaySamples", {{"type", "integer"},
+                    {"description", "God-ray radial samples (8-64; default 24)."}}},
+                {"godRayResolution", {{"type", "number"},
+                    {"description", "God-ray target resolution scale relative to the screen (0.25-1; default 0.5)."}}},
+                {"autoExposure", {{"type", "boolean"},
+                    {"description", "Adapt HDR exposure to the scene's average luminance."}}},
+                {"autoExposureKey", {{"type", "number"},
+                    {"description", "Target middle-grey luminance for auto exposure."}}},
+                {"autoExposureMin", {{"type", "number"},
+                    {"description", "Minimum adapted exposure."}}},
+                {"autoExposureMax", {{"type", "number"},
+                    {"description", "Maximum adapted exposure."}}},
+                {"autoExposureSpeed", {{"type", "number"},
+                    {"description", "Auto exposure adaptation speed (per second)."}}},
+                {"toneMap", {{"type", "boolean"},
+                    {"description", "Enable tone mapping / colour grading of the final image."}}},
+                {"toneMapBrightness", {{"type", "number"},
+                    {"description", "Tone mapping brightness multiplier."}}},
+                {"toneMapContrast", {{"type", "number"},
+                    {"description", "Tone mapping contrast around mid-grey."}}},
+                {"toneMapSaturation", {{"type", "number"},
+                    {"description", "Tone mapping saturation (1 = unchanged)."}}},
+                {"toneMapHue", {{"type", "number"},
+                    {"description", "Tone mapping hue rotation in degrees."}}},
+                {"toneMapGamma", {{"type", "number"},
+                    {"description", "Tone mapping midtone gamma."}}},
+                {"toneMapBlack", {{"type", "number"},
+                    {"description", "Tone mapping level black point."}}},
+                {"toneMapWhite", {{"type", "number"},
+                    {"description", "Tone mapping level white point."}}},
+                {"toneMapColor", {{"type", "array"}, {"items", {{"type", "number"}}},
+                    {"minItems", 3}, {"maxItems", 3},
+                    {"description", "RGB tint multiplier for tone mapping."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_screenshot"},
+        {"title", "Save Viewport Screenshot"},
+        {"description",
+         "Save the World viewport's screen-buffer image (including the screen-space "
+         "post effects) as a PNG next to the editor or at an absolute path."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"},
+                    {"description", "Output path (.png). Defaults to mcp_screenshot.png."}}},
+                {"view", {{"type", "string"},
+                    {"description", "Viewport to capture."},
+                    {"enum", nlohmann::json::array({"world", "game"})},
+                    {"default", "world"}}},
+                {"raw", {{"type", "boolean"},
+                    {"description", "Capture the pre-post scene image instead of the processed one."},
+                    {"default", false}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
         {"name", "kemena_delete_object"},
         {"title", "Delete Scene Object"},
         {"description", "Delete a scene object (and its children) by UUID."},
@@ -1581,6 +2204,452 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Optional asset type filter (case-insensitive)."}}}}},
             {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_get_publish_settings"},
+        {"title", "Get Publish Settings"},
+        {"description",
+         "Returns the per-platform publish settings (windows, android, macos, linux): "
+         "enabled, game name/title, window size, output and template directories, "
+         "compression and Android fields, plus the selected platform and included worlds."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_publish_game"},
+        {"title", "Publish Game"},
+        {"description",
+         "Publishes the game for a target platform into the publish directory: packages "
+         "the world and its assets into <game>.pak and writes the platform output "
+         "(Windows: <game>.exe; Android: <game>.apk from a template APK or Gradle project; "
+         "macOS/Linux: runtime binary). If outputDir is omitted the platform's saved "
+         "publish directory is used."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"platform", {{"type", "string"},
+                    {"description", "Target platform."},
+                    {"enum", nlohmann::json::array({"windows", "android", "macos", "linux"})},
+                    {"default", "windows"}}},
+                {"outputDir", {{"type", "string"},
+                    {"description", "Publish directory (overrides the saved setting)."}}},
+                {"templateDir", {{"type", "string"},
+                    {"description", "Runtime template folder (Windows/macOS/Linux) or Android template APK / Gradle project."}}},
+                {"gameName", {{"type", "string"},
+                    {"description", "Output base name (overrides the saved setting)."}}},
+                {"title", {{"type", "string"},
+                    {"description", "Window title (overrides the saved setting)."}}},
+                {"compression", {{"type", "string"},
+                    {"description", "Package compression: None, Fast, Default or Best."},
+                    {"enum", nlohmann::json::array({"None", "Fast", "Default", "Best"})}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_apply_prefab"},
+        {"title", "Apply Prefab Changes"},
+        {"description",
+         "Applies the pending changes of a prefab instance (or any of its children) "
+         "back to the .prefab asset, then reloads every instance of that prefab. "
+         "Defaults to the selected object when uuid is omitted."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"},
+                    {"description", "Object in the prefab instance (root or child)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_revert_prefab"},
+        {"title", "Revert Prefab Changes"},
+        {"description",
+         "Discards the pending changes of a prefab instance (or any of its children) "
+         "and reloads it from the .prefab asset."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"},
+                    {"description", "Object in the prefab instance (root or child)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+
+    tools.push_back({
+        {"name", "kemena_cinematic_get"},
+        {"title", "Get Cinematic Editor State"},
+        {"description",
+         "Returns the cinematic document currently loaded in the Cinematic editor "
+         "(tracks, keyframes, events, camera, transition and end settings), the "
+         "isolated-preview state and the runtime playback status."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_open"},
+        {"title", "Open Cinematic"},
+        {"description", "Opens a .cinematic document in the Cinematic editor."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"},
+                    {"description", "Path to the .cinematic file (project-relative or absolute)."}}},
+                {"enterEdit", {{"type", "boolean"},
+                    {"description", "Also enable isolated Edit Cinematic mode."}, {"default", false}}}}},
+            {"required", nlohmann::json::array({"path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_new"},
+        {"title", "New Cinematic"},
+        {"description", "Starts a new empty cinematic document in the editor."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Document name."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_save"},
+        {"title", "Save Cinematic"},
+        {"description",
+         "Saves the current cinematic. Without 'path' it saves to the document's "
+         "existing file path; with 'path' it saves there (Save As)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"}, {"description", "Target .cinematic path."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_set"},
+        {"title", "Set Cinematic Settings"},
+        {"description",
+         "Updates cinematic presentation settings: name, duration, fps, the camera "
+         "object to switch to, the start transition (cut/fade/blend/fade_blend), and "
+         "the end behavior (pause = hold final frame and camera; return = end and go "
+         "back to the game camera, optionally fading)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Document name."}}},
+                {"duration", {{"type", "number"}, {"description", "Duration in seconds."}}},
+                {"fps", {{"type", "number"}, {"description", "Display fps."}}},
+                {"cameraUuid", {{"type", "string"},
+                    {"description", "Camera object UUID to switch to (empty = keep the game camera)."}}},
+                {"transitionType", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"cut", "fade", "blend", "fade_blend"})},
+                    {"description", "Start transition."}}},
+                {"transitionDuration", {{"type", "number"}, {"description", "Start transition seconds."}}},
+                {"transitionEasing", {{"type", "string"}, {"description", "Blend easing name."}}},
+                {"transitionFadeColor", {{"type", "array"},
+                    {"items", {{"type", "number"}}}, {"description", "Start fade RGB (0..1)."}}},
+                {"endMode", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"pause", "return"})},
+                    {"description", "End behavior."}}},
+                {"endFade", {{"type", "number"}, {"description", "Fade seconds when returning to the game camera (0 = cut)."}}},
+                {"endFadeColor", {{"type", "array"},
+                    {"items", {{"type", "number"}}}, {"description", "Return fade RGB (0..1)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_add_keyframe"},
+        {"title", "Add Cinematic Keyframe"},
+        {"description",
+         "Adds or updates a keyframe on the current cinematic. Creates the track "
+         "(object + property) when it does not exist. Rotation values are Euler "
+         "degrees; lookat is a world-space point."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {{"type", "string"},
+                    {"description", "Target object UUID (defaults to the selected object)."}}},
+                {"objectName", {{"type", "string"}, {"description", "Optional display name."}}},
+                {"property", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})},
+                    {"description", "Animated property."}}},
+                {"time", {{"type", "number"}, {"description", "Keyframe time in seconds."}}},
+                {"value", {{"type", "array"},
+                    {"items", {{"type", "number"}}}, {"description", "[x, y, z] value."}}},
+                {"easing", {{"type", "string"},
+                    {"description", "Linear, Step, Ease In, Ease Out, Ease In/Out, Cubic In, Cubic Out, Cubic In/Out, Sine In, Sine Out or Sine In/Out."}}}}},
+            {"required", nlohmann::json::array({"property", "time", "value"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_remove_keyframe"},
+        {"title", "Remove Cinematic Keyframe"},
+        {"description", "Removes the keyframe nearest 'time' from a track."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {{"type", "string"}, {"description", "Target object UUID (defaults to selection)."}}},
+                {"property", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})}}},
+                {"time", {{"type", "number"}, {"description", "Keyframe time."}}}}},
+            {"required", nlohmann::json::array({"property", "time"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_remove_track"},
+        {"title", "Remove Cinematic Track"},
+        {"description", "Removes a whole track from the current cinematic."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"objectUuid", {{"type", "string"}}},
+                {"property", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})}}}}},
+            {"required", nlohmann::json::array({"objectUuid", "property"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_add_event"},
+        {"title", "Add Cinematic Event"},
+        {"description",
+         "Adds (or updates) an event that calls a named script function at a time. "
+         "The function is searched on the target object's scripts, then its parents' "
+         "and children's scripts (empty objectUuid = all objects)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"time", {{"type", "number"}, {"description", "Event time in seconds."}}},
+                {"functionName", {{"type", "string"}, {"description", "Script function name."}}},
+                {"objectUuid", {{"type", "string"},
+                    {"description", "Target object UUID (empty = all objects)."}}},
+                {"params", {{"description",
+                    "Optional single argument as JSON: number, bool, string, [x,y,z], or object UUID/name for kObject@ parameters."}}}}},
+            {"required", nlohmann::json::array({"time", "functionName"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_remove_event"},
+        {"title", "Remove Cinematic Event"},
+        {"description", "Removes an event by index, or by time (and optional functionName)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"index", {{"type", "integer"}, {"description", "Event index."}}},
+                {"time", {{"type", "number"}, {"description", "Event time."}}},
+                {"functionName", {{"type", "string"}, {"description", "Optional function name filter."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_play"},
+        {"title", "Play Cinematic"},
+        {"description",
+         "Starts cinematic playback in the Game view. Starts Play mode when needed. "
+         "Without 'path' the current cinematic file is saved (if dirty) and played."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"}, {"description", "Optional .cinematic path."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_control"},
+        {"title", "Control Cinematic Playback"},
+        {"description",
+         "Controls the runtime cinematic player: pause, resume, stop, seek, "
+         "set_speed, set_end_mode (pause/return) or status."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"action", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"pause", "resume", "stop", "seek", "set_speed", "set_end_mode", "status"})},
+                    {"default", "status"}}},
+                {"time", {{"type", "number"}, {"description", "Seek time (seconds)."}}},
+                {"speed", {{"type", "number"}, {"description", "Playback speed multiplier."}}},
+                {"mode", {{"description", "End mode: 'pause', 'return', 0 or 1."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_cinematic_preview"},
+        {"title", "Control Cinematic Editor Preview"},
+        {"description",
+         "Drives the isolated Cinematic editor preview (not game runtime): enable, "
+         "disable, play, pause, stop, seek or status."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"action", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"enable", "disable", "play", "pause", "stop", "seek", "status"})},
+                    {"default", "status"}}},
+                {"time", {{"type", "number"}, {"description", "Preview seek time (seconds)."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+
+    tools.push_back({
+        {"name", "kemena_particle_get"},
+        {"title", "Get Particle Editor State"},
+        {"description",
+         "Returns the .particle document in the Particle Editor (system settings and "
+         "emitters), plus the live preview state and live particle count."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", nlohmann::json::object()},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", true}, {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_open"},
+        {"title", "Open Particle Asset"},
+        {"description",
+         "Opens a .particle document in the Particle Editor and, by default, shows "
+         "its live preview in the preview viewport (Particle Preview mode)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"},
+                    {"description", "Path to the .particle file (project-relative or absolute)."}}},
+                {"preview", {{"type", "boolean"},
+                    {"description", "Enter Particle Preview mode and simulate the document."},
+                    {"default", true}}}}},
+            {"required", nlohmann::json::array({"path"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_new"},
+        {"title", "New Particle System"},
+        {"description", "Starts a new empty particle document in the Particle Editor."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Document name."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_save"},
+        {"title", "Save Particle System"},
+        {"description",
+         "Saves the current particle document. Without 'path' it writes to the "
+         "document's existing path; with 'path' it saves there (Save As)."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"path", {{"type", "string"}, {"description", "Target .particle path."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_set"},
+        {"title", "Set Particle System / Emitter"},
+        {"description",
+         "Updates the particle document and/or one emitter. System fields: name, "
+         "duration, looping. Emitter: pass emitterIndex and a 'fields' object whose "
+         "keys match the .particle emitter JSON (for example emission_rate, shape, "
+         "local_space, prewarm, pre_emit_count, bursts, affectors, size_curve, "
+         "sprite_columns, trail_width...). Enum fields may be strings (shape: "
+         "'Sphere', render_mode: 'Mesh', blend_mode: 'Additive', affector type: "
+         "'Vortex'). Arrays like [x,y,z]/[r,g,b,a] are accepted for vectors/colours. "
+         "Fields are merged into the current emitter, so omitted keys are unchanged."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Document name."}}},
+                {"duration", {{"type", "number"}, {"description", "Document duration (seconds)."}}},
+                {"looping", {{"type", "boolean"}, {"description", "Restart the system after one cycle."}}},
+                {"emitterIndex", {{"type", "integer"},
+                    {"description", "Emitter to edit (0-based)."}}},
+                {"fields", {{"type", "object"}, {"description", "Emitter JSON fields to merge."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_add_emitter"},
+        {"title", "Add Particle Emitter"},
+        {"description", "Adds a default emitter (optionally named / configured via 'fields')."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"name", {{"type", "string"}, {"description", "Emitter name."}}},
+                {"fields", {{"type", "object"}, {"description", "Initial emitter JSON fields."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_remove_emitter"},
+        {"title", "Remove Particle Emitter"},
+        {"description", "Removes an emitter from the current particle document."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"index", {{"type", "integer"}, {"description", "Emitter index."}}}}},
+            {"required", nlohmann::json::array({"index"})},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_preview"},
+        {"title", "Control Particle Preview"},
+        {"description",
+         "Controls the live particle preview: show (enter Particle Preview mode), "
+         "play, stop, restart or status."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"action", {{"type", "string"},
+                    {"enum", nlohmann::json::array({"show", "play", "stop", "restart", "status"})},
+                    {"default", "status"}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
+
+    tools.push_back({
+        {"name", "kemena_particle_attach"},
+        {"title", "Attach Particle System to Object"},
+        {"description",
+         "Copies the current particle document's emitters onto a scene object as "
+         "particle components (replacing existing particle components). Defaults to "
+         "the selected object; pass uuid to target another object."},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"uuid", {{"type", "string"}, {"description", "Target scene object UUID."}}}}},
+            {"additionalProperties", false}}},
+        {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
+                         {"openWorldHint", false}}}});
 
     return tools;
 }

@@ -29,6 +29,8 @@ json ParticleEmitterDef::toJson() const
     j["lifetime_var"]     = lifetimeVar;
     j["speed"]            = speed;
     j["speed_var"]        = speedVar;
+    j["start_velocity"]   = {{"x", startVelocity.x}, {"y", startVelocity.y}, {"z", startVelocity.z}};
+    j["velocity_variance"] = {{"x", velocityVariance.x}, {"y", velocityVariance.y}, {"z", velocityVariance.z}};
     j["gravity_scale"]    = gravityScale;
     j["shape"]            = (int)shape;
     j["shape_size"]       = {{"x", shapeSize.x}, {"y", shapeSize.y}, {"z", shapeSize.z}};
@@ -42,6 +44,54 @@ json ParticleEmitterDef::toJson() const
     j["physics_enabled"]  = physicsEnabled;
     j["physics_mass"]     = physicsMass;
     j["physics_drag"]     = physicsDrag;
+
+    j["uuid"]           = uuid;
+    j["active"]         = active;
+    j["prewarm"]        = prewarm;
+    j["pre_emit_count"] = preEmitCount;
+    j["local_space"]    = localSpace;
+    j["start_rotation"] = startRotation;
+    j["rotation_var"]   = rotationVar;
+    j["angular_velocity"] = angularVelocity;
+    j["angular_velocity_var"] = angularVelocityVar;
+    j["shape_surface"]  = shapeSurface;
+    j["collide_ground"] = collideGround;
+    j["ground_y"]       = groundY;
+    j["bounce"]         = bounce;
+    j["friction"]       = friction;
+    j["render_mode"]    = (int)renderMode;
+    j["blend_mode"]     = (int)blendMode;
+    j["sprite_columns"] = spriteColumns;
+    j["sprite_rows"]    = spriteRows;
+    j["sprite_fps"]     = spriteFps;
+    j["sprite_animate"] = spriteAnimate;
+    j["sprite_random_frame"] = spriteRandomFrame;
+    j["mesh_scale"]     = meshScale;
+    j["trail_width"]    = trailWidth;
+    j["trail_time"]     = trailTime;
+    j["trail_segments"] = trailSegments;
+
+    if (!bursts.empty())
+    {
+        json arr = json::array();
+        for (auto &b : bursts)
+            arr.push_back({{"time", b.time}, {"count", b.count}});
+        j["bursts"] = arr;
+    }
+    if (!affectors.empty())
+    {
+        json arr = json::array();
+        for (auto &a : affectors)
+            arr.push_back({
+                {"enabled", a.enabled},
+                {"type", (int)a.type},
+                {"strength", a.strength},
+                {"vector", {{"x", a.vector.x}, {"y", a.vector.y}, {"z", a.vector.z}}},
+                {"radius", a.radius},
+                {"frequency", a.frequency}
+            });
+        j["affectors"] = arr;
+    }
 
     if (!sizeOverLifetime.keys.empty())
     {
@@ -80,6 +130,14 @@ void ParticleEmitterDef::fromJson(const json& j)
     lifetimeVar     = j.value("lifetime_var", 0.0f);
     speed           = j.value("speed", 1.0f);
     speedVar        = j.value("speed_var", 0.2f);
+    if (j.contains("start_velocity") && j["start_velocity"].is_object())
+        startVelocity = kVec3(j["start_velocity"].value("x", 0.0f),
+                              j["start_velocity"].value("y", 1.0f),
+                              j["start_velocity"].value("z", 0.0f));
+    if (j.contains("velocity_variance") && j["velocity_variance"].is_object())
+        velocityVariance = kVec3(j["velocity_variance"].value("x", 0.1f),
+                                 j["velocity_variance"].value("y", 0.1f),
+                                 j["velocity_variance"].value("z", 0.1f));
     gravityScale    = j.value("gravity_scale", 1.0f);
     shape           = (ParticleEmitShape)j.value("shape", 2);
     if (j.contains("shape_size"))
@@ -110,6 +168,56 @@ void ParticleEmitterDef::fromJson(const json& j)
     physicsEnabled = j.value("physics_enabled", false);
     physicsMass    = j.value("physics_mass", 0.1f);
     physicsDrag    = j.value("physics_drag", 0.0f);
+
+    uuid = j.value("uuid", std::string());
+    active = j.value("active", true);
+    prewarm = j.value("prewarm", 0.0f);
+    preEmitCount = j.value("pre_emit_count", 0);
+    localSpace = j.value("local_space", false);
+    startRotation = j.value("start_rotation", 0.0f);
+    rotationVar = j.value("rotation_var", 0.0f);
+    angularVelocity = j.value("angular_velocity", 0.0f);
+    angularVelocityVar = j.value("angular_velocity_var", 0.0f);
+    shapeSurface = j.value("shape_surface", false);
+    collideGround = j.value("collide_ground", false);
+    groundY = j.value("ground_y", 0.0f);
+    bounce = j.value("bounce", 0.5f);
+    friction = j.value("friction", 0.2f);
+    renderMode = (ParticleRenderMode)j.value("render_mode", (int)renderMode);
+    blendMode = (ParticleBlendMode)j.value("blend_mode", (int)blendMode);
+    spriteColumns = j.value("sprite_columns", 1);
+    spriteRows = j.value("sprite_rows", 1);
+    spriteFps = j.value("sprite_fps", 0.0f);
+    spriteAnimate = j.value("sprite_animate", true);
+    spriteRandomFrame = j.value("sprite_random_frame", true);
+    meshScale = j.value("mesh_scale", 1.0f);
+    trailWidth = j.value("trail_width", 0.05f);
+    trailTime = j.value("trail_time", 0.3f);
+    trailSegments = j.value("trail_segments", 8);
+
+    bursts.clear();
+    if (j.contains("bursts") && j["bursts"].is_array())
+        for (auto &bj : j["bursts"])
+            bursts.push_back({bj.value("time", 0.0f), bj.value("count", 1)});
+
+    affectors.clear();
+    if (j.contains("affectors") && j["affectors"].is_array())
+    {
+        for (auto &aj : j["affectors"])
+        {
+            kParticle::Affector a;
+            a.enabled = aj.value("enabled", true);
+            a.type = (kParticle::AffectorType)aj.value("type", 0);
+            a.strength = aj.value("strength", 1.0f);
+            if (aj.contains("vector"))
+                a.vector = kVec3(aj["vector"].value("x", 0.0f),
+                                 aj["vector"].value("y", -9.81f),
+                                 aj["vector"].value("z", 0.0f));
+            a.radius = aj.value("radius", 2.0f);
+            a.frequency = aj.value("frequency", 1.0f);
+            affectors.push_back(a);
+        }
+    }
 
     sizeOverLifetime.keys.clear();
     if (j.contains("size_curve") && j["size_curve"].is_array())
@@ -175,10 +283,15 @@ static const char* shapeName(ParticleEmitShape s)
 {
     switch (s)
     {
-        case ParticleEmitShape::Point:  return "Point";
-        case ParticleEmitShape::Sphere: return "Sphere";
-        case ParticleEmitShape::Cone:   return "Cone";
-        case ParticleEmitShape::Box:    return "Box";
+        case ParticleEmitShape::Point:      return "Point";
+        case ParticleEmitShape::Sphere:     return "Sphere";
+        case ParticleEmitShape::Cone:       return "Cone";
+        case ParticleEmitShape::Box:        return "Box";
+        case ParticleEmitShape::Hemisphere: return "Hemisphere";
+        case ParticleEmitShape::Circle:     return "Circle";
+        case ParticleEmitShape::Ring:       return "Ring";
+        case ParticleEmitShape::Line:       return "Line";
+        case ParticleEmitShape::Cylinder:   return "Cylinder";
     }
     return "Point";
 }
@@ -243,7 +356,13 @@ void PanelParticle::newDoc()
     filePath.clear();
     selectedEmitter = -1;
     currentTime = 0.0f;
-    isPlaying = false;
+    isPlaying = true;
+    ++revision;
+}
+
+void PanelParticle::newDocument()
+{
+    newDoc();
 }
 
 void PanelParticle::loadDoc(const std::string& path)
@@ -259,7 +378,8 @@ void PanelParticle::loadDoc(const std::string& path)
         doc.dirty = false;
         selectedEmitter = doc.emitters.empty() ? -1 : 0;
         currentTime = 0.0f;
-        isPlaying = false;
+        isPlaying = true;
+        ++revision;
     }
     catch (...) {}
 }
@@ -300,6 +420,157 @@ void PanelParticle::openFile(const std::string& path)
     loadDoc(path);
 }
 
+bool PanelParticle::saveTo(const std::string &path)
+{
+    if (path.empty())
+        return false;
+    if (doc.uuid.empty())
+        doc.uuid = generateUuid();
+    std::ofstream ofs(path);
+    if (!ofs.is_open())
+        return false;
+    ofs << doc.toJson().dump(2);
+    ofs.close();
+    filePath = path;
+    doc.dirty = false;
+    return true;
+}
+
+void PanelParticle::setPreviewPlaying(bool playing)
+{
+    isPlaying = playing;
+    if (playing && manager)
+    {
+        currentTime = 0.0f;
+        const bool gameRunning = manager->panelGame &&
+                                 manager->panelGame->getPlayState() != GamePlayState::Stopped;
+        if (!gameRunning && manager->activeMode == Manager::EditorMode::GameWorld)
+        {
+            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath, ".particle");
+            manager->updateParticlePreview(0.0f);
+        }
+        manager->restartParticlePreview();
+    }
+}
+
+void PanelParticle::setPreviewTime(float time)
+{
+    currentTime = std::max(0.0f, std::min(time, doc.duration));
+}
+
+std::string PanelParticle::resolveAssetPath(const std::string &path) const
+{
+    if (path.empty() || !manager || manager->projectPath.empty())
+        return path;
+    std::error_code ec;
+    fs::path p(path);
+    if (p.is_absolute())
+        return fs::exists(p, ec) ? p.string() : path;
+    const fs::path base(manager->projectPath.c_str());
+    fs::path candidates[2] = { base / path, base / "Assets" / path };
+    for (const fs::path &c : candidates)
+        if (fs::exists(c, ec))
+            return c.string();
+    return path;
+}
+
+std::vector<kParticle> PanelParticle::buildRuntimeEmitters() const
+{
+    std::vector<kParticle> out;
+    out.reserve(doc.emitters.size());
+    for (const ParticleEmitterDef &e : doc.emitters)
+    {
+        kParticle p;
+        p.uuid = e.uuid.empty() ? generateUuid() : e.uuid;
+        p.name = e.name;
+        p.isActive = e.active;
+        p.looping = doc.looping;
+        p.duration = doc.duration;
+        p.startTime = e.startTime;
+        p.endTime = e.endTime;
+        p.forever = e.forever;
+        p.prewarm = e.prewarm;
+        p.preEmitCount = e.preEmitCount;
+        p.bursts = e.bursts;
+        p.maxParticles = e.maxParticles;
+        p.emissionRate = e.emissionRate;
+        p.lifetime = e.lifetime;
+        p.lifetimeVar = e.lifetimeVar;
+        p.gravityScale = e.gravityScale;
+        p.startVelocity = e.startVelocity;
+        p.startSpeed = e.speed;
+        p.speedVar = e.speedVar;
+        p.velocityVariance = e.velocityVariance;
+        p.colorStart = e.colorStart;
+        p.colorEnd = e.colorEnd;
+        p.sizeStart = e.sizeStart;
+        p.sizeEnd = e.sizeEnd;
+        p.startRotation = e.startRotation;
+        p.rotationVar = e.rotationVar;
+        p.angularVelocity = e.angularVelocity;
+        p.angularVelocityVar = e.angularVelocityVar;
+        p.emissionShape = (kParticle::EmissionShape)(int)e.shape;
+        p.shapeSize = e.shapeSize;
+        p.shapeSurface = e.shapeSurface;
+        p.localSpace = e.localSpace;
+        p.physicsEnabled = e.physicsEnabled;
+        p.physicsMass = e.physicsMass;
+        p.physicsDrag = e.physicsDrag;
+        p.collideGround = e.collideGround;
+        p.groundY = e.groundY;
+        p.bounce = e.bounce;
+        p.friction = e.friction;
+        p.affectors = e.affectors;
+        for (const auto &k : e.sizeOverLifetime.keys)
+            p.sizeOverLifetime.push_back({k.time, k.value});
+        for (const auto &k : e.speedOverLifetime.keys)
+            p.speedOverLifetime.push_back({k.time, k.value});
+        for (const auto &k : e.colorOverLifetime.keys)
+            p.colorOverLifetime.push_back({k.time, k.value});
+        p.renderMode = (kParticle::RenderMode)(int)e.renderMode;
+        p.blendMode = (kParticle::BlendMode)(int)e.blendMode;
+        p.texturePath = e.spritePath;
+        p.spriteColumns = e.spriteColumns;
+        p.spriteRows = e.spriteRows;
+        p.spriteFps = e.spriteFps;
+        p.spriteAnimate = e.spriteAnimate;
+        p.spriteRandomFrame = e.spriteRandomFrame;
+        p.meshUuid = e.meshUuid;
+        p.materialUuid = e.materialUuid;
+        p.meshScale = e.meshScale;
+        if (!e.meshUuid.empty() && manager)
+        {
+            auto it = manager->fileMap.find(e.meshUuid);
+            if (it != manager->fileMap.end())
+                p.meshPath = it->second.path;
+        }
+        p.trailWidth = e.trailWidth;
+        p.trailTime = e.trailTime;
+        p.trailSegments = e.trailSegments;
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+bool PanelParticle::attachToSelectedObject()
+{
+    if (!manager)
+        return false;
+    kObject *obj = manager->getActiveSelectedObject();
+    if (!obj)
+        return false;
+    std::vector<kParticle> emitters = buildRuntimeEmitters();
+    auto &particles = obj->getParticles();
+    particles.clear();
+    for (kParticle &p : emitters)
+        obj->addParticle(p);
+    manager->projectSaved = false;
+    manager->refreshWindowTitle();
+    if (manager->panelHierarchy)
+        manager->panelHierarchy->refreshList();
+    return true;
+}
+
 void PanelParticle::addEmitter()
 {
     ParticleEmitterDef e;
@@ -308,7 +579,27 @@ void PanelParticle::addEmitter()
     e.endTime   = doc.duration;
     doc.emitters.push_back(e);
     selectedEmitter = (int)doc.emitters.size() - 1;
-    doc.dirty = true;
+    markDirty();
+}
+
+int PanelParticle::addEmitterPublic(const std::string &name)
+{
+    addEmitter();
+    if (!name.empty() && selectedEmitter >= 0 && selectedEmitter < (int)doc.emitters.size())
+    {
+        doc.emitters[selectedEmitter].name = name;
+        markDirty();
+    }
+    return selectedEmitter;
+}
+
+bool PanelParticle::removeEmitterPublic(int index)
+{
+    if (index < 0 || index >= (int)doc.emitters.size())
+        return false;
+    removeEmitter(index);
+    markDirty();
+    return true;
 }
 
 void PanelParticle::removeEmitter(int index)
@@ -317,7 +608,7 @@ void PanelParticle::removeEmitter(int index)
     doc.emitters.erase(doc.emitters.begin() + index);
     if (selectedEmitter >= (int)doc.emitters.size())
         selectedEmitter = (int)doc.emitters.size() - 1;
-    doc.dirty = true;
+    markDirty();
 }
 
 void PanelParticle::duplicateEmitter(int index)
@@ -327,7 +618,7 @@ void PanelParticle::duplicateEmitter(int index)
     e.name += " (Copy)";
     doc.emitters.insert(doc.emitters.begin() + index + 1, e);
     selectedEmitter = index + 1;
-    doc.dirty = true;
+    markDirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -360,17 +651,25 @@ void PanelParticle::drawToolbar()
     ImGui::SameLine();
     if (ImGui::Button("Save As..."))   { saveDocAs(); }
     ImGui::SameLine();
+    if (ImGui::Button("Attach to Selected"))
+    {
+        if (!attachToSelectedObject())
+            ImGui::OpenPopup("##NoParticleTarget");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Copies this document's emitters onto the selected scene object as particle components.");
+    ImGui::SameLine();
 
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
     ImGui::SameLine();
 
     if (isPlaying)
     {
-        if (ImGui::Button("Stop")) isPlaying = false;
+        if (ImGui::Button("Stop")) setPreviewPlaying(false);
     }
     else
     {
-        if (ImGui::Button("Play")) isPlaying = true;
+        if (ImGui::Button("Play")) setPreviewPlaying(true);
     }
     ImGui::SameLine();
     ImGui::Checkbox("Loop", &loopPlayback);
@@ -390,19 +689,100 @@ void PanelParticle::drawToolbar()
     if (ImGui::InputText("Name", nameBuf, sizeof(nameBuf)))
     {
         doc.name = nameBuf;
-        doc.dirty = true;
+        markDirty();
     }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(100);
     if (ImGui::InputFloat("Duration", &doc.duration, 0.5f, 1.0f, "%.1f"))
     {
         if (doc.duration < 1.0f) doc.duration = 1.0f;
-        doc.dirty = true;
+        markDirty();
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Looping", &doc.looping)) doc.dirty = true;
+    if (ImGui::Checkbox("Looping", &doc.looping)) markDirty();
 
     ImGui::Separator();
+}
+
+// ---------------------------------------------------------------------------
+// Preview viewport
+// ---------------------------------------------------------------------------
+
+void PanelParticle::drawPreviewViewport()
+{
+    if (!manager)
+        return;
+
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float availH = ImGui::GetContentRegionAvail().y;
+    const float previewH = std::min(260.0f, std::max(170.0f, availH * 0.36f));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##ParticlePreviewViewport", ImVec2(availW, previewH), true,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+
+    ImVec2 size = ImGui::GetContentRegionAvail();
+    previewWidth = (int)size.x;
+    previewHeight = (int)size.y;
+
+    const bool previewMode = manager->activeMode == Manager::EditorMode::ParticlePreview;
+    bool showing = false;
+    if (previewMode && manager->particleRenderer && manager->previewWorld && manager->previewCamera &&
+        size.x > 1.0f && size.y > 1.0f)
+    {
+        ImTextureRef tex_ref((ImTextureID)(uintptr_t)manager->particleRenderer->getFboTexture());
+        ImGui::Image(tex_ref, ImVec2(size.x, size.y), ImVec2(0, 1), ImVec2(1, 0));
+        showing = true;
+    }
+    else
+    {
+        ImGui::SetCursorPos(ImVec2(16.0f, 16.0f));
+        ImGui::TextUnformatted("Particle preview");
+        ImGui::TextWrapped("Enter Particle Preview to render the effect in this window.");
+        if (ImGui::Button("Show Preview"))
+        {
+            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath, ".particle");
+            manager->updateParticlePreview(0.0f);
+            if (!isPlaying)
+                setPreviewPlaying(true);
+        }
+    }
+
+    if (showing && manager->previewCamera)
+    {
+        const bool hovered = ImGui::IsWindowHovered();
+        if (hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        {
+            manager->previewCamDragging = true;
+            ImVec2 delta = ImGui::GetIO().MouseDelta;
+            manager->previewCamYaw -= delta.x * 0.3f;
+            manager->previewCamPitch += delta.y * 0.3f;
+            manager->previewCamPitch = std::clamp(manager->previewCamPitch, -89.0f, 89.0f);
+            float pr = glm::radians(manager->previewCamPitch);
+            float yr = glm::radians(manager->previewCamYaw);
+            kVec3 camDir(std::cos(pr) * std::sin(yr), std::sin(pr), std::cos(pr) * std::cos(yr));
+            manager->previewCamera->setPosition(manager->previewCamPivot + camDir * manager->previewCamDist);
+            manager->previewCamera->setLookAt(manager->previewCamPivot);
+        }
+        else
+        {
+            manager->previewCamDragging = false;
+        }
+        float wheel = hovered ? ImGui::GetIO().MouseWheel : 0.0f;
+        if (wheel != 0.0f)
+        {
+            manager->previewCamDist -= wheel * 0.5f;
+            manager->previewCamDist = std::max(0.5f, std::min(manager->previewCamDist, 500.0f));
+            float pr = glm::radians(manager->previewCamPitch);
+            float yr = glm::radians(manager->previewCamYaw);
+            kVec3 camDir(std::cos(pr) * std::sin(yr), std::sin(pr), std::cos(pr) * std::cos(yr));
+            manager->previewCamera->setPosition(manager->previewCamPivot + camDir * manager->previewCamDist);
+            manager->previewCamera->setLookAt(manager->previewCamPivot);
+        }
+    }
+
+    ImGui::EndChild();
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +858,7 @@ void PanelParticle::drawTimeline()
         if (ImGui::InputText("##name", nameBuf, sizeof(nameBuf)))
         {
             e.name = nameBuf;
-            doc.dirty = true;
+            markDirty();
         }
 
         // Emitter bar on timeline
@@ -589,6 +969,7 @@ void PanelParticle::drawEmitterDetail()
 
     ParticleEmitterDef& e = doc.emitters[selectedEmitter];
 
+    // ---- Emitter / timing -------------------------------------------------
     if (ImGui::CollapsingHeader("Emitter", ImGuiTreeNodeFlags_DefaultOpen))
     {
         char nameBuf[128];
@@ -597,105 +978,347 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::InputText("Name", nameBuf, sizeof(nameBuf)))
         {
             e.name = nameBuf;
-            doc.dirty = true;
+            markDirty();
         }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Active", &e.active)) markDirty();
 
         ImGui::SetNextItemWidth(120);
-        if (ImGui::InputFloat("Start Time", &e.startTime, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Start Time", &e.startTime, 0.1f, 1.0f, "%.2f")) markDirty();
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120);
-        if (ImGui::InputFloat("End Time", &e.endTime, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("End Time", &e.endTime, 0.1f, 1.0f, "%.2f")) markDirty();
         ImGui::SameLine();
-        if (ImGui::Checkbox("Forever", &e.forever)) doc.dirty = true;
+        if (ImGui::Checkbox("Forever", &e.forever)) markDirty();
+
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::InputFloat("Pre-warm (s)", &e.prewarm, 0.1f, 0.5f, "%.2f")) markDirty();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Seconds simulated before playback starts so the effect begins pre-loaded.");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::InputInt("Pre-emit", &e.preEmitCount, 1, 10)) markDirty();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Particles emitted instantly when the emitter starts.");
     }
 
+    // ---- Emission ---------------------------------------------------------
     if (ImGui::CollapsingHeader("Emission", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Rate (particles/s)", &e.emissionRate, 1.0f, 10.0f, "%.0f")) doc.dirty = true;
+        if (ImGui::InputFloat("Rate (particles/s)", &e.emissionRate, 1.0f, 10.0f, "%.0f")) markDirty();
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputInt("Max Particles", &e.maxParticles, 10, 100)) doc.dirty = true;
+        if (ImGui::InputInt("Max Particles", &e.maxParticles, 10, 100)) markDirty();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Lifetime (s)", &e.lifetime, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Lifetime (s)", &e.lifetime, 0.1f, 1.0f, "%.2f")) markDirty();
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Lifetime Var", &e.lifetimeVar, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Lifetime Var", &e.lifetimeVar, 0.1f, 0.5f, "%.2f")) markDirty();
+
+        int space = e.localSpace ? 1 : 0;
+        static const char *spaces[] = { "World", "Local (follow emitter)" };
+        ImGui::SetNextItemWidth(200);
+        if (ImGui::Combo("Simulation Space", &space, spaces, 2))
+        {
+            e.localSpace = (space == 1);
+            markDirty();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Local keeps particles attached to the emitter's position and rotation.");
+
+        ImGui::Separator();
+        ImGui::TextUnformatted("Bursts (one-shot emission per cycle)");
+        int delBurst = -1;
+        for (int i = 0; i < (int)e.bursts.size(); ++i)
+        {
+            ImGui::PushID(3000 + i);
+            ImGui::SetNextItemWidth(80);
+            bool chg = ImGui::InputFloat("Time", &e.bursts[i].time, 0.1f, 0.5f, "%.2f");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(80);
+            chg |= ImGui::InputInt("Count", &e.bursts[i].count, 1, 10);
+            ImGui::SameLine();
+            if (ImGui::Button("X")) delBurst = i;
+            if (chg) markDirty();
+            ImGui::PopID();
+        }
+        if (delBurst >= 0) { e.bursts.erase(e.bursts.begin() + delBurst); markDirty(); }
+        if (ImGui::Button("+ Add Burst"))
+        {
+            e.bursts.push_back({0.0f, 10});
+            markDirty();
+        }
     }
 
-    if (ImGui::CollapsingHeader("Velocity"))
+    // ---- Velocity ---------------------------------------------------------
+    if (ImGui::CollapsingHeader("Velocity", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Speed", &e.speed, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Speed", &e.speed, 0.1f, 1.0f, "%.2f")) markDirty();
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Speed Var", &e.speedVar, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Speed Var", &e.speedVar, 0.05f, 0.2f, "%.2f")) markDirty();
+        ImGui::SetNextItemWidth(300);
+        if (ImGui::SliderFloat3("Direction", &e.startVelocity[0], -1.0f, 1.0f)) markDirty();
+        ImGui::SetNextItemWidth(300);
+        if (ImGui::SliderFloat3("Velocity Variance", &e.velocityVariance[0], 0.0f, 2.0f)) markDirty();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Gravity Scale", &e.gravityScale, 0.1f, 1.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Gravity Scale", &e.gravityScale, 0.1f, 1.0f, "%.2f")) markDirty();
+
+        ImGui::Separator();
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputFloat("Start Rotation (deg)", &e.startRotation, 1.0f, 15.0f, "%.1f")) markDirty();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputFloat("Rotation Var", &e.rotationVar, 1.0f, 15.0f, "%.1f")) markDirty();
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputFloat("Angular Velocity", &e.angularVelocity, 1.0f, 15.0f, "%.1f")) markDirty();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputFloat("Angular Var", &e.angularVelocityVar, 1.0f, 15.0f, "%.1f")) markDirty();
     }
 
-    if (ImGui::CollapsingHeader("Emission Shape"))
+    // ---- Emission shape ---------------------------------------------------
+    if (ImGui::CollapsingHeader("Emission Shape", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        const char* shapes[] = {"Point", "Sphere", "Cone", "Box"};
+        static const char* shapes[] = { "Point", "Sphere", "Cone", "Box", "Hemisphere", "Circle", "Ring", "Line", "Cylinder" };
         int curShape = (int)e.shape;
         ImGui::SetNextItemWidth(150);
-        if (ImGui::Combo("Shape", &curShape, shapes, 4))
+        if (ImGui::Combo("Shape", &curShape, shapes, IM_ARRAYSIZE(shapes)))
         {
             e.shape = (ParticleEmitShape)curShape;
-            doc.dirty = true;
+            markDirty();
         }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Surface", &e.shapeSurface)) markDirty();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Emit from the shape's surface instead of its volume (visible: sphere, hemisphere, cone, box, circle, cylinder).");
         ImGui::SetNextItemWidth(300);
-        if (ImGui::SliderFloat3("Shape Size", &e.shapeSize[0], 0.1f, 10.0f)) doc.dirty = true;
+        if (ImGui::SliderFloat3("Shape Size", &e.shapeSize[0], 0.01f, 10.0f)) markDirty();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Point: unused. Sphere/Hemisphere/Circle: radius. Ring: radius (x) and thickness (y). Line: half-length (x). Cylinder: radius (x) and half-height (y). Box: half extents. Cone: radius (x) and height (y).");
     }
 
-    if (ImGui::CollapsingHeader("Visual", ImGuiTreeNodeFlags_DefaultOpen))
+    // ---- Visual / rendering ----------------------------------------------
+    if (ImGui::CollapsingHeader("Visual & Rendering", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::ColorEdit4("Start Color", &e.colorStart[0], ImGuiColorEditFlags_Float);
-        if (ImGui::IsItemEdited()) doc.dirty = true;
+        if (ImGui::IsItemEdited()) markDirty();
         ImGui::ColorEdit4("End Color", &e.colorEnd[0], ImGuiColorEditFlags_Float);
-        if (ImGui::IsItemEdited()) doc.dirty = true;
+        if (ImGui::IsItemEdited()) markDirty();
 
         ImGui::SetNextItemWidth(150);
-        if (ImGui::SliderFloat("Start Size", &e.sizeStart, 0.01f, 2.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::SliderFloat("Start Size", &e.sizeStart, 0.01f, 5.0f, "%.2f")) markDirty();
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::SliderFloat("End Size", &e.sizeEnd, 0.0f, 2.0f, "%.2f")) doc.dirty = true;
+        if (ImGui::SliderFloat("End Size", &e.sizeEnd, 0.0f, 5.0f, "%.2f")) markDirty();
 
-        char spriteBuf[512];
-        strncpy_s(spriteBuf, sizeof(spriteBuf), e.spritePath.c_str(), _TRUNCATE);
-        ImGui::SetNextItemWidth(300);
-        if (ImGui::InputText("Sprite Path", spriteBuf, sizeof(spriteBuf)))
+        static const char *modes[] = { "Billboard", "Mesh", "Trail" };
+        int rm = (int)e.renderMode;
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::Combo("Render Mode", &rm, modes, 3))
         {
-            e.spritePath = spriteBuf;
-            doc.dirty = true;
+            e.renderMode = (ParticleRenderMode)rm;
+            markDirty();
+        }
+        ImGui::SameLine();
+        static const char *blends[] = { "Alpha", "Additive" };
+        int bm = (int)e.blendMode;
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::Combo("Blend", &bm, blends, 2))
+        {
+            e.blendMode = (ParticleBlendMode)bm;
+            markDirty();
         }
 
-        char meshBuf[256];
-        strncpy_s(meshBuf, sizeof(meshBuf), e.meshUuid.c_str(), _TRUNCATE);
-        ImGui::SetNextItemWidth(300);
-        if (ImGui::InputText("Mesh UUID", meshBuf, sizeof(meshBuf)))
+        if (e.renderMode != ParticleRenderMode::Mesh)
         {
-            e.meshUuid = meshBuf;
-            doc.dirty = true;
+            // Sprite texture picker (image assets) + free-form path input.
+            char spriteBuf[512];
+            strncpy_s(spriteBuf, sizeof(spriteBuf), e.spritePath.c_str(), _TRUNCATE);
+            ImGui::SetNextItemWidth(300);
+            if (ImGui::InputText("Sprite Texture", spriteBuf, sizeof(spriteBuf)))
+            {
+                e.spritePath = spriteBuf;
+                markDirty();
+            }
+            if (manager)
+            {
+                std::string currentLabel = e.spritePath.empty() ? "(pick an image asset)" : fs::path(e.spritePath).filename().string();
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::BeginCombo("##SpritePick", currentLabel.c_str()))
+                {
+                    if (ImGui::Selectable("(none)", e.spritePath.empty()))
+                    {
+                        e.spritePath.clear();
+                        markDirty();
+                    }
+                    for (auto &kv : manager->fileMap)
+                    {
+                        if (kv.second.type != "image") continue;
+                        std::string label = fs::path(kv.second.path).filename().string() + "##img" + kv.first;
+                        if (ImGui::Selectable(label.c_str(), e.spritePath == kv.second.path))
+                        {
+                            e.spritePath = kv.second.path;
+                            markDirty();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            ImGui::SetNextItemWidth(100);
+            if (ImGui::InputInt("Columns", &e.spriteColumns, 1, 8)) markDirty();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100);
+            if (ImGui::InputInt("Rows", &e.spriteRows, 1, 8)) markDirty();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputFloat("FPS", &e.spriteFps, 1.0f, 5.0f, "%.1f")) markDirty();
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Animate", &e.spriteAnimate)) markDirty();
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Random Start", &e.spriteRandomFrame)) markDirty();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Animate steps through Columns x Rows over the particle's lifetime; Random Start picks a random starting frame per particle.");
+        }
+        else
+        {
+            // Mesh particle settings.
+            char meshBuf[256];
+            strncpy_s(meshBuf, sizeof(meshBuf), e.meshUuid.c_str(), _TRUNCATE);
+            ImGui::SetNextItemWidth(300);
+            if (ImGui::InputText("Mesh UUID", meshBuf, sizeof(meshBuf)))
+            {
+                e.meshUuid = meshBuf;
+                markDirty();
+            }
+            if (manager)
+            {
+                std::string currentLabel = e.meshUuid.empty() ? "(pick a mesh asset)" : e.meshUuid;
+                ImGui::SameLine();
+                if (ImGui::BeginCombo("##MeshPick", currentLabel.c_str()))
+                {
+                    for (auto &kv : manager->fileMap)
+                    {
+                        if (kv.second.type != "mesh") continue;
+                        std::string label = fs::path(kv.second.path).filename().string() + "##mesh" + kv.first;
+                        if (ImGui::Selectable(label.c_str(), e.meshUuid == kv.first))
+                        {
+                            e.meshUuid = kv.first;
+                            markDirty();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::SetNextItemWidth(150);
+            if (ImGui::InputFloat("Mesh Scale", &e.meshScale, 0.1f, 1.0f, "%.2f")) markDirty();
         }
 
-        char matBuf[256];
-        strncpy_s(matBuf, sizeof(matBuf), e.materialUuid.c_str(), _TRUNCATE);
-        ImGui::SetNextItemWidth(300);
-        if (ImGui::InputText("Material UUID", matBuf, sizeof(matBuf)))
+        if (e.renderMode == ParticleRenderMode::Trail)
         {
-            e.materialUuid = matBuf;
-            doc.dirty = true;
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputFloat("Trail Width", &e.trailWidth, 0.01f, 0.05f, "%.3f")) markDirty();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputFloat("Trail Time", &e.trailTime, 0.05f, 0.1f, "%.2f")) markDirty();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100);
+            if (ImGui::InputInt("Trail Points", &e.trailSegments, 1, 4)) markDirty();
         }
     }
 
+    // ---- Physics ----------------------------------------------------------
     if (ImGui::CollapsingHeader("Physics"))
     {
-        if (ImGui::Checkbox("Enable Physics", &e.physicsEnabled)) doc.dirty = true;
+        if (ImGui::Checkbox("Enable Physics", &e.physicsEnabled)) markDirty();
         ImGui::BeginDisabled(!e.physicsEnabled);
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Mass", &e.physicsMass, 0.01f, 0.1f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Mass", &e.physicsMass, 0.01f, 0.1f, "%.2f")) markDirty();
+        ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
-        if (ImGui::InputFloat("Drag", &e.physicsDrag, 0.01f, 0.1f, "%.2f")) doc.dirty = true;
+        if (ImGui::InputFloat("Drag", &e.physicsDrag, 0.01f, 0.1f, "%.2f")) markDirty();
         ImGui::EndDisabled();
+
+        if (ImGui::Checkbox("Collide with Ground", &e.collideGround)) markDirty();
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::InputFloat("Ground Y", &e.groundY, 0.1f, 0.5f, "%.2f")) markDirty();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        if (ImGui::SliderFloat("Bounce", &e.bounce, 0.0f, 1.0f, "%.2f")) markDirty();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        if (ImGui::SliderFloat("Friction", &e.friction, 0.0f, 1.0f, "%.2f")) markDirty();
     }
 
+    // ---- Affectors --------------------------------------------------------
+    if (ImGui::CollapsingHeader("Affectors"))
+    {
+        static const char *affTypes[] = { "Gravity", "Drag", "Wind", "Vortex", "Attractor", "Repulsor", "Turbulence" };
+        int delAff = -1;
+        for (int i = 0; i < (int)e.affectors.size(); ++i)
+        {
+            kParticle::Affector &a = e.affectors[i];
+            ImGui::PushID(4000 + i);
+            bool chg = ImGui::Checkbox("##affen", &a.enabled);
+            ImGui::SameLine();
+            int type = (int)a.type;
+            ImGui::SetNextItemWidth(110);
+            if (ImGui::Combo("##afftype", &type, affTypes, IM_ARRAYSIZE(affTypes)))
+            {
+                a.type = (kParticle::AffectorType)type;
+                chg = true;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90);
+            if (ImGui::InputFloat("Strength", &a.strength, 0.1f, 1.0f, "%.2f")) chg = true;
+
+            const bool usesVector = a.type != kParticle::AffectorType::Drag;
+            if (a.type == kParticle::AffectorType::Gravity)
+            {
+                ImGui::SetNextItemWidth(300);
+                if (ImGui::SliderFloat3("Gravity", &a.vector[0], -20.0f, 20.0f)) chg = true;
+            }
+            else if (a.type == kParticle::AffectorType::Vortex)
+            {
+                ImGui::SetNextItemWidth(300);
+                if (ImGui::SliderFloat3("Axis", &a.vector[0], -1.0f, 1.0f)) chg = true;
+            }
+            else if (usesVector)
+            {
+                ImGui::SetNextItemWidth(300);
+                if (ImGui::SliderFloat3(a.type == kParticle::AffectorType::Turbulence ? "Direction" : "Position/Direction",
+                                        &a.vector[0], -10.0f, 10.0f)) chg = true;
+            }
+            if (a.type == kParticle::AffectorType::Attractor || a.type == kParticle::AffectorType::Repulsor ||
+                a.type == kParticle::AffectorType::Vortex)
+            {
+                ImGui::SetNextItemWidth(120);
+                if (ImGui::InputFloat("Radius", &a.radius, 0.1f, 0.5f, "%.2f")) chg = true;
+            }
+            if (a.type == kParticle::AffectorType::Turbulence)
+            {
+                ImGui::SetNextItemWidth(120);
+                if (ImGui::InputFloat("Frequency", &a.frequency, 0.1f, 0.5f, "%.2f")) chg = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("X")) delAff = i;
+            if (chg) markDirty();
+            ImGui::PopID();
+        }
+        if (delAff >= 0) { e.affectors.erase(e.affectors.begin() + delAff); markDirty(); }
+        if (ImGui::Button("+ Add Affector"))
+        {
+            kParticle::Affector a;
+            e.affectors.push_back(a);
+            markDirty();
+        }
+    }
+
+    // ---- Curves -----------------------------------------------------------
     if (ImGui::CollapsingHeader("Size over Lifetime"))
     {
         auto& curve = e.sizeOverLifetime.keys;
@@ -710,11 +1333,35 @@ void PanelParticle::drawEmitterDetail()
             chg |= ImGui::SliderFloat("Value", &curve[i].value, 0.0f, 5.0f, "%.2f");
             ImGui::SameLine();
             if (ImGui::Button("X")) delIdx = i;
-            if (chg) doc.dirty = true;
+            if (chg) markDirty();
             ImGui::PopID();
         }
-        if (delIdx >= 0) { curve.erase(curve.begin() + delIdx); doc.dirty = true; }
-        if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); doc.dirty = true; }
+        if (delIdx >= 0) { curve.erase(curve.begin() + delIdx); markDirty(); }
+        if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); markDirty(); }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Multiplier applied to the start/end size at each normalised lifetime.");
+    }
+
+    if (ImGui::CollapsingHeader("Color over Lifetime"))
+    {
+        auto& curve = e.colorOverLifetime.keys;
+        int delIdx = -1;
+        for (int i = 0; i < (int)curve.size(); ++i)
+        {
+            ImGui::PushID(5000 + i);
+            ImGui::SetNextItemWidth(80);
+            bool chg = ImGui::SliderFloat("T", &curve[i].time, 0.0f, 1.0f, "%.2f");
+            ImGui::SameLine();
+            chg |= ImGui::ColorEdit4("Color", &curve[i].value[0], ImGuiColorEditFlags_Float);
+            ImGui::SameLine();
+            if (ImGui::Button("X")) delIdx = i;
+            if (chg) markDirty();
+            ImGui::PopID();
+        }
+        if (delIdx >= 0) { curve.erase(curve.begin() + delIdx); markDirty(); }
+        if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, e.colorStart}); markDirty(); }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Overrides the start/end colour blend when keys are present.");
     }
 
     if (ImGui::CollapsingHeader("Speed over Lifetime"))
@@ -731,11 +1378,13 @@ void PanelParticle::drawEmitterDetail()
             chg |= ImGui::SliderFloat("Value", &curve[i].value, 0.0f, 5.0f, "%.2f");
             ImGui::SameLine();
             if (ImGui::Button("X")) delIdx = i;
-            if (chg) doc.dirty = true;
+            if (chg) markDirty();
             ImGui::PopID();
         }
-        if (delIdx >= 0) { curve.erase(curve.begin() + delIdx); doc.dirty = true; }
-        if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); doc.dirty = true; }
+        if (delIdx >= 0) { curve.erase(curve.begin() + delIdx); markDirty(); }
+        if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); markDirty(); }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Multiplier applied to movement speed at each normalised lifetime.");
     }
 }
 
@@ -745,10 +1394,15 @@ void PanelParticle::drawEmitterDetail()
 
 void PanelParticle::draw(bool& isOpened)
 {
-    if (!isOpened) return;
+    if (!isOpened)
+    {
+        previewWidth = 0;
+        previewHeight = 0;
+        return;
+    }
     focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
 
-    ImGui::SetNextWindowSize(ImVec2(900, 600), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(1000, 760), ImGuiCond_FirstUseEver);
     std::string title = "Particle Editor";
     if (!doc.name.empty()) title += " - " + doc.name;
     if (doc.dirty) title += " *";
@@ -760,6 +1414,13 @@ void PanelParticle::draw(bool& isOpened)
     }
 
     drawToolbar();
+    if (ImGui::BeginPopup("##NoParticleTarget"))
+    {
+        ImGui::TextUnformatted("Select a scene object first (Hierarchy or Viewport).");
+        ImGui::EndPopup();
+    }
+    drawPreviewViewport();
+    ImGui::Separator();
     drawTimeline();
 
     ImGui::Separator();

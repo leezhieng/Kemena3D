@@ -381,10 +381,75 @@ bool convertMeshToGlbEx(const fs::path &inputPath, const fs::path &outputPath,
     const bool doScale = (opt.scaleFactor > 0.0f && opt.scaleFactor != 1.0f);
     const bool doStripAnim = (!opt.importAnimation && scene->mNumAnimations > 0);
 
+    // Lightmap UV authoring: copy/normalise the primary UVs into TEXCOORD_1
+    // when the mesh has no second UV channel. The editor still warns during a
+    // bake if a mesh has no lightmap UV channel at all, but an asset imported
+    // with this option is immediately usable by the lightmapper.
+    const bool doLightmapUV = opt.generateLightmapUV;
+
+    auto ensureLightmapUVChannel = [&](aiScene *s)
+    {
+        for (unsigned int mi = 0; mi < s->mNumMeshes; ++mi)
+        {
+            aiMesh *mesh = s->mMeshes[mi];
+            if (!mesh || mesh->mNumVertices == 0 || mesh->HasTextureCoords(1))
+                continue;
+
+            mesh->mTextureCoords[1] = new aiVector3D[mesh->mNumVertices];
+            mesh->mNumUVComponents[1] = 2;
+
+            if (mesh->HasTextureCoords(0))
+            {
+                float minU = 1e30f, minV = 1e30f, maxU = -1e30f, maxV = -1e30f;
+                for (unsigned int vi = 0; vi < mesh->mNumVertices; ++vi)
+                {
+                    const aiVector3D &uv = mesh->mTextureCoords[0][vi];
+                    minU = std::min(minU, uv.x);
+                    minV = std::min(minV, uv.y);
+                    maxU = std::max(maxU, uv.x);
+                    maxV = std::max(maxV, uv.y);
+                }
+                const float du = (maxU - minU > 1e-6f) ? (maxU - minU) : 1.0f;
+                const float dv = (maxV - minV > 1e-6f) ? (maxV - minV) : 1.0f;
+                for (unsigned int vi = 0; vi < mesh->mNumVertices; ++vi)
+                {
+                    const aiVector3D &uv = mesh->mTextureCoords[0][vi];
+                    mesh->mTextureCoords[1][vi] = aiVector3D(
+                        (uv.x - minU) / du, (uv.y - minV) / dv, 0.0f);
+                }
+            }
+            else
+            {
+                // No primary UVs: fall back to a normalised XZ planar projection.
+                float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
+                float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
+                for (unsigned int vi = 0; vi < mesh->mNumVertices; ++vi)
+                {
+                    const aiVector3D &p = mesh->mVertices[vi];
+                    minX = std::min(minX, p.x); maxX = std::max(maxX, p.x);
+                    minY = std::min(minY, p.y); maxY = std::max(maxY, p.y);
+                    minZ = std::min(minZ, p.z); maxZ = std::max(maxZ, p.z);
+                }
+                const float dx = (maxX - minX > 1e-6f) ? (maxX - minX) : 1.0f;
+                const float dz = (maxZ - minZ > 1e-6f) ? (maxZ - minZ) : 1.0f;
+                for (unsigned int vi = 0; vi < mesh->mNumVertices; ++vi)
+                {
+                    const aiVector3D &p = mesh->mVertices[vi];
+                    mesh->mTextureCoords[1][vi] = aiVector3D(
+                        (p.x - minX) / dx, (p.z - minZ) / dz, 0.0f);
+                }
+                if (warningsOut)
+                    warningsOut->push_back(
+                        "Mesh '" + std::string(mesh->mName.C_Str()) +
+                        "' has no primary UVs; generated a planar lightmap UV channel.");
+            }
+        }
+    };
+
     // We need a mutable scene to bake scale and/or drop animations.
     aiScene *owned = nullptr;
     const aiScene *toExport = scene;
-    if (doScale || doStripAnim)
+    if (doScale || doStripAnim || doLightmapUV)
     {
         owned = importer.GetOrphanedScene(); // ownership transfers to us
         toExport = owned;
@@ -399,6 +464,8 @@ bool convertMeshToGlbEx(const fs::path &inputPath, const fs::path &outputPath,
         }
         if (doScale)
             scaleSceneUniform(owned, opt.scaleFactor);
+        if (doLightmapUV)
+            ensureLightmapUVChannel(owned);
     }
     else if (scene->mNumAnimations > 0)
     {

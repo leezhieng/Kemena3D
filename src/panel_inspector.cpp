@@ -1568,6 +1568,469 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
             cam->setSceneUuid(curIdx == 0 ? "" : gameScenes[curIdx - 1]->getUuid());
     }
 
+    // Screen-space effects — applied only when this camera renders the Game view.
+    {
+        kCamera::kScreenEffects fx = cam->getScreenEffects();
+        bool changed = false;
+
+        propLabel(gui, "HDR");
+        changed |= gui->checkbox("##CamHDR", &fx.hdr);
+        if (fx.hdr)
+        {
+            propLabel(gui, "Auto Exposure");
+            changed |= gui->checkbox("##CamAutoExposure", &fx.autoExposure);
+            if (fx.autoExposure)
+            {
+                propLabel(gui, "AE Key");
+                gui->setNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat("##CamAEKey", &fx.autoExposureKey, 0.05f, 1.0f, "%.2f");
+                propLabel(gui, "AE Min");
+                gui->setNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat("##CamAEMin", &fx.autoExposureMin, 0.05f, 4.0f, "%.2f");
+                propLabel(gui, "AE Max");
+                gui->setNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat("##CamAEMax", &fx.autoExposureMax, 0.5f, 20.0f, "%.2f");
+                propLabel(gui, "AE Speed");
+                gui->setNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat("##CamAESpeed", &fx.autoExposureSpeed, 0.1f, 10.0f, "%.2f");
+            }
+            else
+            {
+                propLabel(gui, "Exposure");
+                gui->setNextItemWidth(150.0f);
+                changed |= ImGui::SliderFloat("##CamExposure", &fx.exposure, 0.2f, 4.0f, "%.2f");
+            }
+        }
+
+        propLabel(gui, "SSAO");
+        changed |= gui->checkbox("##CamSSAO", &fx.ssao);
+        if (fx.ssao)
+        {
+            propLabel(gui, "AO Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSAORadius", &fx.ssaoRadius, 0.1f, 3.0f, "%.2f");
+            propLabel(gui, "AO Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSAOStrength", &fx.ssaoIntensity, 0.1f, 4.0f, "%.2f");
+            propLabel(gui, "AO Resolution");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSAORes", &fx.ssaoResolution, 0.25f, 2.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("AO buffer resolution relative to the screen (1 = native, 2 = supersampled).");
+            propLabel(gui, "AO Blur");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSAOBlur", &fx.ssaoBlur, 0, 3);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Depth-aware bilateral blur radius on the AO buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
+        }
+
+        propLabel(gui, "SSR");
+        changed |= gui->checkbox("##CamSSR", &fx.ssr);
+        if (fx.ssr)
+        {
+            propLabel(gui, "SSR Distance");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSRDist", &fx.ssrMaxDistance, 1.0f, 80.0f, "%.0f");
+            propLabel(gui, "SSR Steps");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSRSteps", &fx.ssrSteps, 4, 64);
+            propLabel(gui, "SSR Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSRIntensity", &fx.ssrIntensity, 0.02f, 1.0f, "%.2f");
+            propLabel(gui, "SSR Resolution");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSRRes", &fx.ssrResolution, 0.25f, 2.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("SSR buffer resolution relative to the screen (1 = native, 2 = supersampled).");
+            propLabel(gui, "SSR Blur");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSRBlur", &fx.ssrBlur, 0, 3);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Depth-aware bilateral blur radius on the SSR buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
+            propLabel(gui, "SSR Thickness");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSRThickness", &fx.ssrThickness, 0.05f, 8.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Max view-space depth gap accepted as an SSR hit. Larger catches thicker occluders; smaller avoids halos.");
+            propLabel(gui, "SSR Edge Fade");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSREdgeFade", &fx.ssrEdgeFade, 0.0f, 0.25f, "%.3f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Fade SSR out near the screen border to hide rays that leave the view. 0 = off.");
+        }
+
+        propLabel(gui, "SSGI");
+        changed |= gui->checkbox("##CamSSGI", &fx.ssgi);
+        if (fx.ssgi)
+        {
+            propLabel(gui, "GI Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSGIRadius", &fx.ssgiRadius, 0.5f, 6.0f, "%.2f");
+            propLabel(gui, "GI Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSGIStrength", &fx.ssgiIntensity, 0.1f, 3.0f, "%.2f");
+            propLabel(gui, "GI Resolution");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSGIRes", &fx.ssgiResolution, 0.25f, 2.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("SSGI buffer resolution relative to the screen (1 = native, 2 = supersampled).");
+            propLabel(gui, "GI Rays");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSGIRays", &fx.ssgiRays, 8, 64);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Hemisphere rays per pixel; more rays reduce noise.");
+            propLabel(gui, "GI Steps");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSGISteps", &fx.ssgiSteps, 4, 16);
+            propLabel(gui, "GI Blur");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSGIBlur", &fx.ssgiBlur, 0, 3);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Box-blur radius on the SSGI buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
+        }
+
+        propLabel(gui, "Contact Shadows");
+        changed |= gui->checkbox("##CamContactShadows", &fx.contactShadows);
+        if (fx.contactShadows)
+        {
+            propLabel(gui, "Contact Distance");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamContactDistance", &fx.contactShadowDistance, 0.05f, 2.0f, "%.2f");
+            propLabel(gui, "Contact Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamContactStrength", &fx.contactShadowIntensity, 0.0f, 1.0f, "%.2f");
+            propLabel(gui, "Contact Thickness");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamContactThickness", &fx.contactShadowThickness, 0.02f, 1.0f, "%.2f");
+            propLabel(gui, "Contact Steps");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamContactSteps", &fx.contactShadowSteps, 4, 32);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Depth ray-march steps towards the primary directional light.");
+        }
+
+        propLabel(gui, "Bloom");
+        changed |= gui->checkbox("##CamBloom", &fx.bloom);
+        if (fx.bloom)
+        {
+            propLabel(gui, "Bloom Threshold");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamBloomThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            propLabel(gui, "Bloom Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamBloomStrength", &fx.bloomIntensity, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Bloom Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamBloomRadius", &fx.bloomRadius, 0.5f, 6.0f, "%.2f");
+            propLabel(gui, "Bloom Resolution");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamBloomRes", &fx.bloomResolution, 0.25f, 1.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Bloom target resolution relative to the screen.");
+        }
+
+        propLabel(gui, "Lens Flare");
+        changed |= gui->checkbox("##CamLensFlare", &fx.lensFlare);
+        if (fx.lensFlare)
+        {
+            propLabel(gui, "Flare Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFlareStrength", &fx.lensFlareIntensity, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Flare Ghosts");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamFlareGhosts", &fx.lensFlareGhosts, 1, 8);
+            propLabel(gui, "Flare Spread");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFlareSpread", &fx.lensFlareSpread, 0.2f, 3.0f, "%.2f");
+            propLabel(gui, "Bright Threshold");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFlareThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Brightness above which pixels feed bloom, lens flare and lens dirt. Shared with Bloom.");
+        }
+
+        propLabel(gui, "Lens Dirt");
+        changed |= gui->checkbox("##CamLensDirt", &fx.lensDirt);
+        if (fx.lensDirt)
+        {
+            propLabel(gui, "Dirt Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDirtStrength", &fx.lensDirtIntensity, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Dirt Scale");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDirtScale", &fx.lensDirtScale, 0.2f, 3.0f, "%.2f");
+            propLabel(gui, "Bright Threshold");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDirtThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Procedural dirt modulated by light above this threshold. Shared with Bloom.");
+        }
+
+        propLabel(gui, "Water Drops / Rain");
+        changed |= gui->checkbox("##CamWaterDrops", &fx.waterDrops);
+        if (fx.waterDrops)
+        {
+            propLabel(gui, "Drop Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDropStrength", &fx.waterDropIntensity, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Drop Density");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDropDensity", &fx.waterDropDensity, 0.0f, 1.5f, "%.2f");
+            propLabel(gui, "Drop Speed");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDropSpeed", &fx.waterDropSpeed, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Rain");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamRain", &fx.waterRain, 0.0f, 1.5f, "%.2f");
+        }
+
+        propLabel(gui, "Depth of Field");
+        changed |= gui->checkbox("##CamDoF", &fx.depthOfField);
+        if (fx.depthOfField)
+        {
+            propLabel(gui, "Focus Distance");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDoFFocus", &fx.dofFocusDistance, 0.5f, 60.0f, "%.2f");
+            propLabel(gui, "Focus Range");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDoFRange", &fx.dofFocusRange, 0.1f, 30.0f, "%.2f");
+            propLabel(gui, "Blur Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamDoFBlur", &fx.dofIntensity, 0.0f, 40.0f, "%.1f px");
+            propLabel(gui, "Samples");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamDoFSamples", &fx.dofSamples, 4, 32);
+        }
+
+        propLabel(gui, "Motion Blur (Vector)");
+        changed |= gui->checkbox("##CamMotionBlur", &fx.motionBlur);
+        if (fx.motionBlur)
+        {
+            propLabel(gui, "Blur Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamMotionStrength", &fx.motionBlurStrength, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Samples");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamMotionSamples", &fx.motionBlurSamples, 2, 16);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Camera-motion vectors are reprojected from the previous frame.");
+        }
+
+        propLabel(gui, "Fog Scattering");
+        changed |= gui->checkbox("##CamFogScattering", &fx.fogScattering);
+        if (fx.fogScattering)
+        {
+            propLabel(gui, "Fog Density");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFogDensity", &fx.fogDensity, 0.0001f, 0.2f, "%.4f");
+            propLabel(gui, "Fog Start");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFogStart", &fx.fogStart, 0.0f, 100.0f, "%.1f");
+            propLabel(gui, "Fog Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFogStrength", &fx.fogIntensity, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Anisotropy");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFogAnisotropy", &fx.fogAnisotropy, -0.9f, 0.9f, "%.2f");
+            propLabel(gui, "Sun Scatter");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFogSun", &fx.fogSunStrength, 0.0f, 3.0f, "%.2f");
+            {
+                float fogCol[3] = {fx.fogColorR, fx.fogColorG, fx.fogColorB};
+                propLabel(gui, "Fog Color");
+                if (ImGui::ColorEdit3("##CamFogColor", fogCol))
+                {
+                    fx.fogColorR = fogCol[0];
+                    fx.fogColorG = fogCol[1];
+                    fx.fogColorB = fogCol[2];
+                    changed = true;
+                }
+            }
+        }
+
+        propLabel(gui, "Refraction");
+        changed |= gui->checkbox("##CamRefraction", &fx.refraction);
+        if (fx.refraction)
+        {
+            propLabel(gui, "Refraction Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamRefractionStrength", &fx.refractionStrength, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Ripple Scale");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamRefractionScale", &fx.refractionScale, 1.0f, 20.0f, "%.1f");
+            propLabel(gui, "Ripple Speed");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamRefractionSpeed", &fx.refractionSpeed, 0.0f, 3.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Screen-space refraction: animated procedural ripple distortion.");
+        }
+
+        propLabel(gui, "Subsurface Scattering");
+        changed |= gui->checkbox("##CamSubsurface", &fx.subsurface);
+        if (fx.subsurface)
+        {
+            propLabel(gui, "Scatter Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSSStrength", &fx.sssStrength, 0.0f, 2.0f, "%.2f");
+            propLabel(gui, "Scatter Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamSSSRadius", &fx.sssRadius, 0.0f, 32.0f, "%.1f px");
+            propLabel(gui, "Scatter Samples");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamSSSSamples", &fx.sssSamples, 4, 24);
+            {
+                float sssCol[3] = {fx.sssColorR, fx.sssColorG, fx.sssColorB};
+                propLabel(gui, "Scatter Color");
+                if (ImGui::ColorEdit3("##CamSSSColor", sssCol))
+                {
+                    fx.sssColorR = sssCol[0];
+                    fx.sssColorG = sssCol[1];
+                    fx.sssColorB = sssCol[2];
+                    changed = true;
+                }
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Depth-aware screen-space diffusion; approximates warm subsurface bleed.");
+        }
+
+        propLabel(gui, "Vignette");
+        changed |= gui->checkbox("##CamVignette", &fx.vignette);
+        if (fx.vignette)
+        {
+            propLabel(gui, "Vignette Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamVignetteStrength", &fx.vignetteStrength, 0.0f, 1.0f, "%.2f");
+            propLabel(gui, "Vignette Radius");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamVignetteRadius", &fx.vignetteRadius, 0.0f, 1.5f, "%.2f");
+            propLabel(gui, "Vignette Softness");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamVignetteSoftness", &fx.vignetteSoftness, 0.01f, 1.0f, "%.2f");
+        }
+
+        propLabel(gui, "Fisheye");
+        changed |= gui->checkbox("##CamFisheye", &fx.fisheye);
+        if (fx.fisheye)
+        {
+            propLabel(gui, "Fisheye Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamFisheyeStrength", &fx.fisheyeStrength, 0.0f, 2.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Barrel/fisheye lens distortion; corners are preserved.");
+        }
+
+        propLabel(gui, "FXAA");
+        changed |= gui->checkbox("##CamFXAA", &fx.fxaa);
+        if (gui->isItemHovered())
+            gui->setItemTooltip("Final-pass FXAA edge smoothing. Does not require camera motion.");
+
+        propLabel(gui, "TAA");
+        changed |= gui->checkbox("##CamTAA", &fx.taa);
+        if (gui->isItemHovered())
+            gui->setItemTooltip("Temporal AA: sub-pixel camera jitter plus reprojected history. Can ghost on fast motion or camera cuts.");
+        if (fx.taa)
+        {
+            propLabel(gui, "TAA Blend");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamTAABlend", &fx.taaBlend, 0.0f, 0.95f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("History weight. Higher is smoother but ghosts more; lower is more responsive.");
+        }
+
+        propLabel(gui, "Chromatic Aberration");
+        changed |= gui->checkbox("##CamChromaticAberration", &fx.chromaticAberration);
+        if (fx.chromaticAberration)
+        {
+            propLabel(gui, "CA Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamCAStrength", &fx.chromaticAberrationIntensity, 0.0f, 2.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Radial RGB channel separation; strongest toward the frame edges.");
+        }
+
+        propLabel(gui, "Film Grain");
+        changed |= gui->checkbox("##CamFilmGrain", &fx.filmGrain);
+        if (fx.filmGrain)
+        {
+            propLabel(gui, "Grain Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGrainStrength", &fx.filmGrainIntensity, 0.0f, 1.0f, "%.2f");
+            propLabel(gui, "Grain Size");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGrainSize", &fx.filmGrainSize, 0.25f, 4.0f, "%.2f");
+            propLabel(gui, "Grain Speed");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGrainSpeed", &fx.filmGrainSpeed, 0.0f, 4.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Animated monochrome film grain, applied after anti-aliasing.");
+        }
+
+        propLabel(gui, "God Rays");
+        changed |= gui->checkbox("##CamGodRays", &fx.godRays);
+        if (fx.godRays)
+        {
+            propLabel(gui, "Ray Strength");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGodRayStrength", &fx.godRayIntensity, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Bright Threshold");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGodRayThreshold", &fx.godRayThreshold, 0.0f, 4.0f, "%.2f");
+            propLabel(gui, "Decay");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGodRayDecay", &fx.godRayDecay, 0.5f, 1.0f, "%.2f");
+            propLabel(gui, "Samples");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderInt("##CamGodRaySamples", &fx.godRaySamples, 8, 64);
+            propLabel(gui, "Ray Resolution");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamGodRayResolution", &fx.godRayResolution, 0.25f, 1.0f, "%.2f");
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Screen-space radial light shafts toward the primary directional light; the sun must be visible in the Game view.");
+        }
+
+        propLabel(gui, "Tone Mapping");
+        changed |= gui->checkbox("##CamToneMap", &fx.toneMap);
+        if (fx.toneMap)
+        {
+            float color[3] = {fx.toneMapColorR, fx.toneMapColorG, fx.toneMapColorB};
+            propLabel(gui, "Color");
+            if (ImGui::ColorEdit3("##CamToneColor", color))
+            {
+                fx.toneMapColorR = color[0];
+                fx.toneMapColorG = color[1];
+                fx.toneMapColorB = color[2];
+                changed = true;
+            }
+            propLabel(gui, "Brightness");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneBrightness", &fx.toneMapBrightness, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Contrast");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneContrast", &fx.toneMapContrast, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Saturation");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneSaturation", &fx.toneMapSaturation, 0.0f, 3.0f, "%.2f");
+            propLabel(gui, "Hue");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneHue", &fx.toneMapHue, -180.0f, 180.0f, "%.0f deg");
+            propLabel(gui, "Gamma");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneGamma", &fx.toneMapGamma, 0.2f, 3.0f, "%.2f");
+            propLabel(gui, "Level Black");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneBlack", &fx.toneMapBlack, 0.0f, 1.0f, "%.2f");
+            propLabel(gui, "Level White");
+            gui->setNextItemWidth(150.0f);
+            changed |= ImGui::SliderFloat("##CamToneWhite", &fx.toneMapWhite, 0.0f, 1.0f, "%.2f");
+        }
+
+        if (changed)
+        {
+            cam->setScreenEffects(fx);
+            mgr->projectSaved = false;
+        }
+    }
+
     gui->tableEnd();
 
     // Set / unset this camera as the default for the Game panel
@@ -2512,6 +2975,175 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
     gui->tableEnd();
 
     gui->spacing();
+}
+
+static void drawLightProbeGroupSection(kGuiManager *gui, kLightProbeGroup *group, Manager *mgr)
+{
+    if (!sectionHeader(gui, "Light Probe Group", false))
+        return;
+
+    int count = 0;
+    if (group)
+    {
+        for (kObject *child : group->getChildren())
+            if (dynamic_cast<kLightProbe *>(child))
+                ++count;
+    }
+
+    if (beginPropTable(gui, "LightProbeGroupTable"))
+    {
+        propLabel(gui, "Probes");
+        ImGui::Text("%d", count);
+        propLabel(gui, "Volume");
+        ImGui::TextWrapped("Scale and move this group's transform to define where probes are placed.");
+        gui->tableEnd();
+    }
+
+    if (ImGui::Button("Add Probe##LightProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->addLightProbeToSelectedGroup();
+    if (ImGui::Button("Auto Add Probes##LightProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->autoAddLightProbesToSelectedGroup();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Places probes inside this group near scene geometry. Scale the group over the area first.");
+    ImGui::TextDisabled("Each child probe has its own influence radius and affected layers.");
+}
+
+static void drawReflectionProbeGroupSection(kGuiManager *gui, kReflectionProbeGroup *group, Manager *mgr)
+{
+    if (!sectionHeader(gui, "Reflection Probe Group", false))
+        return;
+
+    int count = 0;
+    if (group)
+    {
+        for (kObject *child : group->getChildren())
+            if (dynamic_cast<kReflectionProbe *>(child))
+                ++count;
+    }
+
+    if (beginPropTable(gui, "ReflectionProbeGroupTable"))
+    {
+        propLabel(gui, "Probes");
+        ImGui::Text("%d", count);
+        propLabel(gui, "Volume");
+        ImGui::TextWrapped("Scale and move this group's transform to define where probes are placed.");
+        gui->tableEnd();
+    }
+
+    if (ImGui::Button("Add Probe##ReflectionProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->addReflectionProbeToSelectedGroup();
+    if (ImGui::Button("Auto Add Probes##ReflectionProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->autoAddReflectionProbesToSelectedGroup();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Places probes inside this group near scene geometry. Scale the group over the area first.");
+    ImGui::TextDisabled("Each child probe has its own influence radius and affected layers.");
+}
+
+static bool drawProbeLayerMaskCombo(kGuiManager *gui, Manager *mgr, uint32_t &mask,
+                                    const char *id)
+{
+    kString preview = layerMaskPreview(mgr->layerSettings.layers, mask);
+    gui->setNextItemWidth(-FLT_MIN);
+    bool changed = false;
+    if (ImGui::BeginCombo(id, preview.c_str()))
+    {
+        for (size_t i = 0; i < mgr->layerSettings.layers.size() && i < 32; ++i)
+        {
+            bool on = (mask & (1u << i)) != 0u;
+            if (ImGui::Checkbox(mgr->layerSettings.layers[i].c_str(), &on))
+            {
+                if (on)
+                    mask |= (1u << i);
+                else
+                    mask &= ~(1u << i);
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (gui->isItemHovered())
+        gui->setItemTooltip("A mesh is affected when it shares at least one of these layers. "
+                            "This is independent of the probe object's own Layer.");
+    return changed;
+}
+
+static void drawLightProbeSection(kGuiManager *gui, kLightProbe *probe, Manager *mgr)
+{
+    if (!sectionHeader(gui, "Light Probe", false))
+        return;
+    if (beginPropTable(gui, "LightProbeTable"))
+    {
+        propLabel(gui, "Baked");
+        ImGui::TextUnformatted(probe->isBaked() ? "Yes" : "No");
+        propLabel(gui, "Irradiance");
+        if (probe->isBaked())
+        {
+            const kVec3 i = probe->getBakedIrradiance();
+            ImGui::Text("%.3f, %.3f, %.3f", i.x, i.y, i.z);
+        }
+        else
+            ImGui::TextDisabled("Run Generate Lighting to bake.");
+
+        propLabel(gui, "Influence Radius");
+        float radius = probe->getInfluenceRadius();
+        gui->setNextItemWidth(-FLT_MIN);
+        if (ImGui::DragFloat("##LightProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
+        {
+            probe->setInfluenceRadius(radius);
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (gui->isItemHovered())
+            gui->setItemTooltip("Nearby non-lightmapped meshes use this probe. 0 = unlimited range.");
+
+        propLabel(gui, "Affected Layers");
+        uint32_t mask = probe->getAffectLayerMask();
+        if (drawProbeLayerMaskCombo(gui, mgr, mask, "##LightProbeLayers"))
+        {
+            probe->setAffectLayerMask(mask);
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        gui->tableEnd();
+    }
+}
+
+static void drawReflectionProbeSection(kGuiManager *gui, kReflectionProbe *probe, Manager *mgr)
+{
+    if (!sectionHeader(gui, "Reflection Probe", false))
+        return;
+    if (beginPropTable(gui, "ReflectionProbeTable"))
+    {
+        propLabel(gui, "Baked");
+        ImGui::TextUnformatted(probe->isBaked() ? "Yes" : "No");
+        propLabel(gui, "Cubemap");
+        if (probe->isBaked() || !probe->getCubemapBasePath().empty())
+            ImGui::TextWrapped("%s", probe->getCubemapBasePath().c_str());
+        else
+            ImGui::TextDisabled("Run Generate Lighting to bake.");
+
+        propLabel(gui, "Influence Radius");
+        float radius = probe->getInfluenceRadius();
+        gui->setNextItemWidth(-FLT_MIN);
+        if (ImGui::DragFloat("##ReflectionProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
+        {
+            probe->setInfluenceRadius(radius);
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (gui->isItemHovered())
+            gui->setItemTooltip("Meshes whose bounds centre is inside this radius use this reflection cubemap. 0 = unlimited range.");
+
+        propLabel(gui, "Affected Layers");
+        uint32_t mask = probe->getAffectLayerMask();
+        if (drawProbeLayerMaskCombo(gui, mgr, mask, "##ReflectionProbeLayers"))
+        {
+            probe->setAffectLayerMask(mask);
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        gui->tableEnd();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4201,9 +4833,11 @@ static void drawMeshImportSettings(kGuiManager *gui, const PanelProject::Selecte
     if (ImGui::Combo("##Tangents", &tangents, kTangentItems, IM_ARRAYSIZE(kTangentItems)))
         dirty = true;
 
-    propLabel(gui, "Lightmap UVs");
+    propLabel(gui, "Generate Lightmap");
     if (ImGui::Checkbox("##LightmapUV", &generateLightmapUV))
         dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Imports a second UV channel (TEXCOORD_1) for lightmap baking when the source mesh has none. Existing second UVs are preserved.");
 
     propLabel(gui, "Import Animation");
     if (ImGui::Checkbox("##ImportAnim", &importAnimation))
@@ -5654,6 +6288,22 @@ static PrefabDirtySections computePrefabDirtySections(
     return dirty;
 }
 
+/** @brief Finds the template node a live prefab-instance node was derived from. */
+static const nlohmann::json *findTemplateNodeByUuid(const nlohmann::json &node, const kString &templateUuid)
+{
+    if (!node.is_object() || templateUuid.empty())
+        return nullptr;
+    if (node.value("uuid", kString("")) == templateUuid)
+        return &node;
+    if (node.contains("children") && node["children"].is_array())
+    {
+        for (const auto &child : node["children"])
+            if (const nlohmann::json *found = findTemplateNodeByUuid(child, templateUuid))
+                return found;
+    }
+    return nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Main draw
 // ---------------------------------------------------------------------------
@@ -5968,6 +6618,24 @@ void PanelInspector::draw(bool &opened)
                         typeIcon = iconObjMesh;
                         typeLabel = "Decal";
                     }
+                    else if (type == NODE_TYPE_LIGHT_PROBE_GROUP ||
+                             type == NODE_TYPE_REFLECTION_PROBE_GROUP)
+                    {
+                        typeIcon = iconObjMesh;
+                        typeLabel = (type == NODE_TYPE_LIGHT_PROBE_GROUP)
+                                        ? "Light Probe Group"
+                                        : "Reflection Probe Group";
+                    }
+                    else if (type == NODE_TYPE_LIGHT_PROBE)
+                    {
+                        typeIcon = iconObjLight;
+                        typeLabel = "Light Probe";
+                    }
+                    else if (type == NODE_TYPE_REFLECTION_PROBE)
+                    {
+                        typeIcon = iconObjLight;
+                        typeLabel = "Reflection Probe";
+                    }
                 }
 
                 // Terrain tiles are authored directly in the Inspector: while a
@@ -6151,13 +6819,15 @@ void PanelInspector::draw(bool &opened)
 
                 drawTransformSection(gui, obj, manager);
 
-                // Determine which sections of this prefab instance differ from
-                // the source template, so only actually-modified property labels
-                // turn yellow/orange (not every label on a dirty prefab).
+                // Determine which sections of this prefab node differ from the
+                // source template, so only actually-modified property labels
+                // turn yellow/orange (not every label on a dirty prefab). Works
+                // for the instance root and for any child selected in the scene.
+                kObject *prefabInstanceRoot = manager->findPrefabInstanceRoot(obj);
                 PrefabDirtySections dirtySections;
-                if (isPrefabRoot)
+                if (prefabInstanceRoot != nullptr)
                 {
-                    kString prefabUuid = obj->getPrefabRef();
+                    kString prefabUuid = prefabInstanceRoot->getPrefabRef();
                     nlohmann::json templateRoot;
                     auto it = manager->prefabTemplateCache.find(prefabUuid);
                     if (it != manager->prefabTemplateCache.end())
@@ -6167,15 +6837,24 @@ void PanelInspector::draw(bool &opened)
                     else
                     {
                         // Fallback: load the template on the fly (populates cache too).
-                        manager->isPrefabDirty(obj);
+                        manager->isPrefabDirty(prefabInstanceRoot);
                         auto it2 = manager->prefabTemplateCache.find(prefabUuid);
                         if (it2 != manager->prefabTemplateCache.end())
                             templateRoot = it2->second;
                     }
                     if (!templateRoot.is_null())
                     {
-                        nlohmann::json instanceJson = obj->serialize();
-                        dirtySections = computePrefabDirtySections(templateRoot, instanceJson);
+                        if (prefabInstanceRoot == obj)
+                        {
+                            dirtySections = computePrefabDirtySections(templateRoot, obj->serialize());
+                        }
+                        else
+                        {
+                            const nlohmann::json *tplNode =
+                                findTemplateNodeByUuid(templateRoot, obj->getTemplateUuid());
+                            if (tplNode != nullptr)
+                                dirtySections = computePrefabDirtySections(*tplNode, obj->serialize());
+                        }
                     }
                 }
 
@@ -6189,6 +6868,14 @@ void PanelInspector::draw(bool &opened)
                     drawAudioSection(gui, obj, manager, dirtySections.audio, iconFileAudio);
                 else if (type == NODE_TYPE_DECAL)
                     drawDecalSection(gui, static_cast<kDecal *>(obj), manager);
+                else if (type == NODE_TYPE_LIGHT_PROBE_GROUP)
+                    drawLightProbeGroupSection(gui, static_cast<kLightProbeGroup *>(obj), manager);
+                else if (type == NODE_TYPE_REFLECTION_PROBE_GROUP)
+                    drawReflectionProbeGroupSection(gui, static_cast<kReflectionProbeGroup *>(obj), manager);
+                else if (type == NODE_TYPE_LIGHT_PROBE)
+                    drawLightProbeSection(gui, static_cast<kLightProbe *>(obj), manager);
+                else if (type == NODE_TYPE_REFLECTION_PROBE)
+                    drawReflectionProbeSection(gui, static_cast<kReflectionProbe *>(obj), manager);
 
                 // Empty objects expose the editor gizmo (shape + offset
                 // transform) as an authoring aid.
@@ -6202,12 +6889,13 @@ void PanelInspector::draw(bool &opened)
                 drawScriptsSection(gui, obj, manager, dirtySections.scripts);
 
                 // --- Prefab Apply/Revert buttons ----------------------------
-                // When a prefab instance has non-transform modifications, show
-                // "Apply" (overwrite the prefab source) and "Revert" (discard
-                // changes and reload from the prefab) at the bottom.
-                if (isPrefabRoot)
+                // Shown for any node of a prefab instance (the root or a child
+                // edited in the scene): "Apply" writes the instance's changes
+                // back to the .prefab asset and reloads every instance, while
+                // "Revert" discards them and reloads from the prefab.
+                if (prefabInstanceRoot != nullptr)
                 {
-                    bool dirty = manager->isPrefabDirty(obj);
+                    bool dirty = manager->isPrefabDirty(prefabInstanceRoot);
                     if (dirty)
                     {
                         gui->spacing();
@@ -6222,10 +6910,12 @@ void PanelInspector::draw(bool &opened)
                             gui->pushStyleColor(ImGuiCol_ButtonHovered, kVec4(0.26f, 0.59f, 0.98f, 0.85f));
                             if (ImGui::Button("Apply##Prefab", ImVec2(btnW, 0)))
                             {
-                                // Save instance changes (excluding transform) to prefab source,
-                                // then refresh all instances so they pick up the changes.
-                                kString prefabRef = obj->getPrefabRef(); // capture before potential deletion
-                                manager->applyPrefabInstance(obj);
+                                // Save instance changes to the prefab source, then refresh
+                                // all instances so they pick up the changes. The selected
+                                // child keeps its selection across the refresh.
+                                kObject *rootToApply = prefabInstanceRoot;
+                                kString prefabRef = rootToApply->getPrefabRef();
+                                manager->applyPrefabInstance(rootToApply);
                                 manager->clearPrefabTemplateCache();
                                 manager->refreshAllPrefabInstances(prefabRef);
                                 if (manager->panelHierarchy)
@@ -6242,7 +6932,7 @@ void PanelInspector::draw(bool &opened)
                             gui->pushStyleColor(ImGuiCol_ButtonHovered, kVec4(0.69f, 0.19f, 0.19f, 1.00f));
                             if (ImGui::Button("Revert##Prefab", ImVec2(btnW, 0)))
                             {
-                                manager->revertPrefabInstance(obj);
+                                manager->revertPrefabInstance(prefabInstanceRoot);
                                 manager->clearPrefabTemplateCache();
                                 if (manager->panelHierarchy)
                                     manager->panelHierarchy->refreshList();

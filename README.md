@@ -55,6 +55,8 @@ Available tools:
 | `kemena_list_scene_objects` | List every object in the active scene (UUID, name, type, parent, active). |
 | `kemena_get_object` | Return an object's transform, hierarchy, tags and attached scripts. |
 | `kemena_create_object` | Create an empty/mesh primitive/light/camera/audio object. |
+| `kemena_instantiate_prefab` | Spawn a `.prefab` asset into the scene. |
+| `kemena_create_terrain` | Create the scene's terrain tile (256 units, 513 resolution). |
 | `kemena_delete_object` | Delete an object (and its children). |
 | `kemena_duplicate_object` | Duplicate an object and select the duplicate. |
 | `kemena_rename_object` | Rename an object. |
@@ -67,6 +69,17 @@ Available tools:
 | `kemena_undo` / `kemena_redo` | Undo or redo the last editor action. |
 | `kemena_save_scene` | Save the active world/scene to disk. |
 | `kemena_list_assets` | List project assets, optionally filtered by type. |
+| `kemena_get_publish_settings` | Return the per-platform publish settings. |
+| `kemena_publish_game` | Publish the game (windows/android/macos/linux) into a directory: writes `<game>.pak` and the platform output. |
+| `kemena_apply_prefab` | Apply a prefab instance's pending edits (root or child) back to the `.prefab` asset and refresh all instances. |
+| `kemena_revert_prefab` | Discard a prefab instance's pending edits and reload it from the `.prefab`. |
+| `kemena_cinematic_get` | Current cinematic document, preview state and runtime playback status. |
+| `kemena_cinematic_open` / `kemena_cinematic_new` / `kemena_cinematic_save` | Open, create or save a `.cinematic` document. |
+| `kemena_cinematic_set` | Set cinematic duration/fps, camera, transition (cut/fade/blend/fade_blend) and end behavior (pause/return). |
+| `kemena_cinematic_add_keyframe` / `kemena_cinematic_remove_keyframe` / `kemena_cinematic_remove_track` | Edit position/rotation/scale/lookat tracks. |
+| `kemena_cinematic_add_event` / `kemena_cinematic_remove_event` | Add/remove script-call events (function lookup on target, parents and children). |
+| `kemena_cinematic_play` / `kemena_cinematic_control` | Play a cinematic in the Game view; pause/resume/stop/seek/speed/end mode/status. |
+| `kemena_cinematic_preview` | Drive the isolated Cinematic editor preview (enable/disable/play/pause/stop/seek/status). |
 
 ### AngelScript
 

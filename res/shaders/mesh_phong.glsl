@@ -22,6 +22,9 @@ layout(location = 4) in vec3  vertexTangent;
 layout(location = 5) in vec3  vertexBitangent;
 layout(location = 6) in ivec4 boneIDs;
 layout(location = 7) in vec4  weights;
+// Second UV set (TEXCOORD_1) for baked lightmaps. Location 12 is free in the
+// main lit shaders (8..11 are used by hardware instancing).
+layout(location = 12) in vec2 vertexLightmapUV;
 // Per-instance model matrix at location 8 (..11). GL only guarantees 16 attribute
 // slots (0..15), so location 16 was invalid on some drivers and hid every
 // instanced mesh. See mesh_pbr.glsl.
@@ -30,6 +33,7 @@ layout(location = 8) in mat4 instanceModelMatrix;
 out vec3 v_worldPos;
 out vec3 v_color;
 out vec2 v_texCoord;
+out vec2 v_lightmapUV;
 out vec4 v_lightSpacePos;
 out vec3 v_T;
 out vec3 v_B;
@@ -84,6 +88,7 @@ void main()
     v_worldPos      = worldPos;
     v_color         = vertexColor;
     v_texCoord      = vertexTexCoord;
+    v_lightmapUV    = vertexLightmapUV;
     v_lightSpacePos = lightSpaceMatrix * vec4(worldPos, 1.0);
     v_T             = nm3 * useTan;
     v_B             = nm3 * useBitan;
@@ -163,6 +168,14 @@ uniform bool      has_specularMap;
 uniform bool      has_glossinessMap;
 uniform bool      has_emissiveMap;
 
+// Baked lightmap binding (second UV channel or fallback primary UVs).
+uniform bool        hasLightmap;
+uniform sampler2D   lightmap;
+uniform float       lightmapScale;
+uniform vec2        lightmapUVScale;
+uniform vec2        lightmapUVOffset;
+uniform bool        lightmapUsePrimaryUV;
+
 uniform vec3        sceneAmbient;
 uniform samplerCube skyboxMap;
 uniform bool        skyboxAmbientEnabled;
@@ -196,6 +209,7 @@ uniform float shadowSoftness;     // PCF tap spacing in texels (default 1.0)
 in vec3 v_worldPos;
 in vec3 v_color;
 in vec2 v_texCoord;
+in vec2 v_lightmapUV;
 in vec4 v_lightSpacePos;
 in vec3 v_T;
 in vec3 v_B;
@@ -203,12 +217,16 @@ in vec3 v_N;
 
 out vec4 fragColor;
 
-// World-space size of one shadow-map texel in a cascade. The light matrices are
-// ortho projections whose [0][0] == 1/radius, so this needs no extra uniform.
+// World-space size of one shadow-map texel in a cascade. Box-fitted cascades
+// can have different X/Y scales; use the larger footprint for normal offset.
 float csmTexelWorld(int cascade)
 {
-    float m00 = abs(lightSpaceMatrices[cascade][0][0]);
-    return (m00 > 0.0) ? 2.0 / (m00 * max(shadowResolution, 1.0)) : 0.0;
+    float res = max(shadowResolution, 1.0);
+    float mx = abs(lightSpaceMatrices[cascade][0][0]);
+    float my = abs(lightSpaceMatrices[cascade][1][1]);
+    float tx = (mx > 0.0) ? 2.0 / (mx * res) : 0.0;
+    float ty = (my > 0.0) ? 2.0 / (my * res) : 0.0;
+    return max(tx, ty);
 }
 
 // Constant + slope-scaled receiver bias. tan(acos(N·L)) grows without bound at
@@ -348,6 +366,8 @@ vec3 envBRDFApprox(vec3 specularColor, float roughness, float NoV)
 void main()
 {
     vec2 uv = v_texCoord * material.tiling;
+    vec2 lmUV = (lightmapUsePrimaryUV ? v_texCoord : v_lightmapUV) *
+                lightmapUVScale + lightmapUVOffset;
 
     vec4 diffuseTex  = has_albedoMap   ? texture(albedoMap,   uv) : vec4(1.0);
     vec4 normalTex   = has_normalMap   ? texture(normalMap,   uv) : vec4(0.5, 0.5, 1.0, 1.0);
@@ -416,6 +436,8 @@ void main()
                    * skyboxAmbientStrength;
     }
 
+    if (!hasLightmap)
+    {
     for (int i = 0; i < sunLightNum; i++)
     {
         vec3 contrib = calcSunLight(sunLights[i], norm, vdir, specularTex.xyz, shininess);
@@ -425,6 +447,14 @@ void main()
     }
     for (int i = 0; i < pointLightNum; i++) result += calcPointLight(pointLights[i], norm, v_worldPos, vdir, specularTex.xyz, shininess);
     for (int i = 0; i < spotLightNum;  i++) result += calcSpotLight (spotLights[i],  norm, v_worldPos, vdir, specularTex.xyz, shininess);
+    }
+
+    // Lightmaps store incident radiance * N.L / PI. The Phong shading model
+    // below is not PI-normalised, so scale up and tint with material.diffuse;
+    // the final multiply by diffuseTex happens on the last line.
+    if (hasLightmap)
+        result += texture(lightmap, lmUV).rgb * lightmapScale *
+                  material.diffuse * 3.14159265;
 
     fragColor = vec4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex + emissiveTex + vec4(iblSpec, 0.0);
 }

@@ -282,11 +282,16 @@ float csmSplit(int i)
     return cascadeSplits.w;
 }
 
-// World-space size of one shadow-map texel for a cascade (ortho [0][0] == 1/radius).
+// World-space size of one shadow-map texel for a cascade. Box-fitted cascades
+// can have different X/Y scales; use the larger footprint for offset/softness.
 float csmTexelWorld(int layer)
 {
-    float m = abs(lightSpaceMatrices[layer][0][0]);
-    return (m > 0.0) ? 2.0 / (m * max(shadowResolution, 1.0)) : 0.0;
+    float res = max(shadowResolution, 1.0);
+    float mx = abs(lightSpaceMatrices[layer][0][0]);
+    float my = abs(lightSpaceMatrices[layer][1][1]);
+    float tx = (mx > 0.0) ? 2.0 / (mx * res) : 0.0;
+    float ty = (my > 0.0) ? 2.0 / (my * res) : 0.0;
+    return max(tx, ty);
 }
 
 // Constant + slope-scaled receiver bias (clamped tan(acos(N·L))).

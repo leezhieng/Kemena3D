@@ -91,6 +91,7 @@ class PanelMcp
 
         bool lastProjectOpened = false;        ///< Tracks project open/close to reload settings.
         bool projectStateKnown = false;        ///< False until the first update() ran.
+        bool autoStartChecked = false;         ///< True once the KEMENA_MCP_AUTOSTART hook ran.
         McpServerState lastServerState = McpServerState::Stopped; ///< Detects state changes for console logging.
 
         bool autoScrollLog = true;             ///< Follow the newest activity line.

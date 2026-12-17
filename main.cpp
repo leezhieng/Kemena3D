@@ -18,9 +18,11 @@
 #include "panel_particle.h"
 #include "panel_gui.h"
 #include "panel_mcp.h"
+#include "panel_lighting.h"
 #include "splash_screen.h"
 #include "crashhandler.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #include "imgui_internal.h" // <-- required for ImGuiSettingsHandler
@@ -98,6 +100,13 @@ int main()
 	rendererGame->setEnableShadow(true);
 	rendererGame->setClearColor(kVec4(0.0f, 0.0f, 0.0f, 1.0f));
 
+	// The Particle Editor's embedded preview window gets its own shared-context
+	// renderer so its FBO is independent of the Game/World views.
+	kRenderer *rendererParticle = createRendererSharedContext(window, rendererWorld->getDriver());
+	rendererParticle->setEnableScreenBuffer(true);
+	rendererParticle->setEnableShadow(true);
+	rendererParticle->setClearColor(kVec4(0.2f, 0.2f, 0.2f, 1.0f)); // Same background as the prefab preview window.
+
 	// Use rendererWorld as the primary renderer (drives the GUI manager and main loop).
 	kRenderer *renderer = rendererWorld;
 
@@ -132,6 +141,9 @@ int main()
 	// the isolated prefab viewport rendering.
 	manager->prefabRenderer = rendererPrefab;
 
+	// Assign the Particle Editor's dedicated preview renderer.
+	manager->particleRenderer = rendererParticle;
+
 	// Assign the game panel's dedicated renderer so the main loop can render
 	// the game viewport (through the game camera) independently of the World
 	// panel, which uses the editor camera on rendererWorld.
@@ -164,6 +176,8 @@ int main()
 	manager->panelGui = panelGui;
 	PanelPrefab *panelPrefab = new PanelPrefab(gui, manager);
 	PanelMcp *panelMcp = new PanelMcp(gui, manager);
+	PanelLighting *panelLighting = new PanelLighting(gui, manager);
+	manager->panelLighting = panelLighting;
 
 	// Route file double-clicks from the project panel to the editor panel that
 	// owns that file type: show the panel if it is hidden and record it in
@@ -334,6 +348,16 @@ int main()
 
 	// Splash screen (shown at startup until a project is chosen or dismissed)
 	SplashScreen *splashScreen = new SplashScreen(gui, assetManager, manager);
+
+	// Opt-in automation hook used by the editor's MCP test harness: when
+	// KEMENA_OPEN_PROJECT names a project folder, open it before the first
+	// frame and dismiss the splash so tests reach a loaded scene without
+	// clicking. Ignored when the variable is unset.
+	if (const char *autoProject = std::getenv("KEMENA_OPEN_PROJECT"))
+	{
+		if (autoProject[0] != '\0' && manager->openProjectFromPath(autoProject))
+			splashScreen->hide();
+	}
 
 	// Game loop
 	kSystemEvent event;
@@ -1048,9 +1072,37 @@ int main()
 			}
 		}
 
+		// Preview modes must switch the rendered world every frame: the main
+		// scene pointer does not change when entering/leaving a preview, so the
+		// scene-sync block above only swaps once. Without this the particle /
+		// animator preview would keep showing the game world.
+		if (isPreviewMode && manager->previewWorld)
+		{
+			world = manager->previewWorld;
+			scene = manager->getActiveScene();
+			if (manager->previewCamera)
+				cameraEditor = manager->previewCamera;
+			if (scene)
+				renderer->setEnableShadow(scene->getShadowsEnabled());
+		}
+		else if (!isPreviewMode && manager->activeMode != Manager::EditorMode::PrefabPreview)
+		{
+			world = manager->getWorld();
+			scene = manager->getScene();
+			cameraEditor = manager->editorCamera;
+		}
+
+		// Live particle-editor preview (Particle Preview mode only).
+		if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+			manager->updateParticlePreview(deltaTime);
+
 		// The World panel always renders the main scene from the editor camera.
 		// The prefab editor (below) uses its OWN renderer, so opening it never
 		// disturbs this view.
+		// The World panel's Gizmo toggle is the master switch for editor-only
+		// node gizmos (light/camera/audio/decal icons, probe shapes and probe
+		// influence radii). The Game panel suppresses these on its own renderer.
+		renderer->setEditorGizmosEnabled(manager->showEditorGizmo);
 		world->setMainCamera(cameraEditor);
 
 		int viewportW = panelWorld->width;
@@ -1077,6 +1129,7 @@ int main()
 				// Dispatch FixedUpdate() then Update()/LateUpdate() to scripts.
 				world->fixedUpdateScripts(gameDt);
 				world->updateScripts(gameDt);
+				world->updateParticles(gameDt);
 			}
 
 			// Advance .animator controllers (no-op when stopped; frozen
@@ -1112,12 +1165,20 @@ int main()
 		{
 			renderer->render(world, scene, 0, 0, viewportW * 2, viewportH * 2, gameDt, false);
 
-			// Editor scene (grid) only in GameWorld mode.
+			// Editor scene (grid) only in GameWorld mode; preview modes render
+			// their own preview grid scene instead.
 			if (!isPreviewMode)
 			{
 				kRenderMode savedMode = renderer->getRenderMode();
 				renderer->setRenderMode(kRenderMode::RENDER_MODE_FULL);
 				renderer->render(world, sceneEditor, 0, 0, viewportW * 2, viewportH * 2, deltaTime, false);
+				renderer->setRenderMode(savedMode);
+			}
+			else if (manager->previewWorld && manager->previewGridScene)
+			{
+				kRenderMode savedMode = renderer->getRenderMode();
+				renderer->setRenderMode(kRenderMode::RENDER_MODE_FULL);
+				renderer->render(world, manager->previewGridScene, 0, 0, viewportW * 2, viewportH * 2, deltaTime, false);
 				renderer->setRenderMode(savedMode);
 			}
 
@@ -1142,12 +1203,14 @@ int main()
 				}
 
 				// Debug shapes for selected lights and cameras
-				if (manager->projectOpened && !manager->selectedObjects.empty())
+				if (manager->projectOpened && manager->showEditorGizmo &&
+					!manager->selectedObjects.empty())
 					renderer->renderDebugShapes(world, scene, manager->selectedObjects);
 
 				// Decal projection volume (cyan) for selected decals, so the
 				// direction / distance / size are visible while authoring.
-				if (manager->projectOpened && !manager->selectedObjects.empty())
+				if (manager->projectOpened && manager->showEditorGizmo &&
+					!manager->selectedObjects.empty())
 				{
 					std::vector<kVec3> decalLines;
 					for (const kString &uuid : manager->selectedObjects)
@@ -1170,7 +1233,8 @@ int main()
 			}
 
 			// Nav-mesh wireframe (blue) for a selected, baked navigation object.
-			if (manager->projectOpened && manager->selectedObject &&
+			if (manager->projectOpened && manager->showEditorGizmo &&
+				manager->selectedObject &&
 				manager->selectedObject->getHasNavMeshDesc())
 			{
 				kNavMesh *nav = manager->getBakedNavMesh(manager->selectedObject);
@@ -1184,7 +1248,8 @@ int main()
 
 			// Terrain collider wireframe (orange) for the selected tile, when the
 			// Terrain panel's "Show collider" option is enabled.
-			if (manager->projectOpened && manager->panelTerrain &&
+			if (manager->projectOpened && manager->showEditorGizmo &&
+				manager->panelTerrain &&
 				manager->panelTerrain->showCollider)
 			{
 				kTerrain *colliderTile =
@@ -1199,6 +1264,9 @@ int main()
 													kVec3(1.0f, 0.5f, 0.12f));
 				}
 			}
+
+			// Screen-space post effects are camera-owned and render only in the
+			// Game viewport (PanelGame::renderGame); the editor viewport stays raw.
 
 			// Thumbnail generation (one per frame, main thread only)
 			if (manager->projectOpened)
@@ -1278,6 +1346,41 @@ int main()
 			}
 
 			panelGame->renderGame(panelGame->width, panelGame->height, deltaTime);
+		}
+
+		// --- Particle Editor preview window (dedicated shared-context renderer) ---
+		if (manager->activeMode == Manager::EditorMode::ParticlePreview &&
+			manager->particleRenderer && manager->previewWorld && manager->previewCamera &&
+			panelParticle->previewWidth > 0 && panelParticle->previewHeight > 0)
+		{
+			kDriver *worldDriver = rendererWorld->getDriver();
+			if (worldDriver)
+			{
+				worldDriver->makeCurrent(window);
+				kDriver::setCurrent(worldDriver);
+			}
+			kScene *previewScene = manager->previewWorld->getScenes().empty()
+			                       ? nullptr
+			                       : manager->previewWorld->getScenes()[0];
+			if (previewScene)
+			{
+				const int pw = panelParticle->previewWidth * 2;
+				const int ph = panelParticle->previewHeight * 2;
+				manager->previewWorld->setMainCamera(manager->previewCamera);
+				manager->previewCamera->setAspectRatio((float)pw / (float)ph);
+				manager->particleRenderer->clear();
+				manager->particleRenderer->render(manager->previewWorld, previewScene,
+				                                  0, 0, pw, ph, deltaTime, false);
+				// Ground grid overlay, same shader as the scene editor.
+				if (manager->previewGridScene)
+				{
+					kRenderMode savedMode = manager->particleRenderer->getRenderMode();
+					manager->particleRenderer->setRenderMode(kRenderMode::RENDER_MODE_FULL);
+					manager->particleRenderer->render(manager->previewWorld, manager->previewGridScene,
+					                                  0, 0, pw, ph, deltaTime, false);
+					manager->particleRenderer->setRenderMode(savedMode);
+				}
+			}
 		}
 
 		// std::cout << panelWorld->width << "," << panelWorld->height << std::endl;
@@ -1381,6 +1484,8 @@ int main()
 		panelGui->draw(showPanel.guiEditor);
 		applyPendingFocus("MCP Server", showPanel.mcp);
 		panelMcp->draw(showPanel.mcp);
+		applyPendingFocus("Lighting", showPanel.lighting);
+		panelLighting->draw(showPanel.lighting);
 
 		// Count down the restored-panel focus request now that every panel has
 		// been drawn this frame. Re-asserting it for a few frames survives the
@@ -1481,11 +1586,13 @@ int main()
 	delete panelAnimator;
 	delete panelTerrain;
 	delete panelMcp;        // stops the embedded MCP server thread
+	delete panelLighting;
 	delete splashScreen;
 	delete manager;         // shuts down persistent audio engine
 	gui->destroy();
 	rendererWorld->destroy();
 	rendererPrefab->destroy();
+	rendererParticle->destroy();
 	window->destroy();
 	return 0;
 }

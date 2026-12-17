@@ -22,6 +22,10 @@ layout(location = 4) in vec3  vertexTangent;
 layout(location = 5) in vec3  vertexBitangent;
 layout(location = 6) in ivec4 boneIDs;
 layout(location = 7) in vec4  weights;
+// Second UV set (TEXCOORD_1) for baked lightmaps. Slots 8..11 are the
+// per-instance model matrix and 12..15 are reserved for morph target streams;
+// the main lit shaders do not consume morph streams, so 12 is used here.
+layout(location = 12) in vec2 vertexLightmapUV;
 // Per-instance model matrix. Location 8 (..11) — NOT 16: OpenGL only guarantees
 // 16 attribute slots (0..15), so enabling location 16 fails on drivers that
 // report exactly 16 and every instanced mesh collapses to the generic attribute
@@ -31,6 +35,7 @@ layout(location = 8) in mat4 instanceModelMatrix;
 out vec3 v_worldPos;
 out vec3 v_color;
 out vec2 v_texCoord;
+out vec2 v_lightmapUV;
 out vec4 v_lightSpacePos;
 out vec3 v_T;
 out vec3 v_B;
@@ -85,6 +90,7 @@ void main()
     v_worldPos      = worldPos;
     v_color         = vertexColor;
     v_texCoord      = vertexTexCoord;
+    v_lightmapUV    = vertexLightmapUV;
     v_lightSpacePos = lightSpaceMatrix * vec4(worldPos, 1.0);
     v_T             = nm3 * useT;
     v_B             = nm3 * useB;
@@ -161,6 +167,14 @@ uniform bool      has_metallicRoughnessMap;
 uniform bool      has_aoMap;
 uniform bool      has_emissiveMap;
 
+// Baked lightmap binding (second UV channel or fallback primary UVs).
+uniform bool        hasLightmap;
+uniform sampler2D   lightmap;
+uniform float       lightmapScale;
+uniform vec2        lightmapUVScale;
+uniform vec2        lightmapUVOffset;
+uniform bool        lightmapUsePrimaryUV;
+
 uniform vec3        sceneAmbient;
 uniform samplerCube skyboxMap;
 uniform bool        skyboxAmbientEnabled;
@@ -194,6 +208,7 @@ uniform float shadowSoftness;     // PCF tap spacing in texels (default 1.0)
 in vec3 v_worldPos;
 in vec3 v_color;
 in vec2 v_texCoord;
+in vec2 v_lightmapUV;
 in vec4 v_lightSpacePos;
 in vec3 v_T;
 in vec3 v_B;
@@ -201,12 +216,16 @@ in vec3 v_N;
 
 out vec4 fragColor;
 
-// World-space size of one shadow-map texel in a cascade. The light matrices are
-// ortho projections whose [0][0] == 1/radius, so this needs no extra uniform.
+// World-space size of one shadow-map texel in a cascade. Box-fitted cascades
+// can have different X/Y scales; use the larger footprint for normal offset.
 float csmTexelWorld(int cascade)
 {
-    float m00 = abs(lightSpaceMatrices[cascade][0][0]);
-    return (m00 > 0.0) ? 2.0 / (m00 * max(shadowResolution, 1.0)) : 0.0;
+    float res = max(shadowResolution, 1.0);
+    float mx = abs(lightSpaceMatrices[cascade][0][0]);
+    float my = abs(lightSpaceMatrices[cascade][1][1]);
+    float tx = (mx > 0.0) ? 2.0 / (mx * res) : 0.0;
+    float ty = (my > 0.0) ? 2.0 / (my * res) : 0.0;
+    return max(tx, ty);
 }
 
 // Constant + slope-scaled receiver bias. tan(acos(N·L)) grows without bound at
@@ -354,6 +373,8 @@ vec3 calcPBR(vec3 albedo, float metallic, float roughness, vec3 F0,
 void main()
 {
     vec2 uv = v_texCoord * material.tiling;
+    vec2 lmUV = (lightmapUsePrimaryUV ? v_texCoord : v_lightmapUV) *
+                lightmapUVScale + lightmapUVOffset;
 
     vec4  albedoSample = has_albedoMap ? texture(albedoMap, uv) : vec4(1.0);
     vec3  albedo       = material.diffuse * albedoSample.rgb;
@@ -395,6 +416,8 @@ void main()
     vec3 v  = normalize(viewPos - v_worldPos);
     vec3 result = vec3(0.0);
 
+    if (!hasLightmap)
+    {
     for (int i = 0; i < sunLightNum; i++)
     {
         vec3 l        = normalize(-sunLights[i].direction);
@@ -425,6 +448,7 @@ void main()
                         + spotLights[i].quadratic * dist * dist);
         result += calcPBR(albedo, metallic, roughness, F0, norm, v, l, spotLights[i].diffuse * att);
     }
+    }
 
     float ao      = has_aoMap      ? texture(aoMap,      uv).r : 1.0;
     vec4  emissive = has_emissiveMap ? texture(emissiveMap, uv) : vec4(0.0);
@@ -454,6 +478,9 @@ void main()
                    skyboxAmbientStrength * material.ambient;
     }
 
-    result = ambient * ao + result + emissive.rgb;
+    vec3 bakedLight = vec3(0.0);
+    if (hasLightmap)
+        bakedLight = texture(lightmap, lmUV).rgb * lightmapScale;
+    result = ambient * ao + result + bakedLight * albedo + emissive.rgb;
     fragColor = vec4(result, albedoSample.a);
 }

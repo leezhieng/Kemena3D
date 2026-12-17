@@ -54,6 +54,7 @@ enum class AnimTrackProperty
     Position,
     Rotation,
     Scale,
+    LookAt, ///< Camera look-at target (world position).
     Event   ///< Special track for script-trigger events.
 };
 
@@ -65,6 +66,8 @@ struct AnimEventKeyframe
     float       time     = 0.0f;
     std::string functionName; ///< Name of the script function to call.
     std::string params;       ///< Optional JSON parameter payload.
+    std::string objectUuid;   ///< Target object (empty = every object) whose scripts are searched.
+    std::string objectName;   ///< Display name of the target object.
 };
 
 /**
@@ -95,6 +98,19 @@ struct AnimationDoc
     float       fps      = 30.0f; ///< Timeline frames-per-second display.
     std::vector<AnimTrack> tracks; ///< Per-object per-property tracks.
     std::vector<AnimEventKeyframe> events; ///< Global event keyframes.
+
+    // ---- Cinematic presentation ------------------------------------------
+    std::string cameraUuid;                ///< Camera object to switch to (empty = keep the game camera).
+    std::string cameraName;                ///< Display name of that camera.
+
+    std::string transitionType = "cut";    ///< cut | fade | blend | fade_blend.
+    float       transitionDuration = 1.0f; ///< Start transition length in seconds.
+    std::string transitionEasing = "Linear"; ///< Easing used by the blend part.
+    kVec3       transitionFadeColor = {0.0f, 0.0f, 0.0f};
+
+    std::string endMode = "pause";         ///< pause = hold final frame & camera; return = back to the game camera.
+    float       endFade = 0.0f;            ///< Fade duration when returning to the game camera.
+    kVec3       endFadeColor = {0.0f, 0.0f, 0.0f};
 
     bool dirty = false;
 
@@ -150,6 +166,33 @@ public:
 
     /** @brief Returns the currently open .cinematic file path ("" when unsaved). */
     std::string getFilePath() const { return filePath; }
+
+    /** @brief Currently loaded cinematic document (read-only). */
+    const AnimationDoc &getDocument() const { return doc; }
+
+    /** @brief Currently loaded cinematic document (mutable; caller marks dirty). */
+    AnimationDoc &getDocumentMutable() { return doc; }
+
+    /** @brief Saves the current document to an explicit path (updates filePath). */
+    bool saveTo(const std::string &path);
+
+    /** @brief Marks the current document as modified. */
+    void markDirty() { doc.dirty = true; }
+
+    /** @brief Starts a new empty document (same as the toolbar New button). */
+    void newDocument() { newDoc(); }
+
+    /** @brief Enables/disables the editor's isolated preview mode. */
+    void setPreviewPlaying(bool playing);
+
+    /** @brief Whether the isolated timeline preview is playing. */
+    bool isPreviewPlaying() const { return isPlaying; }
+
+    /** @brief Current timestamp of the timeline preview/cursor (seconds). */
+    float getPreviewTime() const { return currentTime; }
+
+    /** @brief Seeks the isolated preview to @p time (enters edit mode if needed). */
+    void setPreviewTime(float time);
 
     /** @brief Whether the isolated (Edit Cinematic) editing mode is active. */
     bool isCinematicEditing() const { return cinematicEditing; }
@@ -213,11 +256,13 @@ private:
     // at the window root scope.
     bool requestAddObjectTrack  = false;
     bool requestAddEventKeyframe = false;
+    bool requestCinematicSettings = false;
 
     // Track visibility
     bool showPositionTracks = true;
     bool showRotationTracks = true;
     bool showScaleTracks    = true;
+    bool showLookAtTracks   = true;
     bool showEventTracks    = true;
 
     // -----------------------------------------------------------------------

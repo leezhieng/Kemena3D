@@ -102,74 +102,95 @@ static void drawPublishDialog(Manager *manager)
 	ImGui::OpenPopup("Publish Game");
 	ImVec2 center = ImGui::GetMainViewport()->GetCenter();
 	ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(660, 580), ImGuiCond_FirstUseEver);
 
 	if (!ImGui::BeginPopupModal("Publish Game", &manager->showPublishDialog))
 		return;
 
-	static int activeTab = 0;
-	const char *tabNames[] = {"Windows", "macOS", "Linux"};
+	const char *platformNames[] = {"Windows Desktop", "Android", "macOS", "Linux"};
+	int &platform = manager->publishPlatform;
+	if (platform < 0 || platform > 3)
+		platform = 0;
 
-	// ---- Platform tabs -------------------------------------------------
-	if (ImGui::BeginTabBar("PublishTabs"))
+	ImGui::SetNextItemWidth(260.0f);
+	ImGui::Combo("Target Platform", &platform, platformNames, IM_ARRAYSIZE(platformNames));
+	ImGui::Separator();
+
+	Manager::PlatformPublishSettings &plat = ps.platforms[platform];
+
+	ImGui::Checkbox("Publish this platform", &plat.enabled);
+	ImGui::Separator();
+
+	inputStr("Game Name", plat.gameName);
+	inputStr("Window Title", plat.title);
+	ImGui::SetNextItemWidth(160.0f);
+	ImGui::InputInt("Width", &plat.width);
+	ImGui::SameLine();
+	ImGui::SetNextItemWidth(160.0f);
+	ImGui::InputInt("Height", &plat.height);
+	ImGui::Checkbox("Fullscreen", &plat.fullscreen);
+
+	if (platform == 1)
 	{
-		for (int i = 0; i < 3; ++i)
-		{
-			if (!ImGui::BeginTabItem(tabNames[i])) continue;
-			activeTab = i;
-
-			Manager::PlatformPublishSettings &plat = ps.platforms[i];
-
-			ImGui::Checkbox("Build for this platform", &plat.enabled);
-			ImGui::Separator();
-
-			inputStr("Game Name", plat.gameName);
-			inputStr("Window Title", plat.title);
-			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputInt("Width", &plat.width);
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputInt("Height", &plat.height);
-			ImGui::Checkbox("Fullscreen", &plat.fullscreen);
-
-			ImGui::Separator();
-			browseFolder("Output Folder", plat.outputDir);
-
-			inputStr("Template Folder", plat.templateDir);
-			ImGui::SameLine();
-			if (ImGui::SmallButton("...##tpl"))
-			{
-				auto sel = pfd::select_folder("Choose runtime template folder").result();
-				if (!sel.empty()) plat.templateDir = sel;
-			}
-
-			// Windows-specific: icon
-			if (i == 0)
-				browseFile("Icon (.ico)", plat.iconPath, "Icon (*.ico)");
-
-			// Compression
-			ImGui::Separator();
-			const char *compLevels[] = {"None", "Fast", "Default", "Best"};
-			int compIdx = 0;
-			if (plat.compression == "Fast") compIdx = 1;
-			else if (plat.compression == "Default") compIdx = 2;
-			else if (plat.compression == "Best") compIdx = 3;
-			ImGui::SetNextItemWidth(200.0f);
-			if (ImGui::Combo("Compression", &compIdx, compLevels, IM_ARRAYSIZE(compLevels)))
-				plat.compression = compLevels[compIdx];
-
-			ImGui::EndTabItem();
-		}
-		ImGui::EndTabBar();
+		inputStr("Package Name", plat.packageName);
+		inputStr("Version Name", plat.versionName);
+		ImGui::SetNextItemWidth(160.0f);
+		ImGui::InputInt("Version Code", &plat.versionCode);
+		if (plat.versionCode < 1) plat.versionCode = 1;
+		const char *orientations[] = {"Landscape", "Portrait"};
+		int orient = (plat.orientation == "Portrait") ? 1 : 0;
+		ImGui::SetNextItemWidth(160.0f);
+		if (ImGui::Combo("Orientation", &orient, orientations, IM_ARRAYSIZE(orientations)))
+			plat.orientation = (orient == 1) ? "Portrait" : "Landscape";
 	}
+
+	ImGui::Separator();
+	browseFolder("Publish Directory", plat.outputDir);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Where the packaged game is written. Prompted when empty.");
+	inputStr("Template", plat.templateDir);
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Folder##publishTpl"))
+	{
+		auto sel = pfd::select_folder(platform == 1
+			? "Choose Android template folder (APK or Gradle project)"
+			: "Choose runtime template folder").result();
+		if (!sel.empty()) plat.templateDir = sel;
+	}
+	if (platform == 1)
+	{
+		ImGui::SameLine();
+		if (ImGui::SmallButton("APK##publishTplApk"))
+		{
+			auto sel = pfd::open_file("Choose Android template APK", "",
+				{"APK (*.apk)", "*.apk"}).result();
+			if (!sel.empty()) plat.templateDir = sel[0];
+		}
+		ImGui::TextDisabled("  Android runtime template: an .apk or a Gradle project folder.");
+	}
+	else
+	{
+		ImGui::TextDisabled("  Folder with the built Kemena3D-Runtime. Empty = auto-detect.");
+		if (platform == 0)
+			browseFile("Icon (.ico)", plat.iconPath, "Icon (*.ico)");
+	}
+
+	ImGui::Separator();
+	const char *compLevels[] = {"None", "Fast", "Default", "Best"};
+	int compIdx = 0;
+	if (plat.compression == "Fast") compIdx = 1;
+	else if (plat.compression == "Default") compIdx = 2;
+	else if (plat.compression == "Best") compIdx = 3;
+	ImGui::SetNextItemWidth(200.0f);
+	if (ImGui::Combo("Compression", &compIdx, compLevels, IM_ARRAYSIZE(compLevels)))
+		plat.compression = compLevels[compIdx];
 
 	ImGui::Separator();
 
 	// ---- World selection -----------------------------------------------
 	ImGui::TextUnformatted("Worlds to include:");
-	ImGui::BeginChild("WorldList", ImVec2(0, 120), true);
+	ImGui::BeginChild("WorldList", ImVec2(0, 110), true);
 
-	// Gather all .world files in the project Assets directory
 	std::vector<fs::path> worldFiles;
 	if (manager->projectOpened)
 	{
@@ -208,7 +229,6 @@ static void drawPublishDialog(Manager *manager)
 
 	ImGui::EndChild();
 
-	// ---- Default level -------------------------------------------------
 	ImGui::Spacing();
 	ImGui::SetNextItemWidth(400.0f);
 	if (ImGui::BeginCombo("Default Level", ps.defaultLevel.empty() ? "(none)" : ps.defaultLevel.c_str()))
@@ -230,42 +250,47 @@ static void drawPublishDialog(Manager *manager)
 	// ---- Action buttons ------------------------------------------------
 	if (ImGui::Button("Publish", ImVec2(120, 0)))
 	{
-		// Publish for the currently active tab
-		if (manager->publishGame(activeTab))
+		if (plat.gameName.empty())
+			plat.gameName = manager->projectName.empty() ? "Game" : manager->projectName;
+		if (plat.title.empty())
+			plat.title = plat.gameName;
+		if (plat.outputDir.empty())
 		{
+			auto sel = pfd::select_folder("Choose publish directory").result();
+			if (!sel.empty())
+				plat.outputDir = sel;
+		}
+		if (!plat.outputDir.empty())
+		{
+			manager->publishGame(platform);
 			manager->savePublishSettings();
-			ImGui::CloseCurrentPopup();
-			manager->showPublishDialog = false;
 		}
 	}
 	ImGui::SameLine();
 	if (ImGui::Button("Publish All", ImVec2(120, 0)))
 	{
-		bool any = false;
-		for (int i = 0; i < 3; ++i)
+		for (int i = 0; i < 4; ++i)
 		{
 			if (ps.platforms[i].enabled)
-			{
-				if (manager->publishGame(i)) any = true;
-			}
+				manager->publishGame(i);
 		}
-		if (any)
-		{
-			manager->savePublishSettings();
-			ImGui::CloseCurrentPopup();
-			manager->showPublishDialog = false;
-		}
+		manager->savePublishSettings();
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Cancel", ImVec2(120, 0)))
+	if (ImGui::Button("Close", ImVec2(120, 0)))
 	{
 		ImGui::CloseCurrentPopup();
 		manager->showPublishDialog = false;
 	}
 
+	if (!manager->lastPublishMessage.empty())
+	{
+		ImGui::Separator();
+		ImGui::TextWrapped("%s", manager->lastPublishMessage.c_str());
+	}
+
 	ImGui::EndPopup();
 }
-
 // ---------------------------------------------------------------------------
 // Project Settings Dialog
 // ---------------------------------------------------------------------------
@@ -505,7 +530,7 @@ static void drawProjectSettingsDialog(Manager *manager)
 		{
 			inputStr("Default Game Name", ps.platforms[0].gameName);
 			// Sync to other platforms
-			for (int i = 1; i < 3; ++i)
+			for (int i = 1; i < 4; ++i)
 				ps.platforms[i].gameName = ps.platforms[0].gameName;
 
 			ImGui::Separator();
@@ -873,6 +898,8 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 			gui->separator();
 			if (gui->menuItem("Generate Lighting", "", false, manager->projectOpened))
 			{
+				manager->generateLighting();
+				showPanel.lighting = true;
 			}
 
 			gui->menuEnd();
@@ -923,6 +950,20 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 					manager->createLight(LIGHT_TYPE_POINT);
 				if (gui->menuItem("Spot", "", false, manager->projectOpened))
 					manager->createLight(LIGHT_TYPE_SPOT);
+				gui->menuEnd();
+			}
+
+			if (gui->menu("Lighting"))
+			{
+				if (gui->menuItem("Light Probe Group", "", false, manager->projectOpened))
+					manager->createLightProbeGroup();
+				if (gui->menuItem("Reflection Probe Group", "", false, manager->projectOpened))
+					manager->createReflectionProbeGroup();
+				gui->separator();
+				if (gui->menuItem("Light Probe", "", false, manager->projectOpened))
+					manager->createLightProbe();
+				if (gui->menuItem("Reflection Probe", "", false, manager->projectOpened))
+					manager->createReflectionProbe();
 				gui->menuEnd();
 			}
 
@@ -990,6 +1031,8 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 					showPanel.guiEditor = !showPanel.guiEditor;
 				if (gui->menuItem("MCP Server", "", showPanel.mcp))
 					showPanel.mcp = !showPanel.mcp;
+				if (gui->menuItem("Lighting", "", showPanel.lighting))
+					showPanel.lighting = !showPanel.lighting;
 				ImGui::EndMenu();
 			}
 
@@ -1262,6 +1305,8 @@ static void applyPanelStateLine(const char *line)
 		showPanel.guiEditor = (tmp != 0);
 	else if (sscanf_s(line, "McpOpened=%d", &tmp) == 1)
 		showPanel.mcp = (tmp != 0);
+	else if (sscanf_s(line, "LightingOpened=%d", &tmp) == 1)
+		showPanel.lighting = (tmp != 0);
 }
 
 void MainMenu::readLine(ImGuiContext *, ImGuiSettingsHandler *, void *, const char *line)
@@ -1286,6 +1331,7 @@ void MainMenu::writeAll(ImGuiContext *, ImGuiSettingsHandler *, ImGuiTextBuffer 
 	out_buf->appendf("AnimationEditorOpened=%d\n", showPanel.animationEditor ? 1 : 0);
 	out_buf->appendf("PanelGuiEditorOpened=%d\n", showPanel.guiEditor ? 1 : 0);
 	out_buf->appendf("McpOpened=%d\n", showPanel.mcp ? 1 : 0);
+	out_buf->appendf("LightingOpened=%d\n", showPanel.lighting ? 1 : 0);
 	out_buf->append("\n");
 }
 
@@ -1310,6 +1356,7 @@ void MainMenu::savePanelStateToFile(const kString &path)
 	f << "AnimationEditorOpened=" << (showPanel.animationEditor ? 1 : 0) << "\n";
 	f << "PanelGuiEditorOpened=" << (showPanel.guiEditor ? 1 : 0) << "\n";
 	f << "McpOpened=" << (showPanel.mcp ? 1 : 0) << "\n";
+	f << "LightingOpened=" << (showPanel.lighting ? 1 : 0) << "\n";
 	f << "\n";
 }
 

@@ -33,6 +33,7 @@ SHADER_TERRAIN_PBR RCDATA "res/shaders/TerrainPBR.glsl"
 SHADER_OFFSCREEN_PREVIEW RCDATA "res/shaders/offscreen_preview.glsl"
 SHADER_OFFSCREEN_SHADOW  RCDATA "res/shaders/offscreen_shadow.glsl"
 SHADER_OFFSCREEN_WHITE   RCDATA "res/shaders/offscreen_white.glsl"
+SHADER_SCREEN_SPACE      RCDATA "res/shaders/screen_space.glsl"
 
 // Shaders (HLSL / DXBC) — used by the DirectX 11 backend.
 //

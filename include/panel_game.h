@@ -144,6 +144,9 @@ private:
     uint32_t iconPause = 0;  ///< Pause icon texture handle.
     uint32_t iconStop = 0;   ///< Stop icon texture handle.
 
+    // TAA sub-pixel jitter state (Halton sequence cycles every 16 frames).
+    uint32_t taaJitterFrame = 0;
+
     // Live FPS readout, sampled only while the game is Playing.
     float fpsElapsed = 0.0f; ///< Seconds accumulated in the current FPS sample window.
     int   fpsFrames = 0;     ///< Frames counted in the current FPS sample window.
@@ -157,6 +160,8 @@ private:
      * @return The game camera, or nullptr if none is available (black screen).
      */
     kCamera* findGameCamera() const;
+    /** @brief The game camera without the cinematic-player override. */
+    kCamera* findBaseGameCamera() const;
 
     /**
      * @brief Resolve the scene a game camera should render.

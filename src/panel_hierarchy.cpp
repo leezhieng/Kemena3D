@@ -115,17 +115,15 @@ void PanelHierarchy::drawNode(Node &node, Node &root, int level)
 
 	gui->sameLine();
 
-	// Prefab descendants render greyed-out and don't accept clicks/drag-drop;
-	// structural changes inside a prefab go through the prefab editor.
-	if (node.isPrefabDescendant)
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-
+	// Dirty prefab instance root: yellow text. Prefab children are editable in
+	// place now (select them and use the Inspector); changes make the instance
+	// root dirty, which is what turns this row yellow.
 	if (isPrefabRoot)
 		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.0f, 1.0f)); // yellow/orange
 
 	bool nodeOpen = gui->treeStartEx(node.uuid, node.name, flags);
 
-	if (node.isPrefabDescendant || isPrefabRoot)
+	if (isPrefabRoot)
 		ImGui::PopStyleColor();
 
 	// In prefab mode the hierarchy is flattened (no World/Scene wrapper),
@@ -252,7 +250,10 @@ void PanelHierarchy::drawNode(Node &node, Node &root, int level)
 	// has finished. Requiring the row to have just been deactivated (released)
 	// while still hovered also prevents a drag-and-drop release over another
 	// row from selecting that drop target.
-	if (gui->isItemHovered() && gui->isItemDeactivated() && !node.isPrefabDescendant)
+	// Prefab children can be selected and edited directly in the scene. Any
+	// change they receive marks the instance root dirty (yellow) and can be
+	// written back to the prefab asset with the Inspector's Apply button.
+	if (gui->isItemHovered() && gui->isItemDeactivated())
 	{
 		// Clicking a scene object in particle/animator preview mode returns to GameWorld.
 		// PrefabPreview is NOT switched here — the hierarchy shows the prefab scene
@@ -651,6 +652,18 @@ void PanelHierarchy::refreshList()
 		case kNodeType::NODE_TYPE_DECAL:
 			outType = "decal";
 			return iconMesh;
+		case kNodeType::NODE_TYPE_LIGHT_PROBE_GROUP:
+			outType = "light_probe_group";
+			return iconEmpty;
+		case kNodeType::NODE_TYPE_LIGHT_PROBE:
+			outType = "light_probe";
+			return iconLight;
+		case kNodeType::NODE_TYPE_REFLECTION_PROBE_GROUP:
+			outType = "reflection_probe_group";
+			return iconEmpty;
+		case kNodeType::NODE_TYPE_REFLECTION_PROBE:
+			outType = "reflection_probe";
+			return iconLight;
 		case kNodeType::NODE_TYPE_AUDIO:
 			if (!obj->getAudioListeners().empty() && obj->getAudioSources().empty())
 			{

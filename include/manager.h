@@ -49,6 +49,7 @@
 #include "panel_animation.h"
 #include "panel_particle.h"
 #include "panel_gui.h"
+#include "lighting_baker.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -138,6 +139,37 @@ struct ObjectInfo
     kObject *object;
 };
 
+// --- Baked lighting cache (mirrors Library/Lighting/cache.json) -------------
+
+struct LightingLightmapCacheEntry
+{
+    kString key;             ///< Stable root-instance + hierarchy-path key.
+    kString file;            ///< Project-relative lightmap PNG path.
+    int     width = 0;
+    int     height = 0;
+    float   scale = 1.0f;
+    kVec2   uvScale = kVec2(1.0f);
+    kVec2   uvOffset = kVec2(0.0f);
+    bool    usePrimaryUV = false;
+    kString meshUuid;
+    kString meshName;
+};
+
+struct LightingLightProbeCacheEntry
+{
+    kString uuid;
+    kString name;
+    kVec3   irradiance = kVec3(0.0f);
+};
+
+struct LightingReflectionProbeCacheEntry
+{
+    kString uuid;
+    kString name;
+    kString fileBase;
+    int     resolution = 0;
+};
+
 // Defined in panel_animator.h. Kept incomplete here so manager.h can be
 // included from panel_animator.h without exposing the mutual-include cycle.
 struct AnimatorGraph;
@@ -206,6 +238,7 @@ class PanelAnimator;
 class PanelAnimation;
 class PanelParticle;
 class PanelGui;
+class PanelLighting;
 
 /**
  * @brief Central editor controller for a Kemena3D project.
@@ -244,6 +277,18 @@ public:
     kWindow *getWindow() { return window; }
     kWorld *getWorld() { return world; }
     kAssetManager *getAssetManager() { return world ? world->getAssetManager() : nullptr; }
+
+    /** @brief Returns the world renderer the editor drives. */
+    kRenderer *getRenderer() const { return renderer; }
+
+    /** @brief Returns the shared screen-space post shader, loading it on first use. */
+    kShader *getScreenPostShader();
+
+    /** @brief Persists the screen-space post settings for the current project. */
+    void saveScreenEffectsSettings(const kRenderer::kScreenPostSettings &settings);
+
+    /** @brief Loads persisted screen-space post settings; false when none exist. */
+    bool loadScreenEffectsSettings(kRenderer::kScreenPostSettings &settings);
     kWorld *getActiveWorld() { return (activeMode == EditorMode::GameWorld) ? world : previewWorld; }
     kScene *getActiveScene() { return (activeMode == EditorMode::GameWorld) ? scene : (previewWorld ? previewWorld->getScenes().empty() ? nullptr : previewWorld->getScenes()[0] : nullptr); }
 
@@ -315,6 +360,35 @@ public:
     void createParticle();
     void createDecal();
 
+    // --- Lighting / probes --------------------------------------------------
+    void createLightProbeGroup();
+    void createReflectionProbeGroup();
+    void createLightProbe();
+    void createReflectionProbe();
+
+    kLightProbeGroup *getSelectedLightProbeGroup();
+    kReflectionProbeGroup *getSelectedReflectionProbeGroup();
+    void addLightProbeToSelectedGroup();
+    void autoAddLightProbesToSelectedGroup();
+    void addReflectionProbeToSelectedGroup();
+    void autoAddReflectionProbesToSelectedGroup();
+
+    /** @brief Bake lightmaps and probes for the current world. */
+    void generateLighting();
+    void clearLightmaps();
+    void clearLightProbes();
+    void clearReflectionProbes();
+
+    /** @brief Load/save the per-project lighting settings file. */
+    void ensureLightingSettingsLoaded();
+    void saveLightingSettings();
+
+    /** @brief Recompute cache-statistics fields from Library/Lighting. */
+    void refreshLightingCacheInfo();
+
+    /** @brief Re-apply baked lightmaps/probes after a world was loaded. */
+    bool applyLightingCacheToScene();
+
     /**
      * @brief Sets the decal's material to a fresh built-in material of the
      *        given shader type ("flat", "pbr" or "phong").
@@ -351,12 +425,17 @@ public:
         std::string templateDir;
         std::string iconPath;
         std::string compression = "Default";
+        // Android
+        std::string packageName = "com.kemena.game";
+        std::string versionName = "1.0.0";
+        int versionCode = 1;
+        std::string orientation = "Landscape";
     };
 
     /** @brief Global publish settings for the project. */
     struct PublishSettings
     {
-        PlatformPublishSettings platforms[3];  ///< 0=Windows, 1=macOS, 2=Linux
+        PlatformPublishSettings platforms[4];  ///< 0=Windows, 1=Android, 2=macOS, 3=Linux
         std::vector<std::string> includeWorlds; ///< World file paths to package
         std::string defaultLevel;               ///< First world to load (relative path)
         std::string templateDir;                ///< Global template dir fallback
@@ -403,6 +482,9 @@ public:
     kInputManager *inputManager = nullptr; ///< Named input manager for Play mode (owned by Manager).
     bool showPublishDialog = false;
     bool showProjectSettings = false;
+    int publishPlatform = 0;              ///< Platform selected in the Publish dialog.
+    std::string lastPublishMessage;       ///< Result of the last publish attempt.
+    bool publishAllowDialogs = true;      ///< False for scripted publishes (no folder pickers).
 
     // Legacy export settings (kept for backward compat)
     struct ExportSettings
@@ -727,6 +809,7 @@ public:
     kScene        *prefabScene        = nullptr;  ///< Scene containing the prefab subtree being edited.
     kCamera       *prefabCamera       = nullptr;  ///< Camera for the prefab editor viewport.
     kRenderer     *prefabRenderer     = nullptr;  ///< Dedicated renderer for the prefab panel (own FBO, own driver).
+    kRenderer     *particleRenderer   = nullptr;  ///< Dedicated renderer for the Particle Editor preview window.
     kAssetManager *prefabAssetManager = nullptr;  ///< Asset manager for the prefab world (loads shaders/textures).
     kObject       *prefabRoot         = nullptr;  ///< Root object of the prefab subtree being edited.
     kScene        *prefabEditorScene  = nullptr;  ///< Editor overlay scene (grid) duplicated for the prefab panel.
@@ -1131,6 +1214,19 @@ public:
     PanelAnimation *panelAnimation = nullptr;
     PanelParticle  *panelParticle  = nullptr;
     PanelGui       *panelGui       = nullptr;
+    PanelLighting  *panelLighting  = nullptr;
+
+    // --- Lighting bake settings / cache ------------------------------------
+    LightingBakeSettings lightingSettings;
+    std::vector<LightingLightmapCacheEntry> lightingLightmapCache;
+    std::vector<LightingLightProbeCacheEntry> lightingLightProbeCache;
+    std::vector<LightingReflectionProbeCacheEntry> lightingReflectionProbeCache;
+    kString lightingLastBake;
+    kString lightingStatus;
+    uint64_t lightingCacheBytes = 0;
+    int lightingLightmapCount = 0;
+    int lightingLightProbeCount = 0;
+    int lightingReflectionProbeCount = 0;
 
     kTerrainManager *terrainManager = nullptr;
     kCamera *editorCamera = nullptr;
@@ -1178,11 +1274,19 @@ public:
     kVec3 previewCamPivot = kVec3(0.0f, 0.0f, 0.0f);  ///< Orbit pivot (AABB centre of previewed asset).
     float previewCamDist  = 5.0f;    ///< Orbit distance, computed via framePreviewCamera().
     bool  previewCamDragging = false; ///< True while the user is dragging to orbit.
+    kScene *previewGridScene = nullptr;       ///< Ground-grid scene rendered on top of the preview world.
+    kObject *previewParticleObject = nullptr; ///< Preview-scene object owning the live emitters.
+    uint64_t previewParticleRevision = 0;     ///< Last synced PanelParticle revision.
+    bool previewParticlesReady = false;        ///< True once preview emitters were registered.
 
     void setEditorMode(EditorMode mode, const kString &assetPath = "", const kString &assetType = "");
     void initPreviewWorld();
     void destroyPreviewWorld();
     void framePreviewCamera();
+    /** @brief Synchronises and advances the live particle preview (Particle Preview mode). */
+    void updateParticlePreview(float deltaTime);
+    /** @brief Restarts the preview particle simulation (emitter clocks, pre-warm, bursts). */
+    void restartParticlePreview();
 
     std::vector<ImportTask> importQueue;
     std::future<void> importFuture;
@@ -1252,7 +1356,7 @@ public:
     /// World viewport overlay toggles (Preview Settings dropdown). Both default
     /// to on; they only affect the editor viewport, never the game.
     bool showEditorGrid = true;   ///< Show the editor grid plane.
-    bool showEditorGizmo = true;  ///< Show the transform (ImGuizmo) manipulator.
+    bool showEditorGizmo = true;  ///< Show the transform gizmo, probe gizmos and debug overlays.
 
     /// Grid overlay mesh created by main(); the World panel toggles its
     /// visibility through showEditorGrid.
@@ -1311,6 +1415,14 @@ private:
     kGuiManager *gui = nullptr;
     kScene *scene = nullptr;
     kString initialWindowTitle;
+
+    // --- Lighting cache persistence ---------------------------------------
+    void loadLightingCache();
+    void saveLightingCache();
+    kString lightingSettingsProject;
+    kString lightingCacheProject;
+    bool lightingSettingsLoaded = false;
+    bool lightingCacheLoaded = false;
 
     kString checkAssetType(const fs::path &p);
     void startBatchImport(const std::vector<ImportTask> &tasks);

@@ -1,7 +1,22 @@
 #include "panel_game.h"
 #include "panel_animation.h"
+#include "kemena/kscriptbindings.h"
 #include <algorithm>
 #include <cstdio>
+
+// Van der Corput / Halton sequence used for TAA sub-pixel jitter.
+static float haltonSequence(int index, int base)
+{
+    float result = 0.0f;
+    float f = 1.0f;
+    while (index > 0)
+    {
+        f /= (float)base;
+        result += f * (float)(index % base);
+        index /= base;
+    }
+    return result;
+}
 
 PanelGame::PanelGame(kGuiManager *setGui, Manager *setManager)
     : gui(setGui), manager(setManager)
@@ -37,6 +52,24 @@ PanelGame::~PanelGame()
 // ---------------------------------------------------------------------------
 
 kCamera *PanelGame::findGameCamera() const
+{
+    kWorld *world = manager->getWorld();
+    if (!world)
+        return nullptr;
+
+    // Cinematic playback can temporarily take over the rendered camera.
+    kCinematicStatus cine;
+    getCinematicStatus(cine);
+    if (cine.cameraActive && !cine.cameraUuid.empty())
+    {
+        for (kCamera *cam : world->getCameras())
+            if (cam && cam->getUuid() == cine.cameraUuid)
+                return cam;
+    }
+    return findBaseGameCamera();
+}
+
+kCamera *PanelGame::findBaseGameCamera() const
 {
     kWorld *world = manager->getWorld();
     if (!world)
@@ -88,6 +121,10 @@ void PanelGame::renderGame(int viewportW, int viewportH, float dt)
     if (!renderer || !world || viewportW <= 0 || viewportH <= 0)
         return;
 
+    // Tell the cinematic player which camera is the game camera so "blend"
+    // start transitions begin from the Game view's current pose.
+    setCinematicGameCamera(findBaseGameCamera());
+
     kCamera *gameCamera = findGameCamera();
     kScene  *gameScene  = resolveGameScene(gameCamera);
     if (!gameCamera || !gameScene)
@@ -121,10 +158,154 @@ void PanelGame::renderGame(int viewportW, int viewportH, float dt)
     const bool savedEditorGizmos = renderer->getEditorGizmosEnabled();
     renderer->setEditorGizmosEnabled(false);
 
+    // Screen-space effects belong to the camera: copy this camera's settings onto
+    // the Game renderer and only enable the post pass when something is ticked.
+    {
+        const kCamera::kScreenEffects fx = gameCamera->getScreenEffects();
+        kRenderer::kScreenPostSettings post;
+        post.hdr = fx.hdr;
+        post.exposure = fx.exposure;
+        post.ssao = fx.ssao;
+        post.ssaoRadius = fx.ssaoRadius;
+        post.ssaoIntensity = fx.ssaoIntensity;
+        post.ssr = fx.ssr;
+        post.ssrMaxDistance = fx.ssrMaxDistance;
+        post.ssrSteps = fx.ssrSteps;
+        post.ssgi = fx.ssgi;
+        post.ssgiRadius = fx.ssgiRadius;
+        post.ssgiIntensity = fx.ssgiIntensity;
+        post.ssaoResolution = fx.ssaoResolution;
+        post.ssaoBlur = fx.ssaoBlur;
+        post.ssgiResolution = fx.ssgiResolution;
+        post.ssgiBlur = fx.ssgiBlur;
+        post.ssgiRays = fx.ssgiRays;
+        post.ssgiSteps = fx.ssgiSteps;
+        post.ssrResolution = fx.ssrResolution;
+        post.ssrBlur = fx.ssrBlur;
+        post.ssrIntensity = fx.ssrIntensity;
+        post.ssrThickness = fx.ssrThickness;
+        post.ssrEdgeFade = fx.ssrEdgeFade;
+        post.contactShadows = fx.contactShadows;
+        post.contactShadowDistance = fx.contactShadowDistance;
+        post.contactShadowIntensity = fx.contactShadowIntensity;
+        post.contactShadowThickness = fx.contactShadowThickness;
+        post.contactShadowSteps = fx.contactShadowSteps;
+        post.bloom = fx.bloom;
+        post.bloomThreshold = fx.bloomThreshold;
+        post.bloomIntensity = fx.bloomIntensity;
+        post.bloomRadius = fx.bloomRadius;
+        post.bloomResolution = fx.bloomResolution;
+        post.lensFlare = fx.lensFlare;
+        post.lensFlareIntensity = fx.lensFlareIntensity;
+        post.lensFlareGhosts = fx.lensFlareGhosts;
+        post.lensFlareSpread = fx.lensFlareSpread;
+        post.lensDirt = fx.lensDirt;
+        post.lensDirtIntensity = fx.lensDirtIntensity;
+        post.lensDirtScale = fx.lensDirtScale;
+        post.waterDrops = fx.waterDrops;
+        post.waterDropIntensity = fx.waterDropIntensity;
+        post.waterDropDensity = fx.waterDropDensity;
+        post.waterDropSpeed = fx.waterDropSpeed;
+        post.waterRain = fx.waterRain;
+        post.depthOfField = fx.depthOfField;
+        post.dofFocusDistance = fx.dofFocusDistance;
+        post.dofFocusRange = fx.dofFocusRange;
+        post.dofIntensity = fx.dofIntensity;
+        post.dofSamples = fx.dofSamples;
+        post.motionBlur = fx.motionBlur;
+        post.motionBlurStrength = fx.motionBlurStrength;
+        post.motionBlurSamples = fx.motionBlurSamples;
+        post.fogScattering = fx.fogScattering;
+        post.fogDensity = fx.fogDensity;
+        post.fogStart = fx.fogStart;
+        post.fogIntensity = fx.fogIntensity;
+        post.fogAnisotropy = fx.fogAnisotropy;
+        post.fogSunStrength = fx.fogSunStrength;
+        post.fogColor = kVec3(fx.fogColorR, fx.fogColorG, fx.fogColorB);
+        post.refraction = fx.refraction;
+        post.refractionStrength = fx.refractionStrength;
+        post.refractionScale = fx.refractionScale;
+        post.refractionSpeed = fx.refractionSpeed;
+        post.subsurface = fx.subsurface;
+        post.sssStrength = fx.sssStrength;
+        post.sssRadius = fx.sssRadius;
+        post.sssSamples = fx.sssSamples;
+        post.sssColor = kVec3(fx.sssColorR, fx.sssColorG, fx.sssColorB);
+        post.vignette = fx.vignette;
+        post.vignetteStrength = fx.vignetteStrength;
+        post.vignetteRadius = fx.vignetteRadius;
+        post.vignetteSoftness = fx.vignetteSoftness;
+        post.fisheye = fx.fisheye;
+        post.fisheyeStrength = fx.fisheyeStrength;
+        post.fxaa = fx.fxaa;
+        post.taa = fx.taa;
+        post.taaBlend = fx.taaBlend;
+        post.chromaticAberration = fx.chromaticAberration;
+        post.chromaticAberrationIntensity = fx.chromaticAberrationIntensity;
+        post.filmGrain = fx.filmGrain;
+        post.filmGrainIntensity = fx.filmGrainIntensity;
+        post.filmGrainSize = fx.filmGrainSize;
+        post.filmGrainSpeed = fx.filmGrainSpeed;
+        post.godRays = fx.godRays;
+        post.godRayIntensity = fx.godRayIntensity;
+        post.godRayThreshold = fx.godRayThreshold;
+        post.godRayDecay = fx.godRayDecay;
+        post.godRaySamples = fx.godRaySamples;
+        post.godRayResolution = fx.godRayResolution;
+        post.autoExposure = fx.autoExposure;
+        post.autoExposureKey = fx.autoExposureKey;
+        post.autoExposureMin = fx.autoExposureMin;
+        post.autoExposureMax = fx.autoExposureMax;
+        post.autoExposureSpeed = fx.autoExposureSpeed;
+        post.toneMap = fx.toneMap;
+        post.toneMapBrightness = fx.toneMapBrightness;
+        post.toneMapContrast = fx.toneMapContrast;
+        post.toneMapSaturation = fx.toneMapSaturation;
+        post.toneMapHue = fx.toneMapHue;
+        post.toneMapGamma = fx.toneMapGamma;
+        post.toneMapBlack = fx.toneMapBlack;
+        post.toneMapWhite = fx.toneMapWhite;
+        post.toneMapColorR = fx.toneMapColorR;
+        post.toneMapColorG = fx.toneMapColorG;
+        post.toneMapColorB = fx.toneMapColorB;
+        renderer->setScreenPostSettings(post);
+
+        // TAA renders the scene with a sub-pixel projection offset each frame.
+        // The offset is removed again after the post pass so other consumers
+        // of the camera projection (picking, future passes) see the clean move.
+        if (post.taa)
+        {
+            ++taaJitterFrame;
+            const int jitterIndex = (int)((taaJitterFrame - 1u) % 16u) + 1;
+            const float jx = haltonSequence(jitterIndex, 2) - 0.5f;
+            const float jy = haltonSequence(jitterIndex, 3) - 0.5f;
+            gameCamera->setProjectionJitter(
+                kVec2(2.0f * jx / (float)viewportW,
+                      2.0f * jy / (float)viewportH));
+        }
+        else
+        {
+            taaJitterFrame = 0;
+            gameCamera->setProjectionJitter(kVec2(0.0f, 0.0f));
+        }
+
+        // The cinematic player's fade overlay also needs the post pass even when
+        // the camera has no screen-space effects enabled.
+        kCinematicStatus cine;
+        getCinematicStatus(cine);
+        renderer->setScreenPostShader(
+            (post.anyEnabled() || cine.fadeAlpha > 0.0001f)
+                ? manager->getScreenPostShader() : nullptr);
+        renderer->setScreenFade(cine.fadeAlpha, cine.fadeColor);
+    }
+
     // render() is called with autoClearSwapWindow=false (as the other panels do),
     // so the screen-buffer FBO must be cleared explicitly before drawing.
     renderer->clear();
     renderer->render(world, gameScene, 0, 0, viewportW, viewportH, dt, false);
+    // Screen-space post effects for the Game view, gated by the camera above.
+    renderer->renderScreenPost();
+    gameCamera->setProjectionJitter(kVec2(0.0f, 0.0f));
 
     renderer->setEditorGizmosEnabled(savedEditorGizmos);
     world->setMainCamera(savedCamera);
@@ -360,6 +541,10 @@ void PanelGame::pressPlay()
             }
         }
 
+        // The cinematic player blends from this camera; script playback starts
+        // before the Game panel renders its first frame, so register it now.
+        setCinematicGameCamera(manager->defaultGameCamera);
+
         // Remember whether the project was already dirty before entering play.
         // Scene edits made while playing are temporary (restored on Stop) and
         // must not leave the project flagged as unsaved.
@@ -374,6 +559,8 @@ void PanelGame::pressPlay()
         // already drive sound playback and animation state.
         manager->startGameAudio();
         manager->startAnimators();
+        // Particle emitters (descriptors live on scene objects).
+        world->startParticles();
         // Compile attached scripts to bytecode and dispatch Awake()/Start().
         manager->startScripts();
         playState = GamePlayState::Playing;
@@ -409,6 +596,9 @@ void PanelGame::pressStop()
         manager->stopScripts();
         // Tear down animator controllers and restore the bind pose.
         manager->stopAnimators();
+        // Stop emitters before the scene snapshot is restored.
+        if (kWorld *w = manager->getWorld())
+            w->stopParticles();
         restoreSnapshot();
 
         // Restore the dirty flag captured before Play. Any scene edits made

@@ -1,9 +1,11 @@
 #include "panel_mcp.h"
+#include "kemena/kscriptbindings.h"
 
 #include "mainmenu.h" // showPanel / pendingFocusWindow globals
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -89,6 +91,10 @@ namespace
         case NODE_TYPE_AUDIO:   return "audio";
         case NODE_TYPE_TERRAIN: return "terrain";
         case NODE_TYPE_DECAL:   return "decal";
+        case NODE_TYPE_LIGHT_PROBE_GROUP:      return "light_probe_group";
+        case NODE_TYPE_LIGHT_PROBE:            return "light_probe";
+        case NODE_TYPE_REFLECTION_PROBE_GROUP: return "reflection_probe_group";
+        case NODE_TYPE_REFLECTION_PROBE:       return "reflection_probe";
         case NODE_TYPE_OBJECT:
         default:                return "object";
         }
@@ -163,6 +169,40 @@ namespace
             scripts.push_back(scriptComponentJson(script));
         info["scripts"] = scripts;
 
+        nlohmann::json particles = nlohmann::json::array();
+        for (const kParticle &particle : object->getParticles())
+            particles.push_back(particle.toJson());
+        info["particles"] = particles;
+
+        if (kLightProbe *lp = dynamic_cast<kLightProbe *>(object))
+        {
+            info["influenceRadius"] = lp->getInfluenceRadius();
+            info["affectLayerMask"] = lp->getAffectLayerMask();
+            info["baked"] = lp->isBaked();
+        }
+        else if (kReflectionProbe *rp = dynamic_cast<kReflectionProbe *>(object))
+        {
+            info["influenceRadius"] = rp->getInfluenceRadius();
+            info["affectLayerMask"] = rp->getAffectLayerMask();
+            info["baked"] = rp->isBaked();
+        }
+
+        return info;
+    }
+
+    nlohmann::json particleRuntimeJson(kWorld *world)
+    {
+        nlohmann::json info;
+        info["running"] = world != nullptr && world->getParticlesRunning();
+        if (world != nullptr)
+        {
+            if (kParticleManager *pm = world->getParticleManager())
+            {
+                info["initialized"] = pm->isInitialized();
+                info["emitters"] = pm->getEmitterCount();
+                info["live"] = pm->getLiveParticleCount();
+            }
+        }
         return info;
     }
 
@@ -263,6 +303,25 @@ namespace
         }
 
         fs::path candidate(input);
+        if (!candidate.is_absolute())
+        {
+            // "foo.as" and "Assets/foo.as" both mean <project>/Assets/foo.as;
+            // strip the redundant leading segment instead of writing to
+            // Assets/Assets/.
+            std::string relative = candidate.generic_string();
+            const std::string assetsPrefix = "assets/";
+            if (relative.size() >= assetsPrefix.size() &&
+                toLowerCopy(relative.substr(0, assetsPrefix.size())) == assetsPrefix)
+            {
+                relative = relative.substr(assetsPrefix.size());
+                if (relative.empty())
+                {
+                    error = "Missing file name in 'path'.";
+                    return false;
+                }
+                candidate = fs::path(relative);
+            }
+        }
         fs::path target = candidate.is_absolute()
                               ? candidate
                               : (manager->projectPath / "Assets" / candidate);
@@ -289,6 +348,76 @@ namespace
         }
 
         out = canonical;
+        return true;
+    }
+
+    // Finds a registered asset UUID from a path suffix ("Ground/TiledRock_Albedo.jpg").
+    bool findAssetUuidByPath(Manager *manager, const std::string &path, std::string &uuid)
+    {
+        if (!manager || path.empty())
+            return false;
+        std::string needle = toLowerCopy(path);
+        std::replace(needle.begin(), needle.end(), '\\', '/');
+        for (const auto &entry : manager->fileMap)
+        {
+            std::string candidate = toLowerCopy(entry.second.path);
+            std::replace(candidate.begin(), candidate.end(), '\\', '/');
+            if (candidate.size() < needle.size())
+                continue;
+            if (candidate.compare(candidate.size() - needle.size(), needle.size(), needle) == 0)
+            {
+                uuid = entry.first;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Resolves an asset reference ("Y Bot.prefab", "Assets/x.prefab" or an
+    // absolute path) against the open project.
+    bool resolveAssetPath(Manager *manager, const std::string &input,
+                          const std::string &extension,
+                          std::filesystem::path &out, std::string &error)
+    {
+        namespace fs = std::filesystem;
+        if (!manager || manager->projectPath.empty())
+        {
+            error = "No project is open.";
+            return false;
+        }
+        if (input.empty())
+        {
+            error = "Missing required argument 'path'.";
+            return false;
+        }
+
+        std::error_code ec;
+        fs::path candidate(input);
+        fs::path resolved;
+        if (candidate.is_absolute())
+        {
+            resolved = candidate;
+        }
+        else
+        {
+            fs::path underAssets = manager->projectPath / "Assets" / candidate;
+            resolved = fs::exists(underAssets, ec)
+                           ? underAssets
+                           : (manager->projectPath / candidate);
+        }
+
+        if (!fs::exists(resolved, ec))
+        {
+            error = "Asset not found: " + input;
+            return false;
+        }
+        if (!extension.empty() && resolved.extension() != extension)
+        {
+            error = "Expected a " + extension + " asset: " + input;
+            return false;
+        }
+
+        out = resolved;
         return true;
     }
 
@@ -334,6 +463,83 @@ namespace
         {
             return false;
         }
+    }
+
+    nlohmann::json lightingInfoJson(Manager *manager)
+    {
+        nlohmann::json j;
+        if (!manager)
+            return j;
+        const LightingBakeSettings &s = manager->lightingSettings;
+        j["opened"] = manager->projectOpened;
+        j["status"] = manager->lightingStatus;
+        j["lastBake"] = manager->lightingLastBake;
+        j["cacheBytes"] = manager->lightingCacheBytes;
+        j["cacheLocation"] = "Library/Lighting";
+        j["settings"] = {
+            {"lightmapResolution", s.lightmapResolution},
+            {"lightmapSamples", s.lightmapSamples},
+            {"lightBounces", s.lightBounces},
+            {"bakeLightmaps", s.bakeLightmaps},
+            {"bakeLightProbes", s.bakeLightProbes},
+            {"bakeReflectionProbes", s.bakeReflectionProbes},
+            {"lightProbeSpacing", s.lightProbeSpacing},
+            {"lightProbeSamples", s.lightProbeSamples},
+            {"reflectionProbeSpacing", s.reflectionProbeSpacing},
+            {"reflectionProbeSamples", s.reflectionProbeSamples},
+            {"reflectionProbeResolution", s.reflectionProbeResolution}};
+        j["counts"] = {
+            {"lightmaps", manager->lightingLightmapCount},
+            {"lightProbes", manager->lightingLightProbeCount},
+            {"reflectionProbes", manager->lightingReflectionProbeCount}};
+
+        nlohmann::json lightmaps = nlohmann::json::array();
+        for (const LightingLightmapCacheEntry &e : manager->lightingLightmapCache)
+        {
+            lightmaps.push_back({
+                {"key", e.key}, {"file", e.file},
+                {"meshUuid", e.meshUuid}, {"meshName", e.meshName},
+                {"width", e.width}, {"height", e.height}, {"scale", e.scale},
+                {"usePrimaryUV", e.usePrimaryUV}});
+        }
+        j["lightmaps"] = lightmaps;
+
+        nlohmann::json lightProbes = nlohmann::json::array();
+        for (const LightingLightProbeCacheEntry &e : manager->lightingLightProbeCache)
+            lightProbes.push_back({{"uuid", e.uuid}, {"name", e.name},
+                                   {"irradiance", vec3Json(e.irradiance)}});
+        j["lightProbes"] = lightProbes;
+
+        nlohmann::json reflectionProbes = nlohmann::json::array();
+        for (const LightingReflectionProbeCacheEntry &e : manager->lightingReflectionProbeCache)
+            reflectionProbes.push_back({{"uuid", e.uuid}, {"name", e.name},
+                                        {"fileBase", e.fileBase},
+                                        {"resolution", e.resolution}});
+        j["reflectionProbes"] = reflectionProbes;
+
+        if (kLightProbeGroup *group = manager->getSelectedLightProbeGroup())
+        {
+            int count = 0;
+            for (kObject *child : group->getChildren())
+                if (dynamic_cast<kLightProbe *>(child))
+                    ++count;
+            j["selectedGroup"] = {{"uuid", group->getUuid()},
+                                  {"name", group->getName()},
+                                  {"type", "light_probe_group"},
+                                  {"probeCount", count}};
+        }
+        else if (kReflectionProbeGroup *group = manager->getSelectedReflectionProbeGroup())
+        {
+            int count = 0;
+            for (kObject *child : group->getChildren())
+                if (dynamic_cast<kReflectionProbe *>(child))
+                    ++count;
+            j["selectedGroup"] = {{"uuid", group->getUuid()},
+                                  {"name", group->getName()},
+                                  {"type", "reflection_probe_group"},
+                                  {"probeCount", count}};
+        }
+        return j;
     }
 }
 
@@ -464,7 +670,8 @@ nlohmann::json PanelMcp::buildSnapshot() const
         {"animationEditor", showPanel.animationEditor},
         {"particleEditor", showPanel.particleEditor},
         {"guiEditor", showPanel.guiEditor},
-        {"mcp", showPanel.mcp}};
+        {"mcp", showPanel.mcp},
+        {"lighting", showPanel.lighting}};
 
     nlohmann::json editor = {
         {"projectOpened", manager ? manager->projectOpened : false},
@@ -478,7 +685,17 @@ nlohmann::json PanelMcp::buildSnapshot() const
     if (manager)
     {
         if (kScene *scene = manager->getScene())
-            editor["sceneObjectCount"] = scene->getObjects().size();
+        {
+            // Count what list_scene_objects reports: objects loaded from a world
+            // hang off the root node and are not all present in getObjects().
+            std::size_t objectCount = 0;
+            forEachObject(scene->getRootNode(), [&](kObject *object)
+            {
+                if (object)
+                    ++objectCount;
+            });
+            editor["sceneObjectCount"] = objectCount;
+        }
         for (const auto &uuid : manager->selectedObjects)
             editor["selectedObjects"].push_back(uuid);
     }
@@ -489,13 +706,9 @@ nlohmann::json PanelMcp::buildSnapshot() const
 
 void PanelMcp::update()
 {
-    // Keep the read-only tool snapshot in sync with the editor. The snapshot is
-    // only consumed by network requests, so skip the per-frame allocation while
-    // the server is stopped.
-    if (server.isRunning())
-        server.setStatusSnapshot(buildSnapshot());
-
-    // Drain tool calls that need to run on the main thread.
+    // Drain tool calls that need to run on the main thread first, then publish
+    // the status snapshot, so a client reading status right after a mutation
+    // sees the new state rather than the previous frame's.
     McpCommand command;
     while (server.pollCommand(command))
     {
@@ -504,6 +717,12 @@ void PanelMcp::update()
         const bool ok = executeCommand(command, result, error);
         server.completeCommand(command.id, ok, result, error);
     }
+
+    // Keep the read-only tool snapshot in sync with the editor. The snapshot is
+    // only consumed by network requests, so skip the per-frame allocation while
+    // the server is stopped.
+    if (server.isRunning())
+        server.setStatusSnapshot(buildSnapshot());
 
     // Log lifecycle changes to the editor console so users notice clients
     // connecting or a failed start without watching the panel.
@@ -535,6 +754,33 @@ void PanelMcp::update()
             if (server.isRunning())
                 server.stop();
             loadConfig();
+        }
+
+    }
+
+
+    // Opt-in automation hook used by the editor's MCP test harness:
+    // KEMENA_MCP_AUTOSTART=1 starts the listener once a project is reachable, so
+    // tests can drive the editor without clicking. It runs after the
+    // project-open reload above so the project's Config/mcp.json wins.
+    if (!autoStartChecked)
+    {
+        autoStartChecked = true;
+#ifdef _WIN32
+        char *autoStartValue = nullptr;
+        size_t autoStartLength = 0;
+        _dupenv_s(&autoStartValue, &autoStartLength, "KEMENA_MCP_AUTOSTART");
+        const std::string autoStart = autoStartValue != nullptr ? autoStartValue : "";
+        std::free(autoStartValue);
+#else
+        const char *autoStartValue = std::getenv("KEMENA_MCP_AUTOSTART");
+        const std::string autoStart = autoStartValue != nullptr ? autoStartValue : "";
+#endif
+        if (!autoStart.empty() && autoStart != "0" && !server.isRunning())
+        {
+            saveConfig();
+            server.start(currentConfig());
+            server.setStatusSnapshot(buildSnapshot());
         }
     }
 }
@@ -610,18 +856,307 @@ bool PanelMcp::applyPanelVisibility(const std::string &panel, bool visible,
         showPanel.mcp = visible;
         focusWindow = "MCP Server";
     }
+    else if (key == "lighting")
+    {
+        showPanel.lighting = visible;
+        focusWindow = "Lighting";
+    }
     else
     {
         error = "Unknown panel '" + panel +
                 "'. Expected one of: world, inspector, hierarchy, project, "
                 "console, shaderEditor, scriptEditor, game, animatorEditor, "
-                "animationEditor, particleEditor, guiEditor, mcp.";
+                "animationEditor, particleEditor, guiEditor, mcp, lighting.";
         return false;
     }
 
     if (visible && focusWindow)
         pendingFocusWindow = focusWindow;
     return true;
+}
+
+static const char *cinematicPropertyName(AnimTrackProperty p)
+{
+    switch (p)
+    {
+        case AnimTrackProperty::Position: return "Position";
+        case AnimTrackProperty::Rotation: return "Rotation";
+        case AnimTrackProperty::Scale:    return "Scale";
+        case AnimTrackProperty::LookAt:   return "LookAt";
+        case AnimTrackProperty::Event:    return "Event";
+    }
+    return "Position";
+}
+
+static bool cinematicPropertyFromName(const std::string &name, AnimTrackProperty &out)
+{
+    const std::string n = toLowerCopy(name);
+    if (n == "position" || n == "pos") { out = AnimTrackProperty::Position; return true; }
+    if (n == "rotation" || n == "rot") { out = AnimTrackProperty::Rotation; return true; }
+    if (n == "scale" || n == "scl")    { out = AnimTrackProperty::Scale; return true; }
+    if (n == "lookat" || n == "look_at" || n == "la") { out = AnimTrackProperty::LookAt; return true; }
+    return false;
+}
+
+static const char *cinematicEasingName(AnimEasing e)
+{
+    switch (e)
+    {
+        case AnimEasing::Linear:     return "Linear";
+        case AnimEasing::Step:       return "Step";
+        case AnimEasing::EaseIn:     return "Ease In";
+        case AnimEasing::EaseOut:    return "Ease Out";
+        case AnimEasing::EaseInOut:  return "Ease In/Out";
+        case AnimEasing::CubicIn:    return "Cubic In";
+        case AnimEasing::CubicOut:   return "Cubic Out";
+        case AnimEasing::CubicInOut: return "Cubic In/Out";
+        case AnimEasing::SineIn:     return "Sine In";
+        case AnimEasing::SineOut:    return "Sine Out";
+        case AnimEasing::SineInOut:  return "Sine In/Out";
+    }
+    return "Linear";
+}
+
+static AnimEasing cinematicEasingFromName(const std::string &name)
+{
+    const std::string n = toLowerCopy(name);
+    if (n == "step") return AnimEasing::Step;
+    if (n == "ease in" || n == "easein") return AnimEasing::EaseIn;
+    if (n == "ease out" || n == "easeout") return AnimEasing::EaseOut;
+    if (n == "ease in/out" || n == "easeinout" || n == "ease in out") return AnimEasing::EaseInOut;
+    if (n == "cubic in" || n == "cubicin") return AnimEasing::CubicIn;
+    if (n == "cubic out" || n == "cubicout") return AnimEasing::CubicOut;
+    if (n == "cubic in/out" || n == "cubicinout" || n == "cubic in out") return AnimEasing::CubicInOut;
+    if (n == "sine in" || n == "sinein") return AnimEasing::SineIn;
+    if (n == "sine out" || n == "sineout") return AnimEasing::SineOut;
+    if (n == "sine in/out" || n == "sineinout" || n == "sine in out") return AnimEasing::SineInOut;
+    return AnimEasing::Linear;
+}
+
+static nlohmann::json cinematicRuntimeJson()
+{
+    kCinematicStatus s;
+    getCinematicStatus(s);
+    nlohmann::json j;
+    j["loaded"] = s.loaded;
+    j["active"] = s.active;
+    j["paused"] = s.paused;
+    j["endReached"] = s.endReached;
+    j["phase"] = s.phase;
+    j["time"] = s.time;
+    j["duration"] = s.duration;
+    j["speed"] = s.speed;
+    j["endMode"] = (s.endMode == 1) ? "return" : "pause";
+    j["transitionType"] = s.transitionType;
+    j["transitionDuration"] = s.transitionDuration;
+    j["cameraActive"] = s.cameraActive;
+    j["cameraUuid"] = s.cameraUuid;
+    j["fadeAlpha"] = s.fadeAlpha;
+    j["fadeColor"] = nlohmann::json::array({s.fadeColor.x, s.fadeColor.y, s.fadeColor.z});
+    return j;
+}
+
+static nlohmann::json cinematicDocJson(const AnimationDoc &doc)
+{
+    nlohmann::json j;
+    j["name"] = doc.name;
+    j["type"] = doc.type;
+    j["duration"] = doc.duration;
+    j["fps"] = doc.fps;
+    j["camera"] = { {"uuid", doc.cameraUuid}, {"name", doc.cameraName} };
+    j["transition"] = { {"type", doc.transitionType}, {"duration", doc.transitionDuration},
+                        {"easing", doc.transitionEasing},
+                        {"fadeColor", nlohmann::json::array({doc.transitionFadeColor.x,
+                                                              doc.transitionFadeColor.y,
+                                                              doc.transitionFadeColor.z})} };
+    j["end"] = { {"mode", doc.endMode}, {"fade", doc.endFade},
+                 {"fadeColor", nlohmann::json::array({doc.endFadeColor.x,
+                                                      doc.endFadeColor.y,
+                                                      doc.endFadeColor.z})} };
+
+    nlohmann::json tracks = nlohmann::json::array();
+    for (const auto &t : doc.tracks)
+    {
+        nlohmann::json tj;
+        tj["objectUuid"] = t.objectUuid;
+        tj["objectName"] = t.objectName;
+        tj["property"] = cinematicPropertyName(t.property);
+        nlohmann::json kfs = nlohmann::json::array();
+        for (const auto &k : t.keyframes)
+        {
+            nlohmann::json kj;
+            kj["time"] = k.time;
+            kj["value"] = nlohmann::json::array({k.value.x, k.value.y, k.value.z});
+            kj["easing"] = cinematicEasingName(k.easing);
+            kfs.push_back(kj);
+        }
+        tj["keyframes"] = kfs;
+        tracks.push_back(tj);
+    }
+    j["tracks"] = tracks;
+
+    nlohmann::json events = nlohmann::json::array();
+    for (const auto &e : doc.events)
+    {
+        nlohmann::json ej;
+        ej["time"] = e.time;
+        ej["functionName"] = e.functionName;
+        ej["params"] = e.params;
+        ej["objectUuid"] = e.objectUuid;
+        ej["objectName"] = e.objectName;
+        events.push_back(ej);
+    }
+    j["events"] = events;
+    j["dirty"] = doc.dirty;
+    return j;
+}
+
+static int particleShapeIndex(const std::string &name)
+{
+    const std::string n = toLowerCopy(name);
+    if (n == "sphere") return 1;
+    if (n == "cone") return 2;
+    if (n == "box") return 3;
+    if (n == "hemisphere") return 4;
+    if (n == "circle" || n == "disc") return 5;
+    if (n == "ring") return 6;
+    if (n == "line") return 7;
+    if (n == "cylinder") return 8;
+    return 0;
+}
+
+static int particleAffectorIndex(const std::string &name)
+{
+    const std::string n = toLowerCopy(name);
+    if (n == "drag") return 1;
+    if (n == "wind") return 2;
+    if (n == "vortex") return 3;
+    if (n == "attractor") return 4;
+    if (n == "repulsor") return 5;
+    if (n == "turbulence") return 6;
+    return 0;
+}
+
+static int particleRenderModeIndex(const std::string &name)
+{
+    const std::string n = toLowerCopy(name);
+    if (n == "mesh") return 1;
+    if (n == "trail") return 2;
+    return 0;
+}
+
+static int particleBlendModeIndex(const std::string &name)
+{
+    return (toLowerCopy(name) == "additive") ? 1 : 0;
+}
+
+static void particleVec3ArrayToObject(nlohmann::json &v)
+{
+    if (v.is_array() && v.size() >= 3)
+        v = {{"x", v[0]}, {"y", v[1]}, {"z", v[2]}};
+}
+
+static void normalizeParticleFields(nlohmann::json &f)
+{
+    if (!f.is_object())
+        return;
+    if (f.contains("shape") && f["shape"].is_string())
+        f["shape"] = particleShapeIndex(f["shape"].get<std::string>());
+    if (f.contains("render_mode") && f["render_mode"].is_string())
+        f["render_mode"] = particleRenderModeIndex(f["render_mode"].get<std::string>());
+    if (f.contains("blend_mode") && f["blend_mode"].is_string())
+        f["blend_mode"] = particleBlendModeIndex(f["blend_mode"].get<std::string>());
+    for (const char *key : {"start_velocity", "velocity_variance", "shape_size"})
+        if (f.contains(key))
+            particleVec3ArrayToObject(f[key]);
+    for (const char *key : {"color_start", "color_end"})
+    {
+        if (f.contains(key) && f[key].is_array() && f[key].size() >= 4)
+        {
+            const auto a = f[key];
+            f[key] = {{"r", a[0]}, {"g", a[1]}, {"b", a[2]}, {"a", a[3]}};
+        }
+    }
+    if (f.contains("affectors") && f["affectors"].is_array())
+    {
+        for (auto &a : f["affectors"])
+        {
+            if (!a.is_object())
+                continue;
+            if (a.contains("type") && a["type"].is_string())
+                a["type"] = particleAffectorIndex(a["type"].get<std::string>());
+            if (a.contains("vector"))
+                particleVec3ArrayToObject(a["vector"]);
+        }
+    }
+    // Curves: accept friendly {time,value} / {time,color:[r,g,b,a]} forms too.
+    for (const char *key : {"size_curve", "speed_curve"})
+    {
+        if (f.contains(key) && f[key].is_array())
+        {
+            for (auto &k : f[key])
+            {
+                if (!k.is_object()) continue;
+                if (!k.contains("t") && k.contains("time")) k["t"] = k["time"];
+                if (!k.contains("v") && k.contains("value")) k["v"] = k["value"];
+            }
+        }
+    }
+    if (f.contains("color_curve") && f["color_curve"].is_array())
+    {
+        for (auto &k : f["color_curve"])
+        {
+            if (!k.is_object()) continue;
+            if (!k.contains("t") && k.contains("time")) k["t"] = k["time"];
+            if (k.contains("color") && k["color"].is_array() && k["color"].size() >= 4)
+            {
+                const auto c = k["color"];
+                k["r"] = c[0]; k["g"] = c[1]; k["b"] = c[2]; k["a"] = c[3];
+            }
+        }
+    }
+}
+
+static bool applyParticleEmitterFields(ParticleEmitterDef &emitter,
+                                       const nlohmann::json &fields,
+                                       std::string &error)
+{
+    if (!fields.is_object())
+    {
+        error = "'fields' must be an object.";
+        return false;
+    }
+    nlohmann::json merged = emitter.toJson();
+    for (auto it = fields.begin(); it != fields.end(); ++it)
+        merged[it.key()] = it.value();
+    normalizeParticleFields(merged);
+    ParticleEmitterDef updated = emitter;
+    updated.fromJson(merged);
+    emitter = updated;
+    return true;
+}
+
+static nlohmann::json particleDocSummary(PanelParticle *panel, Manager *manager)
+{
+    nlohmann::json j;
+    j["filePath"] = panel->getFilePath();
+    j["dirty"] = panel->isDirty();
+    j["revision"] = panel->getRevision();
+    j["document"] = panel->getDocument().toJson();
+    const bool previewMode = manager && manager->activeMode == Manager::EditorMode::ParticlePreview;
+    j["previewMode"] = previewMode;
+    j["previewPlaying"] = panel->isPreviewPlaying();
+    j["previewTime"] = panel->getPreviewTime();
+    int live = 0;
+    if (previewMode && manager->previewWorld)
+    {
+        if (kParticleManager *pm = manager->previewWorld->getParticleManager())
+            live = pm->getLiveParticleCount();
+    }
+    j["liveParticles"] = live;
+    if (manager)
+        j["mainWorldParticles"] = particleRuntimeJson(manager->getWorld());
+    return j;
 }
 
 bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
@@ -1298,7 +1833,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
 
-        result = {{"state", playStateName(game->getPlayState())}};
+        result = {{"state", playStateName(game->getPlayState())},
+                  {"particles", particleRuntimeJson(manager->getWorld())}};
         return true;
     }
 
@@ -1311,6 +1847,30 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         {
             error = "No project is open.";
             return false;
+        }
+
+        // Validate optional arguments before touching the scene so a rejected
+        // call cannot leave a half-created object behind.
+        kVec3 requestedPosition;
+        const bool hasPosition = command.arguments.contains("position");
+        if (hasPosition && !readVec3(command.arguments["position"], requestedPosition))
+        {
+            error = "Invalid 'position' (expected [x, y, z]).";
+            return false;
+        }
+        kObject *requestedParent = nullptr;
+        if (command.arguments.contains("parentUuid"))
+        {
+            const std::string parentUuid = command.arguments.value("parentUuid", std::string());
+            if (!parentUuid.empty())
+            {
+                requestedParent = manager->findObjectByUuid(parentUuid);
+                if (!requestedParent)
+                {
+                    error = "No scene object with UUID " + parentUuid + " to parent under.";
+                    return false;
+                }
+            }
         }
 
         const std::string type = toLowerCopy(command.arguments.value("type", "empty"));
@@ -1356,6 +1916,47 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                 object->setName(name);
         }
 
+        if (hasPosition)
+            object->setPositionForced(requestedPosition);
+
+        if (requestedParent)
+            object->setParentKeepTransform(requestedParent);
+
+        manager->projectSaved = false;
+        manager->refreshWindowTitle();
+        if (manager->panelHierarchy)
+            manager->panelHierarchy->refreshList();
+
+        result = {{"object", objectJson(object)}};
+        return true;
+    }
+
+    if (command.tool == "kemena_instantiate_prefab")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+
+        fs::path prefabPath;
+        if (!resolveAssetPath(manager, command.arguments.value("path", ""), ".prefab",
+                              prefabPath, error))
+            return false;
+
+        kObject *root = manager->instantiatePrefabInScene(prefabPath);
+        if (!root)
+        {
+            error = "Could not instantiate prefab: " + prefabPath.string();
+            return false;
+        }
+
+        if (command.arguments.contains("name"))
+        {
+            const std::string name = command.arguments.value("name", std::string());
+            if (!name.empty())
+                root->setName(name);
+        }
         if (command.arguments.contains("position"))
         {
             kVec3 position;
@@ -1364,22 +1965,17 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                 error = "Invalid 'position' (expected [x, y, z]).";
                 return false;
             }
-            object->setPositionForced(position);
+            root->setPositionForced(position);
         }
-
-        if (command.arguments.contains("parentUuid"))
+        if (command.arguments.contains("rotationEuler"))
         {
-            const std::string parentUuid = command.arguments.value("parentUuid", std::string());
-            if (!parentUuid.empty())
+            kVec3 rotation;
+            if (!readVec3(command.arguments["rotationEuler"], rotation))
             {
-                kObject *parent = manager->findObjectByUuid(parentUuid);
-                if (!parent)
-                {
-                    error = "No scene object with UUID " + parentUuid + " to parent under.";
-                    return false;
-                }
-                object->setParentKeepTransform(parent);
+                error = "Invalid 'rotationEuler' (expected [x, y, z] in degrees).";
+                return false;
             }
+            root->setRotationForced(kQuat(glm::radians(rotation)));
         }
 
         manager->projectSaved = false;
@@ -1387,7 +1983,761 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         if (manager->panelHierarchy)
             manager->panelHierarchy->refreshList();
 
-        result = {{"object", objectJson(object)}};
+        result = {{"object", objectJson(root)}};
+        return true;
+    }
+
+    if (command.tool == "kemena_create_terrain")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+
+        manager->createTerrain();
+        kObject *terrain = manager->selectedObject;
+        if (!terrain)
+        {
+            error = "Terrain creation failed.";
+            return false;
+        }
+
+        manager->projectSaved = false;
+        manager->refreshWindowTitle();
+
+        result = {{"object", objectJson(terrain)}};
+        return true;
+    }
+
+    if (command.tool == "kemena_create_material")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+
+        const std::string name = command.arguments.value("name", "");
+        if (name.empty())
+        {
+            error = "Missing required argument 'name'.";
+            return false;
+        }
+        std::string safeName;
+        for (char c : name)
+            safeName += (c == '/' || c == '\\' || c == ':') ? '_' : c;
+
+        nlohmann::json color = command.arguments.value(
+            "color", nlohmann::json::array({1.0, 1.0, 1.0}));
+        if (!color.is_array() || color.size() != 3)
+        {
+            error = "Invalid 'color' (expected [r, g, b]).";
+            return false;
+        }
+
+        const double metallic = command.arguments.value("metallic", 0.0);
+        const double roughness = command.arguments.value("roughness", 0.6);
+        const double tiling = command.arguments.value("tiling", 1.0);
+
+        std::string textureUuid;
+        if (command.arguments.contains("texture"))
+        {
+            const std::string texturePath = command.arguments.value("texture", "");
+            if (!texturePath.empty() &&
+                !findAssetUuidByPath(manager, texturePath, textureUuid))
+            {
+                error = "Texture asset not found: " + texturePath;
+                return false;
+            }
+        }
+
+        std::error_code ec;
+        fs::path materialPath = manager->projectPath / "Assets" / (safeName + ".mat");
+        fs::create_directories(materialPath.parent_path(), ec);
+
+        nlohmann::json material;
+        material["uuid"] = generateUuid();
+        material["shader"] = "Phong";
+        material["diffuse"] = {color[0], color[1], color[2]};
+        material["ambient"] = {1.0, 1.0, 1.0};
+        material["specular"] = {1.0, 1.0, 1.0};
+        material["shininess"] = 32.0;
+        material["metallic"] = metallic;
+        material["roughness"] = roughness;
+        material["glossiness"] = 1.0;
+        material["uv_tiling"] = {tiling, tiling};
+        material["transparent"] = 0;
+        material["single_sided"] = false;
+        material["cull_back"] = true;
+        material["texture_albedo"] = textureUuid;
+        material["texture_normal"] = "";
+        material["texture_specular"] = "";
+        material["texture_glossiness"] = "";
+        material["texture_metallic_roughness"] = "";
+        material["texture_ao"] = "";
+        material["texture_emissive"] = "";
+
+        // The PBR shader reads the "params" block; a top-level texture_albedo
+        // alone renders flat, so write the maps there as well.
+        material["params"] = {
+            {"albedoMap", textureUuid},
+            {"normalMap", ""},
+            {"metallicRoughnessMap", ""},
+            {"aoMap", ""},
+            {"emissiveMap", ""},
+            {"specularMap", ""},
+            {"glossinessMap", ""},
+            {"material.diffuse", {color[0], color[1], color[2]}},
+            {"material.metallic", metallic},
+            {"material.roughness", roughness},
+            {"material.tiling", {tiling, tiling}}};
+        material["shader"] = "PBR";
+
+        std::ofstream out(materialPath, std::ios::trunc);
+        if (!out.is_open())
+        {
+            error = "Could not write material: " + materialPath.string();
+            return false;
+        }
+        out << material.dump(2) << std::endl;
+        out.close();
+
+        manager->checkAssetChange();
+        manager->projectSaved = false;
+
+        result = {{"path", materialPath.generic_string()},
+                  {"uuid", material["uuid"]},
+                  {"textureUuid", textureUuid}};
+        return true;
+    }
+
+    if (command.tool == "kemena_set_material")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("uuid", "");
+        kObject *object = manager->findObjectByUuid(uuid);
+        if (!object)
+        {
+            error = "No scene object with UUID " + uuid + ".";
+            return false;
+        }
+
+        fs::path materialPath;
+        if (!resolveAssetPath(manager, command.arguments.value("path", ""), ".mat",
+                              materialPath, error))
+            return false;
+
+        // Record the *asset-registry* UUID for the material path: that is the key
+        // reapplyStoredMaterials() looks up when the world reloads. The .mat
+        // JSON's own uuid is only a fallback (and usually differs from the
+        // registry uuid), which is why assignments used to vanish on reload.
+        std::string materialUuid;
+        {
+            std::error_code ec;
+            const std::string relative =
+                fs::relative(materialPath, manager->projectPath / "Assets", ec).generic_string();
+            if (ec || !findAssetUuidByPath(manager, relative, materialUuid))
+            {
+                std::ifstream in(materialPath);
+                if (in.is_open())
+                {
+                    nlohmann::json matJson = nlohmann::json::parse(in, nullptr, false);
+                    if (!matJson.is_discarded() && matJson.is_object())
+                        materialUuid = matJson.value("uuid", std::string());
+                }
+            }
+        }
+        if (!manager->applyMaterialToObject(object, materialPath, materialUuid))
+        {
+            error = "Could not apply material '" + materialPath.string() +
+                    "' (terrain tiles own their own material).";
+            return false;
+        }
+
+        manager->projectSaved = false;
+        result = {{"uuid", uuid}, {"material", materialPath.generic_string()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_set_character")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("uuid", "");
+        kObject *object = manager->findObjectByUuid(uuid);
+        if (!object)
+        {
+            error = "No scene object with UUID " + uuid + ".";
+            return false;
+        }
+        if (!object->getHasCharacterDesc())
+        {
+            error = "Object '" + object->getName() + "' has no character controller.";
+            return false;
+        }
+
+        kCharacterControllerDesc &desc = object->getCharacterDesc();
+        bool changed = false;
+        if (command.arguments.contains("gravityFactor"))
+        {
+            desc.gravityFactor = command.arguments.value("gravityFactor", 1.0f);
+            changed = true;
+        }
+        if (command.arguments.contains("height"))
+        {
+            desc.height = command.arguments.value("height", 1.8f);
+            changed = true;
+        }
+        if (command.arguments.contains("radius"))
+        {
+            desc.radius = command.arguments.value("radius", 0.3f);
+            changed = true;
+        }
+        if (command.arguments.contains("mass"))
+        {
+            desc.mass = command.arguments.value("mass", 80.0f);
+            changed = true;
+        }
+        if (command.arguments.contains("friction"))
+        {
+            desc.friction = command.arguments.value("friction", 0.5f);
+            changed = true;
+        }
+        if (command.arguments.contains("stepHeight"))
+        {
+            desc.stepHeight = command.arguments.value("stepHeight", 0.3f);
+            changed = true;
+        }
+        if (command.arguments.contains("slopeLimit"))
+        {
+            desc.slopeLimit = command.arguments.value("slopeLimit", 45.0f);
+            changed = true;
+        }
+        if (!changed)
+        {
+            error = "Provide at least one character setting.";
+            return false;
+        }
+
+        manager->projectSaved = false;
+        result = {{"uuid", uuid},
+                  {"gravityFactor", desc.gravityFactor},
+                  {"height", desc.height},
+                  {"radius", desc.radius}};
+        return true;
+    }
+
+    if (command.tool == "kemena_set_editor_camera")
+    {
+        if (!manager || !manager->editorCamera)
+        {
+            error = "The editor camera is not available.";
+            return false;
+        }
+
+        bool changed = false;
+        if (command.arguments.contains("position"))
+        {
+            kVec3 position;
+            if (!readVec3(command.arguments["position"], position))
+            {
+                error = "Invalid 'position' (expected [x, y, z]).";
+                return false;
+            }
+            manager->editorCamera->setPosition(position);
+            changed = true;
+        }
+        if (command.arguments.contains("lookAt"))
+        {
+            kVec3 target;
+            if (!readVec3(command.arguments["lookAt"], target))
+            {
+                error = "Invalid 'lookAt' (expected [x, y, z]).";
+                return false;
+            }
+            manager->editorCamera->setLookAt(target);
+            changed = true;
+        }
+        if (!changed)
+        {
+            error = "Provide 'position' and/or 'lookAt'.";
+            return false;
+        }
+
+        result = {{"position", vec3Json(manager->editorCamera->getPosition())}};
+        return true;
+    }
+
+    if (command.tool == "kemena_set_scene_lighting")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        kScene *scene = manager->getScene();
+        if (!scene)
+        {
+            error = "No active scene.";
+            return false;
+        }
+
+        bool changed = false;
+        if (command.arguments.contains("ambient"))
+        {
+            kVec3 ambient;
+            if (!readVec3(command.arguments["ambient"], ambient))
+            {
+                error = "Invalid 'ambient' (expected [r, g, b]).";
+                return false;
+            }
+            scene->setAmbientLightColor(ambient);
+            changed = true;
+        }
+        if (command.arguments.contains("shadows"))
+        {
+            scene->setShadowsEnabled(command.arguments.value("shadows", true));
+            changed = true;
+        }
+        if (command.arguments.contains("skyboxAmbient"))
+        {
+            scene->setSkyboxAmbientEnabled(command.arguments.value("skyboxAmbient", false));
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            error = "Provide at least one of ambient, shadows, skyboxAmbient.";
+            return false;
+        }
+
+        manager->projectSaved = false;
+        result = {{"ambient", vec3Json(scene->getAmbientLightColor())},
+                  {"shadows", scene->getShadowsEnabled()},
+                  {"skyboxAmbient", scene->getSkyboxAmbientEnabled()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_set_screen_effects")
+    {
+        if (!manager || !manager->getWorld())
+        {
+            error = "No world is open.";
+            return false;
+        }
+
+        // Effects are camera-owned. Target the requested camera UUID, else the
+        // Game panel's default camera, else the first camera in the world.
+        kCamera *camera = nullptr;
+        const std::string camUuid = command.arguments.value("cameraUuid", std::string());
+        if (!camUuid.empty())
+        {
+            for (kCamera *cam : manager->getWorld()->getCameras())
+            {
+                if (cam != nullptr && cam->getUuid() == camUuid)
+                {
+                    camera = cam;
+                    break;
+                }
+            }
+        }
+        if (camera == nullptr)
+            camera = manager->defaultGameCamera;
+        if (camera == nullptr)
+        {
+            for (kCamera *cam : manager->getWorld()->getCameras())
+            {
+                if (cam != nullptr && cam != manager->editorCamera)
+                {
+                    camera = cam;
+                    break;
+                }
+            }
+        }
+        if (camera == nullptr)
+        {
+            error = "No game camera exists in this world.";
+            return false;
+        }
+
+        kCamera::kScreenEffects fx = camera->getScreenEffects();
+        if (command.arguments.contains("ssao")) fx.ssao = command.arguments.value("ssao", false);
+        if (command.arguments.contains("ssr")) fx.ssr = command.arguments.value("ssr", false);
+        if (command.arguments.contains("ssgi")) fx.ssgi = command.arguments.value("ssgi", false);
+        if (command.arguments.contains("hdr")) fx.hdr = command.arguments.value("hdr", false);
+        if (command.arguments.contains("exposure"))
+            fx.exposure = command.arguments.value("exposure", fx.exposure);
+        if (command.arguments.contains("ssaoRadius"))
+            fx.ssaoRadius = command.arguments.value("ssaoRadius", fx.ssaoRadius);
+        if (command.arguments.contains("ssaoIntensity"))
+            fx.ssaoIntensity = command.arguments.value("ssaoIntensity", fx.ssaoIntensity);
+        if (command.arguments.contains("ssrMaxDistance"))
+            fx.ssrMaxDistance = command.arguments.value("ssrMaxDistance", fx.ssrMaxDistance);
+        if (command.arguments.contains("ssrSteps"))
+            fx.ssrSteps = command.arguments.value("ssrSteps", fx.ssrSteps);
+        if (command.arguments.contains("ssgiRadius"))
+            fx.ssgiRadius = command.arguments.value("ssgiRadius", fx.ssgiRadius);
+        if (command.arguments.contains("ssgiIntensity"))
+            fx.ssgiIntensity = command.arguments.value("ssgiIntensity", fx.ssgiIntensity);
+        if (command.arguments.contains("ssaoResolution"))
+            fx.ssaoResolution = command.arguments.value("ssaoResolution", fx.ssaoResolution);
+        if (command.arguments.contains("ssaoBlur"))
+            fx.ssaoBlur = command.arguments.value("ssaoBlur", fx.ssaoBlur);
+        if (command.arguments.contains("ssgiResolution"))
+            fx.ssgiResolution = command.arguments.value("ssgiResolution", fx.ssgiResolution);
+        if (command.arguments.contains("ssgiBlur"))
+            fx.ssgiBlur = command.arguments.value("ssgiBlur", fx.ssgiBlur);
+        if (command.arguments.contains("ssgiRays"))
+            fx.ssgiRays = command.arguments.value("ssgiRays", fx.ssgiRays);
+        if (command.arguments.contains("ssgiSteps"))
+            fx.ssgiSteps = command.arguments.value("ssgiSteps", fx.ssgiSteps);
+        if (command.arguments.contains("ssrResolution"))
+            fx.ssrResolution = command.arguments.value("ssrResolution", fx.ssrResolution);
+        if (command.arguments.contains("ssrBlur"))
+            fx.ssrBlur = command.arguments.value("ssrBlur", fx.ssrBlur);
+        if (command.arguments.contains("ssrIntensity"))
+            fx.ssrIntensity = command.arguments.value("ssrIntensity", fx.ssrIntensity);
+        if (command.arguments.contains("ssrThickness"))
+            fx.ssrThickness = command.arguments.value("ssrThickness", fx.ssrThickness);
+        if (command.arguments.contains("ssrEdgeFade"))
+            fx.ssrEdgeFade = command.arguments.value("ssrEdgeFade", fx.ssrEdgeFade);
+        if (command.arguments.contains("contactShadows"))
+            fx.contactShadows = command.arguments.value("contactShadows", fx.contactShadows);
+        if (command.arguments.contains("contactShadowDistance"))
+            fx.contactShadowDistance = command.arguments.value("contactShadowDistance", fx.contactShadowDistance);
+        if (command.arguments.contains("contactShadowIntensity"))
+            fx.contactShadowIntensity = command.arguments.value("contactShadowIntensity", fx.contactShadowIntensity);
+        if (command.arguments.contains("contactShadowThickness"))
+            fx.contactShadowThickness = command.arguments.value("contactShadowThickness", fx.contactShadowThickness);
+        if (command.arguments.contains("contactShadowSteps"))
+            fx.contactShadowSteps = command.arguments.value("contactShadowSteps", fx.contactShadowSteps);
+        if (command.arguments.contains("bloom"))
+            fx.bloom = command.arguments.value("bloom", fx.bloom);
+        if (command.arguments.contains("bloomThreshold"))
+            fx.bloomThreshold = command.arguments.value("bloomThreshold", fx.bloomThreshold);
+        if (command.arguments.contains("bloomIntensity"))
+            fx.bloomIntensity = command.arguments.value("bloomIntensity", fx.bloomIntensity);
+        if (command.arguments.contains("bloomRadius"))
+            fx.bloomRadius = command.arguments.value("bloomRadius", fx.bloomRadius);
+        if (command.arguments.contains("bloomResolution"))
+            fx.bloomResolution = command.arguments.value("bloomResolution", fx.bloomResolution);
+        if (command.arguments.contains("lensFlare"))
+            fx.lensFlare = command.arguments.value("lensFlare", fx.lensFlare);
+        if (command.arguments.contains("lensFlareIntensity"))
+            fx.lensFlareIntensity = command.arguments.value("lensFlareIntensity", fx.lensFlareIntensity);
+        if (command.arguments.contains("lensFlareGhosts"))
+            fx.lensFlareGhosts = command.arguments.value("lensFlareGhosts", fx.lensFlareGhosts);
+        if (command.arguments.contains("lensFlareSpread"))
+            fx.lensFlareSpread = command.arguments.value("lensFlareSpread", fx.lensFlareSpread);
+        if (command.arguments.contains("lensDirt"))
+            fx.lensDirt = command.arguments.value("lensDirt", fx.lensDirt);
+        if (command.arguments.contains("lensDirtIntensity"))
+            fx.lensDirtIntensity = command.arguments.value("lensDirtIntensity", fx.lensDirtIntensity);
+        if (command.arguments.contains("lensDirtScale"))
+            fx.lensDirtScale = command.arguments.value("lensDirtScale", fx.lensDirtScale);
+        if (command.arguments.contains("waterDrops"))
+            fx.waterDrops = command.arguments.value("waterDrops", fx.waterDrops);
+        if (command.arguments.contains("waterDropIntensity"))
+            fx.waterDropIntensity = command.arguments.value("waterDropIntensity", fx.waterDropIntensity);
+        if (command.arguments.contains("waterDropDensity"))
+            fx.waterDropDensity = command.arguments.value("waterDropDensity", fx.waterDropDensity);
+        if (command.arguments.contains("waterDropSpeed"))
+            fx.waterDropSpeed = command.arguments.value("waterDropSpeed", fx.waterDropSpeed);
+        if (command.arguments.contains("waterRain"))
+            fx.waterRain = command.arguments.value("waterRain", fx.waterRain);
+        if (command.arguments.contains("depthOfField"))
+            fx.depthOfField = command.arguments.value("depthOfField", fx.depthOfField);
+        if (command.arguments.contains("dofFocusDistance"))
+            fx.dofFocusDistance = command.arguments.value("dofFocusDistance", fx.dofFocusDistance);
+        if (command.arguments.contains("dofFocusRange"))
+            fx.dofFocusRange = command.arguments.value("dofFocusRange", fx.dofFocusRange);
+        if (command.arguments.contains("dofIntensity"))
+            fx.dofIntensity = command.arguments.value("dofIntensity", fx.dofIntensity);
+        if (command.arguments.contains("dofSamples"))
+            fx.dofSamples = command.arguments.value("dofSamples", fx.dofSamples);
+        if (command.arguments.contains("motionBlur"))
+            fx.motionBlur = command.arguments.value("motionBlur", fx.motionBlur);
+        if (command.arguments.contains("motionBlurStrength"))
+            fx.motionBlurStrength = command.arguments.value("motionBlurStrength", fx.motionBlurStrength);
+        if (command.arguments.contains("motionBlurSamples"))
+            fx.motionBlurSamples = command.arguments.value("motionBlurSamples", fx.motionBlurSamples);
+        if (command.arguments.contains("fogScattering"))
+            fx.fogScattering = command.arguments.value("fogScattering", fx.fogScattering);
+        if (command.arguments.contains("fogDensity"))
+            fx.fogDensity = command.arguments.value("fogDensity", fx.fogDensity);
+        if (command.arguments.contains("fogStart"))
+            fx.fogStart = command.arguments.value("fogStart", fx.fogStart);
+        if (command.arguments.contains("fogIntensity"))
+            fx.fogIntensity = command.arguments.value("fogIntensity", fx.fogIntensity);
+        if (command.arguments.contains("fogAnisotropy"))
+            fx.fogAnisotropy = command.arguments.value("fogAnisotropy", fx.fogAnisotropy);
+        if (command.arguments.contains("fogSunStrength"))
+            fx.fogSunStrength = command.arguments.value("fogSunStrength", fx.fogSunStrength);
+        if (command.arguments.contains("fogColor"))
+        {
+            const auto &color = command.arguments["fogColor"];
+            if (color.is_array() && color.size() >= 3)
+            {
+                fx.fogColorR = color[0].get<float>();
+                fx.fogColorG = color[1].get<float>();
+                fx.fogColorB = color[2].get<float>();
+            }
+        }
+        if (command.arguments.contains("refraction"))
+            fx.refraction = command.arguments.value("refraction", fx.refraction);
+        if (command.arguments.contains("refractionStrength"))
+            fx.refractionStrength = command.arguments.value("refractionStrength", fx.refractionStrength);
+        if (command.arguments.contains("refractionScale"))
+            fx.refractionScale = command.arguments.value("refractionScale", fx.refractionScale);
+        if (command.arguments.contains("refractionSpeed"))
+            fx.refractionSpeed = command.arguments.value("refractionSpeed", fx.refractionSpeed);
+        if (command.arguments.contains("subsurface"))
+            fx.subsurface = command.arguments.value("subsurface", fx.subsurface);
+        if (command.arguments.contains("sssStrength"))
+            fx.sssStrength = command.arguments.value("sssStrength", fx.sssStrength);
+        if (command.arguments.contains("sssRadius"))
+            fx.sssRadius = command.arguments.value("sssRadius", fx.sssRadius);
+        if (command.arguments.contains("sssSamples"))
+            fx.sssSamples = command.arguments.value("sssSamples", fx.sssSamples);
+        if (command.arguments.contains("sssColor"))
+        {
+            const auto &color = command.arguments["sssColor"];
+            if (color.is_array() && color.size() >= 3)
+            {
+                fx.sssColorR = color[0].get<float>();
+                fx.sssColorG = color[1].get<float>();
+                fx.sssColorB = color[2].get<float>();
+            }
+        }
+        if (command.arguments.contains("vignette"))
+            fx.vignette = command.arguments.value("vignette", fx.vignette);
+        if (command.arguments.contains("vignetteStrength"))
+            fx.vignetteStrength = command.arguments.value("vignetteStrength", fx.vignetteStrength);
+        if (command.arguments.contains("vignetteRadius"))
+            fx.vignetteRadius = command.arguments.value("vignetteRadius", fx.vignetteRadius);
+        if (command.arguments.contains("vignetteSoftness"))
+            fx.vignetteSoftness = command.arguments.value("vignetteSoftness", fx.vignetteSoftness);
+        if (command.arguments.contains("fisheye"))
+            fx.fisheye = command.arguments.value("fisheye", fx.fisheye);
+        if (command.arguments.contains("fisheyeStrength"))
+            fx.fisheyeStrength = command.arguments.value("fisheyeStrength", fx.fisheyeStrength);
+        if (command.arguments.contains("fxaa"))
+            fx.fxaa = command.arguments.value("fxaa", fx.fxaa);
+        if (command.arguments.contains("taa"))
+            fx.taa = command.arguments.value("taa", fx.taa);
+        if (command.arguments.contains("taaBlend"))
+            fx.taaBlend = command.arguments.value("taaBlend", fx.taaBlend);
+        if (command.arguments.contains("chromaticAberration"))
+            fx.chromaticAberration = command.arguments.value("chromaticAberration", fx.chromaticAberration);
+        if (command.arguments.contains("chromaticAberrationIntensity"))
+            fx.chromaticAberrationIntensity = command.arguments.value("chromaticAberrationIntensity", fx.chromaticAberrationIntensity);
+        if (command.arguments.contains("filmGrain"))
+            fx.filmGrain = command.arguments.value("filmGrain", fx.filmGrain);
+        if (command.arguments.contains("filmGrainIntensity"))
+            fx.filmGrainIntensity = command.arguments.value("filmGrainIntensity", fx.filmGrainIntensity);
+        if (command.arguments.contains("filmGrainSize"))
+            fx.filmGrainSize = command.arguments.value("filmGrainSize", fx.filmGrainSize);
+        if (command.arguments.contains("filmGrainSpeed"))
+            fx.filmGrainSpeed = command.arguments.value("filmGrainSpeed", fx.filmGrainSpeed);
+        if (command.arguments.contains("godRays"))
+            fx.godRays = command.arguments.value("godRays", fx.godRays);
+        if (command.arguments.contains("godRayIntensity"))
+            fx.godRayIntensity = command.arguments.value("godRayIntensity", fx.godRayIntensity);
+        if (command.arguments.contains("godRayThreshold"))
+            fx.godRayThreshold = command.arguments.value("godRayThreshold", fx.godRayThreshold);
+        if (command.arguments.contains("godRayDecay"))
+            fx.godRayDecay = command.arguments.value("godRayDecay", fx.godRayDecay);
+        if (command.arguments.contains("godRaySamples"))
+            fx.godRaySamples = command.arguments.value("godRaySamples", fx.godRaySamples);
+        if (command.arguments.contains("godRayResolution"))
+            fx.godRayResolution = command.arguments.value("godRayResolution", fx.godRayResolution);
+        if (command.arguments.contains("autoExposure"))
+            fx.autoExposure = command.arguments.value("autoExposure", fx.autoExposure);
+        if (command.arguments.contains("autoExposureKey"))
+            fx.autoExposureKey = command.arguments.value("autoExposureKey", fx.autoExposureKey);
+        if (command.arguments.contains("autoExposureMin"))
+            fx.autoExposureMin = command.arguments.value("autoExposureMin", fx.autoExposureMin);
+        if (command.arguments.contains("autoExposureMax"))
+            fx.autoExposureMax = command.arguments.value("autoExposureMax", fx.autoExposureMax);
+        if (command.arguments.contains("autoExposureSpeed"))
+            fx.autoExposureSpeed = command.arguments.value("autoExposureSpeed", fx.autoExposureSpeed);
+        if (command.arguments.contains("toneMap"))
+            fx.toneMap = command.arguments.value("toneMap", fx.toneMap);
+        if (command.arguments.contains("toneMapBrightness"))
+            fx.toneMapBrightness = command.arguments.value("toneMapBrightness", fx.toneMapBrightness);
+        if (command.arguments.contains("toneMapContrast"))
+            fx.toneMapContrast = command.arguments.value("toneMapContrast", fx.toneMapContrast);
+        if (command.arguments.contains("toneMapSaturation"))
+            fx.toneMapSaturation = command.arguments.value("toneMapSaturation", fx.toneMapSaturation);
+        if (command.arguments.contains("toneMapHue"))
+            fx.toneMapHue = command.arguments.value("toneMapHue", fx.toneMapHue);
+        if (command.arguments.contains("toneMapGamma"))
+            fx.toneMapGamma = command.arguments.value("toneMapGamma", fx.toneMapGamma);
+        if (command.arguments.contains("toneMapBlack"))
+            fx.toneMapBlack = command.arguments.value("toneMapBlack", fx.toneMapBlack);
+        if (command.arguments.contains("toneMapWhite"))
+            fx.toneMapWhite = command.arguments.value("toneMapWhite", fx.toneMapWhite);
+        if (command.arguments.contains("toneMapColor"))
+        {
+            const auto &color = command.arguments["toneMapColor"];
+            if (color.is_array() && color.size() >= 3)
+            {
+                fx.toneMapColorR = color[0].get<float>();
+                fx.toneMapColorG = color[1].get<float>();
+                fx.toneMapColorB = color[2].get<float>();
+            }
+        }
+        camera->setScreenEffects(fx);
+        manager->projectSaved = false;
+
+        result = {{"camera", camera->getName()},
+                  {"cameraUuid", camera->getUuid()},
+                  {"ssao", fx.ssao}, {"ssr", fx.ssr}, {"ssgi", fx.ssgi},
+                  {"hdr", fx.hdr}, {"exposure", fx.exposure},
+                  {"ssaoRadius", fx.ssaoRadius},
+                  {"ssaoIntensity", fx.ssaoIntensity},
+                  {"ssrMaxDistance", fx.ssrMaxDistance},
+                  {"ssrSteps", fx.ssrSteps},
+                  {"ssgiRadius", fx.ssgiRadius},
+                  {"ssgiIntensity", fx.ssgiIntensity},
+                  {"ssaoResolution", fx.ssaoResolution},
+                  {"ssaoBlur", fx.ssaoBlur},
+                  {"ssgiResolution", fx.ssgiResolution},
+                  {"ssgiBlur", fx.ssgiBlur},
+                  {"ssgiRays", fx.ssgiRays},
+                  {"ssgiSteps", fx.ssgiSteps},
+                  {"ssrResolution", fx.ssrResolution},
+                  {"ssrBlur", fx.ssrBlur},
+                  {"ssrIntensity", fx.ssrIntensity},
+                  {"ssrThickness", fx.ssrThickness},
+                  {"ssrEdgeFade", fx.ssrEdgeFade},
+                  {"contactShadows", fx.contactShadows},
+                  {"contactShadowDistance", fx.contactShadowDistance},
+                  {"contactShadowIntensity", fx.contactShadowIntensity},
+                  {"contactShadowThickness", fx.contactShadowThickness},
+                  {"contactShadowSteps", fx.contactShadowSteps},
+                  {"bloom", fx.bloom},
+                  {"bloomThreshold", fx.bloomThreshold},
+                  {"bloomIntensity", fx.bloomIntensity},
+                  {"bloomRadius", fx.bloomRadius},
+                  {"bloomResolution", fx.bloomResolution},
+                  {"lensFlare", fx.lensFlare},
+                  {"lensFlareIntensity", fx.lensFlareIntensity},
+                  {"lensFlareGhosts", fx.lensFlareGhosts},
+                  {"lensFlareSpread", fx.lensFlareSpread},
+                  {"lensDirt", fx.lensDirt},
+                  {"lensDirtIntensity", fx.lensDirtIntensity},
+                  {"lensDirtScale", fx.lensDirtScale},
+                  {"waterDrops", fx.waterDrops},
+                  {"waterDropIntensity", fx.waterDropIntensity},
+                  {"waterDropDensity", fx.waterDropDensity},
+                  {"waterDropSpeed", fx.waterDropSpeed},
+                  {"waterRain", fx.waterRain},
+                  {"depthOfField", fx.depthOfField},
+                  {"dofFocusDistance", fx.dofFocusDistance},
+                  {"dofFocusRange", fx.dofFocusRange},
+                  {"dofIntensity", fx.dofIntensity},
+                  {"dofSamples", fx.dofSamples},
+                  {"motionBlur", fx.motionBlur},
+                  {"motionBlurStrength", fx.motionBlurStrength},
+                  {"motionBlurSamples", fx.motionBlurSamples},
+                  {"fogScattering", fx.fogScattering},
+                  {"fogDensity", fx.fogDensity},
+                  {"fogStart", fx.fogStart},
+                  {"fogIntensity", fx.fogIntensity},
+                  {"fogAnisotropy", fx.fogAnisotropy},
+                  {"fogSunStrength", fx.fogSunStrength},
+                  {"fogColor", {fx.fogColorR, fx.fogColorG, fx.fogColorB}},
+                  {"refraction", fx.refraction},
+                  {"refractionStrength", fx.refractionStrength},
+                  {"refractionScale", fx.refractionScale},
+                  {"refractionSpeed", fx.refractionSpeed},
+                  {"subsurface", fx.subsurface},
+                  {"sssStrength", fx.sssStrength},
+                  {"sssRadius", fx.sssRadius},
+                  {"sssSamples", fx.sssSamples},
+                  {"sssColor", {fx.sssColorR, fx.sssColorG, fx.sssColorB}},
+                  {"vignette", fx.vignette},
+                  {"vignetteStrength", fx.vignetteStrength},
+                  {"vignetteRadius", fx.vignetteRadius},
+                  {"vignetteSoftness", fx.vignetteSoftness},
+                  {"fisheye", fx.fisheye},
+                  {"fisheyeStrength", fx.fisheyeStrength},
+                  {"fxaa", fx.fxaa},
+                  {"taa", fx.taa},
+                  {"taaBlend", fx.taaBlend},
+                  {"chromaticAberration", fx.chromaticAberration},
+                  {"chromaticAberrationIntensity", fx.chromaticAberrationIntensity},
+                  {"filmGrain", fx.filmGrain},
+                  {"filmGrainIntensity", fx.filmGrainIntensity},
+                  {"filmGrainSize", fx.filmGrainSize},
+                  {"filmGrainSpeed", fx.filmGrainSpeed},
+                  {"godRays", fx.godRays},
+                  {"godRayIntensity", fx.godRayIntensity},
+                  {"godRayThreshold", fx.godRayThreshold},
+                  {"godRayDecay", fx.godRayDecay},
+                  {"godRaySamples", fx.godRaySamples},
+                  {"godRayResolution", fx.godRayResolution},
+                  {"autoExposure", fx.autoExposure},
+                  {"autoExposureKey", fx.autoExposureKey},
+                  {"autoExposureMin", fx.autoExposureMin},
+                  {"autoExposureMax", fx.autoExposureMax},
+                  {"autoExposureSpeed", fx.autoExposureSpeed},
+                  {"toneMap", fx.toneMap},
+                  {"toneMapBrightness", fx.toneMapBrightness},
+                  {"toneMapContrast", fx.toneMapContrast},
+                  {"toneMapSaturation", fx.toneMapSaturation},
+                  {"toneMapHue", fx.toneMapHue},
+                  {"toneMapGamma", fx.toneMapGamma},
+                  {"toneMapBlack", fx.toneMapBlack},
+                  {"toneMapWhite", fx.toneMapWhite},
+                  {"toneMapColor", {fx.toneMapColorR, fx.toneMapColorG, fx.toneMapColorB}}};
+        return true;
+    }
+    if (command.tool == "kemena_screenshot")
+    {
+        if (!manager || !manager->getRenderer())
+        {
+            error = "The world renderer is not available.";
+            return false;
+        }
+        std::string path = command.arguments.value("path", "");
+        if (path.empty())
+            path = "mcp_screenshot.png";
+
+        const std::string view = toLowerCopy(command.arguments.value("view", "world"));
+        kRenderer *target = manager->getRenderer();
+        if (view == "game" && manager->gameRenderer != nullptr)
+            target = manager->gameRenderer;
+        else if (view == "particle" && manager->particleRenderer != nullptr)
+            target = manager->particleRenderer;
+        if (target == nullptr)
+        {
+            error = "The requested renderer is not available.";
+            return false;
+        }
+
+        const bool raw = command.arguments.value("raw", false);
+        if (!target->saveFboToPng(path, !raw))
+        {
+            error = "Could not save screenshot (is the screen buffer enabled?).";
+            return false;
+        }
+
+        result = {{"path", path}, {"view", view},
+                  {"width", target->getFboWidth()},
+                  {"height", target->getFboHeight()},
+                  {"postActive", target->isScreenPostActive()},
+                  {"postShader", target->getScreenPostShader() != nullptr},
+                  {"postTexture", target->getFboTexture()}};
         return true;
     }
 
@@ -1547,6 +2897,67 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
         result = objectJson(object);
+        result["templateUuid"] = object->getTemplateUuid();
+        if (kObject *instanceRoot = manager->findPrefabInstanceRoot(object))
+        {
+            result["prefabInstanceRootUuid"] = instanceRoot->getUuid();
+            result["isPrefabInstanceRoot"] = (instanceRoot == object);
+            result["prefabDirty"] = manager->isPrefabDirty(instanceRoot);
+        }
+        return true;
+    }
+
+    if (command.tool == "kemena_apply_prefab" || command.tool == "kemena_revert_prefab")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        const bool apply = (command.tool == "kemena_apply_prefab");
+        const std::string uuid = command.arguments.value("uuid", "");
+        kObject *object = nullptr;
+        if (!uuid.empty())
+            object = manager->findObjectByUuid(uuid);
+        else
+            object = manager->getActiveSelectedObject();
+        if (object == nullptr)
+        {
+            error = "Select an object inside a prefab instance (or pass uuid).";
+            return false;
+        }
+        kObject *instanceRoot = manager->findPrefabInstanceRoot(object);
+        if (instanceRoot == nullptr)
+        {
+            error = "The object is not part of a prefab instance.";
+            return false;
+        }
+
+        const kString prefabRef = instanceRoot->getPrefabRef();
+        const kString instanceRootUuid = instanceRoot->getUuid();
+        const bool dirtyBefore = manager->isPrefabDirty(instanceRoot);
+        if (apply)
+        {
+            if (!manager->applyPrefabInstance(instanceRoot))
+            {
+                error = "Could not write the prefab asset.";
+                return false;
+            }
+            manager->clearPrefabTemplateCache();
+            manager->refreshAllPrefabInstances(prefabRef);
+        }
+        else
+        {
+            manager->revertPrefabInstance(instanceRoot);
+            manager->clearPrefabTemplateCache();
+        }
+        if (manager->panelHierarchy)
+            manager->panelHierarchy->refreshList();
+
+        result = {{"applied", apply},
+                  {"dirtyBefore", dirtyBefore},
+                  {"instanceRootUuid", instanceRootUuid},
+                  {"prefabRef", prefabRef}};
         return true;
     }
 
@@ -1684,6 +3095,102 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         return true;
     }
 
+    if (command.tool == "kemena_get_publish_settings")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        const Manager::PublishSettings &ps = manager->publishSettings;
+        const char *platformKeys[4] = {"windows", "android", "macos", "linux"};
+        nlohmann::json platforms = nlohmann::json::array();
+        for (int i = 0; i < 4; ++i)
+        {
+            const Manager::PlatformPublishSettings &p = ps.platforms[i];
+            platforms.push_back({{"platform", platformKeys[i]},
+                                 {"enabled", p.enabled},
+                                 {"gameName", p.gameName},
+                                 {"title", p.title},
+                                 {"width", p.width},
+                                 {"height", p.height},
+                                 {"fullscreen", p.fullscreen},
+                                 {"outputDir", p.outputDir},
+                                 {"templateDir", p.templateDir},
+                                 {"iconPath", p.iconPath},
+                                 {"compression", p.compression},
+                                 {"packageName", p.packageName},
+                                 {"versionName", p.versionName},
+                                 {"versionCode", p.versionCode},
+                                 {"orientation", p.orientation}});
+        }
+        result = {{"platforms", platforms},
+                  {"includeWorlds", ps.includeWorlds},
+                  {"defaultLevel", ps.defaultLevel},
+                  {"selectedPlatform", manager->publishPlatform}};
+        return true;
+    }
+
+    if (command.tool == "kemena_publish_game")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        const std::string platformName =
+            toLowerCopy(command.arguments.value("platform", std::string("windows")));
+        int idx = -1;
+        if (platformName == "windows") idx = 0;
+        else if (platformName == "android") idx = 1;
+        else if (platformName == "macos") idx = 2;
+        else if (platformName == "linux") idx = 3;
+        else
+        {
+            error = "Unknown platform. Use windows, android, macos or linux.";
+            return false;
+        }
+
+        Manager::PlatformPublishSettings &plat = manager->publishSettings.platforms[idx];
+        if (command.arguments.contains("outputDir"))
+            plat.outputDir = command.arguments.value("outputDir", std::string());
+        if (command.arguments.contains("templateDir"))
+            plat.templateDir = command.arguments.value("templateDir", std::string());
+        if (command.arguments.contains("gameName"))
+            plat.gameName = command.arguments.value("gameName", plat.gameName);
+        if (command.arguments.contains("title"))
+            plat.title = command.arguments.value("title", plat.title);
+        if (command.arguments.contains("compression"))
+            plat.compression = command.arguments.value("compression", plat.compression);
+        if (plat.outputDir.empty())
+        {
+            error = "Publish directory is not set. Pass outputDir or set it in the Publish dialog.";
+            return false;
+        }
+        if (plat.gameName.empty())
+            plat.gameName = manager->projectName.empty() ? "Game" : manager->projectName;
+
+        manager->publishPlatform = idx;
+        const bool prevAllowDialogs = manager->publishAllowDialogs;
+        manager->publishAllowDialogs = false;
+        const bool ok = manager->publishGame(idx);
+        manager->publishAllowDialogs = prevAllowDialogs;
+        manager->savePublishSettings();
+
+        result = {{"published", ok},
+                  {"platform", platformName},
+                  {"gameName", plat.gameName},
+                  {"outputDir", plat.outputDir},
+                  {"templateDir", plat.templateDir},
+                  {"message", manager->lastPublishMessage}};
+        if (!ok)
+        {
+            error = manager->lastPublishMessage.empty() ? "Publish failed." : manager->lastPublishMessage;
+            return false;
+        }
+        return true;
+    }
+
     if (command.tool == "kemena_save_scene")
     {
         if (!manager || !manager->projectOpened)
@@ -1700,6 +3207,1582 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         result = {{"saved", true},
                   {"path", manager->worldPath.string()},
                   {"projectSaved", manager->projectSaved}};
+        return true;
+    }
+
+    // =======================================================================
+    // Cinematic editor / playback
+    // =======================================================================
+    if (command.tool == "kemena_cinematic_get")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        result = {
+            {"filePath", panel->getFilePath()},
+            {"editing", panel->isCinematicEditing()},
+            {"previewPlaying", panel->isPreviewPlaying()},
+            {"previewTime", panel->getPreviewTime()},
+            {"document", cinematicDocJson(panel->getDocument())},
+            {"runtime", cinematicRuntimeJson()}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_open")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        const std::string rawPath = command.arguments.value("path", std::string());
+        if (rawPath.empty())
+        {
+            error = "Missing required argument 'path'.";
+            return false;
+        }
+        fs::path filePath = rawPath;
+        if (filePath.is_relative() && manager->projectOpened)
+            filePath = fs::path(manager->projectPath.c_str()) / filePath;
+        std::error_code ec;
+        if (!fs::exists(filePath, ec))
+        {
+            error = "Cinematic file not found: " + filePath.string();
+            return false;
+        }
+        panel->openFile(filePath.string());
+        if (command.arguments.value("enterEdit", false) && !panel->isCinematicEditing())
+            panel->setCinematicEditing(true);
+        result = {
+            {"filePath", panel->getFilePath()},
+            {"editing", panel->isCinematicEditing()},
+            {"document", cinematicDocJson(panel->getDocument())}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_new")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        panel->newDocument();
+        if (command.arguments.contains("name"))
+        {
+            panel->getDocumentMutable().name = command.arguments.value("name", std::string());
+            panel->markDirty();
+        }
+        result = {
+            {"filePath", panel->getFilePath()},
+            {"document", cinematicDocJson(panel->getDocument())}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_save")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        const std::string rawPath = command.arguments.value("path", std::string());
+        bool saved = false;
+        if (!rawPath.empty())
+        {
+            fs::path filePath = rawPath;
+            if (filePath.is_relative() && manager->projectOpened)
+                filePath = fs::path(manager->projectPath.c_str()) / filePath;
+            if (filePath.extension() != ".cinematic")
+                filePath += ".cinematic";
+            saved = panel->saveTo(filePath.string());
+        }
+        else
+        {
+            if (panel->getFilePath().empty())
+            {
+                error = "The cinematic has no file path yet; pass 'path'.";
+                return false;
+            }
+            panel->saveCurrent();
+            saved = true;
+        }
+        if (!saved)
+        {
+            error = "Could not write the cinematic file.";
+            return false;
+        }
+        result = {{"saved", true}, {"path", panel->getFilePath()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_set")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        AnimationDoc &doc = panel->getDocumentMutable();
+        bool changed = false;
+
+        if (command.arguments.contains("name"))
+        {
+            doc.name = command.arguments.value("name", std::string());
+            changed = true;
+        }
+        if (command.arguments.contains("duration"))
+        {
+            const float v = command.arguments.value("duration", doc.duration);
+            if (v < 0.01f)
+            {
+                error = "'duration' must be at least 0.01 seconds.";
+                return false;
+            }
+            doc.duration = v;
+            changed = true;
+        }
+        if (command.arguments.contains("fps"))
+        {
+            const float v = command.arguments.value("fps", doc.fps);
+            if (v < 1.0f)
+            {
+                error = "'fps' must be at least 1.";
+                return false;
+            }
+            doc.fps = v;
+            changed = true;
+        }
+        if (command.arguments.contains("cameraUuid"))
+        {
+            const std::string uuid = command.arguments.value("cameraUuid", std::string());
+            std::string camName;
+            if (!uuid.empty())
+            {
+                kObject *cam = manager->findObjectByUuid(uuid);
+                if (cam == nullptr || cam->getType() != NODE_TYPE_CAMERA)
+                {
+                    error = "'cameraUuid' must reference a camera object.";
+                    return false;
+                }
+                camName = cam->getName().empty() ? uuid : cam->getName();
+            }
+            doc.cameraUuid = uuid;
+            doc.cameraName = camName;
+            changed = true;
+        }
+        if (command.arguments.contains("transitionType"))
+        {
+            const std::string type = toLowerCopy(command.arguments.value("transitionType", std::string()));
+            if (type != "cut" && type != "fade" && type != "blend" && type != "fade_blend")
+            {
+                error = "'transitionType' must be cut, fade, blend or fade_blend.";
+                return false;
+            }
+            doc.transitionType = type;
+            changed = true;
+        }
+        if (command.arguments.contains("transitionDuration"))
+        {
+            const float v = command.arguments.value("transitionDuration", doc.transitionDuration);
+            if (v < 0.0f)
+            {
+                error = "'transitionDuration' must be >= 0.";
+                return false;
+            }
+            doc.transitionDuration = v;
+            changed = true;
+        }
+        if (command.arguments.contains("transitionEasing"))
+        {
+            doc.transitionEasing = command.arguments.value("transitionEasing", doc.transitionEasing);
+            changed = true;
+        }
+        if (command.arguments.contains("transitionFadeColor"))
+        {
+            kVec3 color;
+            if (!readVec3(command.arguments["transitionFadeColor"], color))
+            {
+                error = "Invalid 'transitionFadeColor' (expected [r, g, b]).";
+                return false;
+            }
+            doc.transitionFadeColor = color;
+            changed = true;
+        }
+        if (command.arguments.contains("endMode"))
+        {
+            const std::string mode = toLowerCopy(command.arguments.value("endMode", std::string()));
+            if (mode != "pause" && mode != "return")
+            {
+                error = "'endMode' must be pause or return.";
+                return false;
+            }
+            doc.endMode = mode;
+            changed = true;
+        }
+        if (command.arguments.contains("endFade"))
+        {
+            const float v = command.arguments.value("endFade", doc.endFade);
+            if (v < 0.0f)
+            {
+                error = "'endFade' must be >= 0.";
+                return false;
+            }
+            doc.endFade = v;
+            changed = true;
+        }
+        if (command.arguments.contains("endFadeColor"))
+        {
+            kVec3 color;
+            if (!readVec3(command.arguments["endFadeColor"], color))
+            {
+                error = "Invalid 'endFadeColor' (expected [r, g, b]).";
+                return false;
+            }
+            doc.endFadeColor = color;
+            changed = true;
+        }
+
+        if (changed)
+            panel->markDirty();
+        result = {{"changed", changed}, {"document", cinematicDocJson(doc)}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_add_keyframe")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        std::string uuid = command.arguments.value("objectUuid", std::string());
+        kObject *obj = nullptr;
+        if (uuid.empty())
+        {
+            obj = manager->getActiveSelectedObject();
+            if (obj)
+                uuid = obj->getUuid();
+        }
+        else
+        {
+            obj = manager->findObjectByUuid(uuid);
+        }
+        if (uuid.empty())
+        {
+            error = "Pass 'objectUuid' or select a scene object.";
+            return false;
+        }
+        if (!command.arguments.contains("property"))
+        {
+            error = "Missing required argument 'property'.";
+            return false;
+        }
+        AnimTrackProperty prop;
+        if (!cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        {
+            error = "'property' must be position, rotation, scale or lookat.";
+            return false;
+        }
+        if (!command.arguments.contains("time"))
+        {
+            error = "Missing required argument 'time'.";
+            return false;
+        }
+        const float time = command.arguments.value("time", 0.0f);
+        kVec3 value;
+        if (!command.arguments.contains("value") || !readVec3(command.arguments["value"], value))
+        {
+            error = "Invalid 'value' (expected [x, y, z]).";
+            return false;
+        }
+        std::string name = command.arguments.value("objectName", std::string());
+        if (name.empty() && obj)
+            name = obj->getName().empty() ? uuid : obj->getName();
+        if (name.empty())
+            name = uuid;
+
+        AnimationDoc &doc = panel->getDocumentMutable();
+        doc.addKeyframe(uuid, name, prop, time, value);
+        if (command.arguments.contains("easing"))
+        {
+            const AnimEasing easing = cinematicEasingFromName(command.arguments.value("easing", std::string()));
+            if (AnimTrack *track = doc.findTrack(uuid, prop))
+            {
+                for (auto &kf : track->keyframes)
+                {
+                    if (std::abs(kf.time - time) < 0.001f)
+                    {
+                        kf.easing = easing;
+                        break;
+                    }
+                }
+            }
+        }
+        panel->markDirty();
+        result = {
+            {"objectUuid", uuid},
+            {"objectName", name},
+            {"property", cinematicPropertyName(prop)},
+            {"time", time},
+            {"value", nlohmann::json::array({value.x, value.y, value.z})}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_remove_keyframe")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        std::string uuid = command.arguments.value("objectUuid", std::string());
+        if (uuid.empty())
+        {
+            if (kObject *sel = manager->getActiveSelectedObject())
+                uuid = sel->getUuid();
+        }
+        if (uuid.empty())
+        {
+            error = "Pass 'objectUuid' or select a scene object.";
+            return false;
+        }
+        AnimTrackProperty prop;
+        if (!command.arguments.contains("property") ||
+            !cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        {
+            error = "'property' must be position, rotation, scale or lookat.";
+            return false;
+        }
+        if (!command.arguments.contains("time"))
+        {
+            error = "Missing required argument 'time'.";
+            return false;
+        }
+        const float time = command.arguments.value("time", 0.0f);
+        AnimationDoc &doc = panel->getDocumentMutable();
+        AnimTrack *track = doc.findTrack(uuid, prop);
+        if (track == nullptr)
+        {
+            error = "Track not found.";
+            return false;
+        }
+        bool removed = false;
+        for (auto it = track->keyframes.begin(); it != track->keyframes.end(); ++it)
+        {
+            if (std::abs(it->time - time) < 0.005f)
+            {
+                track->keyframes.erase(it);
+                removed = true;
+                break;
+            }
+        }
+        if (!removed)
+        {
+            error = "No keyframe near that time.";
+            return false;
+        }
+        panel->markDirty();
+        result = {{"removed", true}, {"objectUuid", uuid}, {"property", cinematicPropertyName(prop)}, {"time", time}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_remove_track")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("objectUuid", std::string());
+        AnimTrackProperty prop;
+        if (uuid.empty() ||
+            !command.arguments.contains("property") ||
+            !cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        {
+            error = "Provide 'objectUuid' and a valid 'property'.";
+            return false;
+        }
+        AnimationDoc &doc = panel->getDocumentMutable();
+        bool removed = false;
+        for (auto it = doc.tracks.begin(); it != doc.tracks.end(); ++it)
+        {
+            if (it->objectUuid == uuid && it->property == prop)
+            {
+                doc.tracks.erase(it);
+                removed = true;
+                break;
+            }
+        }
+        if (!removed)
+        {
+            error = "Track not found.";
+            return false;
+        }
+        panel->markDirty();
+        result = {{"removed", true}, {"objectUuid", uuid}, {"property", cinematicPropertyName(prop)}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_add_event")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        const std::string functionName = command.arguments.value("functionName", std::string());
+        if (functionName.empty())
+        {
+            error = "Missing required argument 'functionName'.";
+            return false;
+        }
+        const float time = command.arguments.value("time", 0.0f);
+        const std::string uuid = command.arguments.value("objectUuid", std::string());
+        std::string objName;
+        if (!uuid.empty())
+        {
+            kObject *target = manager->findObjectByUuid(uuid);
+            if (target == nullptr)
+            {
+                error = "Target object not found.";
+                return false;
+            }
+            objName = target->getName().empty() ? uuid : target->getName();
+        }
+        std::string params;
+        if (command.arguments.contains("params"))
+        {
+            if (command.arguments["params"].is_string())
+                params = command.arguments["params"].get<std::string>();
+            else
+                params = command.arguments["params"].dump();
+        }
+        AnimationDoc &doc = panel->getDocumentMutable();
+        AnimEventKeyframe ev;
+        ev.time = time;
+        ev.functionName = functionName;
+        ev.params = params;
+        ev.objectUuid = uuid;
+        ev.objectName = objName;
+
+        bool replaced = false;
+        for (auto &existing : doc.events)
+        {
+            if (std::abs(existing.time - time) < 0.001f &&
+                existing.functionName == functionName &&
+                existing.objectUuid == uuid)
+            {
+                existing.params = params;
+                existing.objectName = objName;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+            doc.events.push_back(ev);
+        std::stable_sort(doc.events.begin(), doc.events.end(),
+            [](const AnimEventKeyframe &a, const AnimEventKeyframe &b) { return a.time < b.time; });
+        panel->markDirty();
+        result = {
+            {"added", true},
+            {"time", time},
+            {"functionName", functionName},
+            {"objectUuid", uuid},
+            {"objectName", objName},
+            {"params", params}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_remove_event")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        AnimationDoc &doc = panel->getDocumentMutable();
+        bool removed = false;
+        if (command.arguments.contains("index"))
+        {
+            const int index = command.arguments.value("index", -1);
+            if (index >= 0 && index < (int)doc.events.size())
+            {
+                doc.events.erase(doc.events.begin() + index);
+                removed = true;
+            }
+        }
+        else
+        {
+            const float time = command.arguments.value("time", -1.0f);
+            const std::string functionName = command.arguments.value("functionName", std::string());
+            for (auto it = doc.events.begin(); it != doc.events.end(); ++it)
+            {
+                if (std::abs(it->time - time) < 0.005f &&
+                    (functionName.empty() || it->functionName == functionName))
+                {
+                    doc.events.erase(it);
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if (!removed)
+        {
+            error = "Event not found.";
+            return false;
+        }
+        panel->markDirty();
+        result = {{"removed", true}, {"eventCount", (int)doc.events.size()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_play")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "Open a project before playing a cinematic.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        PanelGame *game = manager->panelGame;
+        if (panel == nullptr || game == nullptr)
+        {
+            error = "The Cinematic and Game panels are not available.";
+            return false;
+        }
+        std::string path = command.arguments.value("path", std::string());
+        bool saved = false;
+        if (path.empty())
+        {
+            path = panel->getFilePath();
+            if (path.empty())
+            {
+                error = "The cinematic has no file path yet; save it or pass 'path'.";
+                return false;
+            }
+            if (panel->getDocument().dirty)
+            {
+                panel->saveCurrent();
+                saved = true;
+            }
+        }
+        else
+        {
+            fs::path filePath = path;
+            if (filePath.is_relative())
+                filePath = fs::path(manager->projectPath.c_str()) / filePath;
+            std::error_code ec;
+            if (!fs::exists(filePath, ec))
+            {
+                error = "Cinematic file not found: " + filePath.string();
+                return false;
+            }
+            path = filePath.string();
+        }
+
+        if (panel->isCinematicEditing())
+            panel->setCinematicEditing(false);
+        if (game->getPlayState() == GamePlayState::Stopped)
+            game->pressPlay();
+
+        kWorld *world = manager->getWorld();
+        const bool started = playCinematicFile(world, path);
+        if (!started)
+        {
+            error = "Failed to start the cinematic: " + path;
+            return false;
+        }
+        result = {
+            {"started", true},
+            {"path", path},
+            {"saved", saved},
+            {"playState", playStateName(game->getPlayState())},
+            {"runtime", cinematicRuntimeJson()}
+        };
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_control")
+    {
+        if (!manager || !manager->panelGame)
+        {
+            error = "The Game panel is not available.";
+            return false;
+        }
+        const std::string action = toLowerCopy(command.arguments.value("action", "status"));
+        if (action == "pause")
+        {
+            pauseCinematicPlayback(true);
+        }
+        else if (action == "resume")
+        {
+            pauseCinematicPlayback(false);
+        }
+        else if (action == "stop")
+        {
+            stopCinematicPlayback();
+        }
+        else if (action == "seek")
+        {
+            if (!command.arguments.contains("time"))
+            {
+                error = "Missing 'time' for seek.";
+                return false;
+            }
+            seekCinematicPlayback(command.arguments.value("time", 0.0f));
+        }
+        else if (action == "set_speed")
+        {
+            if (!command.arguments.contains("speed"))
+            {
+                error = "Missing 'speed'.";
+                return false;
+            }
+            setCinematicPlaybackSpeed(command.arguments.value("speed", 1.0f));
+        }
+        else if (action == "set_end_mode")
+        {
+            int mode = 0;
+            if (command.arguments.contains("mode"))
+            {
+                if (command.arguments["mode"].is_number())
+                    mode = command.arguments.value("mode", 0);
+                else
+                {
+                    const std::string m = toLowerCopy(command.arguments.value("mode", std::string("pause")));
+                    if (m == "return") mode = 1;
+                    else if (m == "pause" || m == "hold") mode = 0;
+                    else
+                    {
+                        error = "'mode' must be pause or return.";
+                        return false;
+                    }
+                }
+            }
+            setCinematicPlaybackEndMode(mode);
+        }
+        else if (action != "status")
+        {
+            error = "Unknown cinematic action '" + action +
+                    "'. Expected pause, resume, stop, seek, set_speed, set_end_mode or status.";
+            return false;
+        }
+        result = {{"action", action}, {"runtime", cinematicRuntimeJson()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_cinematic_preview")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelAnimation *panel = manager->panelAnimation;
+        if (panel == nullptr)
+        {
+            error = "The Cinematic panel is not available.";
+            return false;
+        }
+        const std::string action = toLowerCopy(command.arguments.value("action", "status"));
+        const bool gameRunning = manager->panelGame &&
+                                 manager->panelGame->getPlayState() != GamePlayState::Stopped;
+        if (action == "enable")
+        {
+            if (gameRunning)
+            {
+                error = "Stop game play before entering isolated cinematic preview.";
+                return false;
+            }
+            showPanel.animationEditor = true;
+            panel->setCinematicEditing(true);
+        }
+        else if (action == "disable")
+        {
+            panel->setPreviewPlaying(false);
+            panel->setCinematicEditing(false);
+        }
+        else if (action == "play")
+        {
+            if (gameRunning)
+            {
+                error = "Stop game play before previewing a cinematic.";
+                return false;
+            }
+            showPanel.animationEditor = true;
+            panel->setPreviewPlaying(true);
+        }
+        else if (action == "pause")
+        {
+            panel->setPreviewPlaying(false);
+        }
+        else if (action == "stop")
+        {
+            panel->setPreviewPlaying(false);
+            panel->setPreviewTime(0.0f);
+        }
+        else if (action == "seek")
+        {
+            if (!command.arguments.contains("time"))
+            {
+                error = "Missing 'time' for seek.";
+                return false;
+            }
+            showPanel.animationEditor = true;
+            panel->setPreviewTime(command.arguments.value("time", 0.0f));
+        }
+        else if (action != "status")
+        {
+            error = "Unknown preview action '" + action +
+                    "'. Expected enable, disable, play, pause, stop, seek or status.";
+            return false;
+        }
+        result = {
+            {"editing", panel->isCinematicEditing()},
+            {"previewPlaying", panel->isPreviewPlaying()},
+            {"previewTime", panel->getPreviewTime()},
+            {"filePath", panel->getFilePath()}
+        };
+        return true;
+    }
+
+    // =======================================================================
+    // Particle editor / preview
+    // =======================================================================
+    if (command.tool == "kemena_particle_get")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_open")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "Open a project before opening a particle asset.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const std::string rawPath = command.arguments.value("path", std::string());
+        if (rawPath.empty())
+        {
+            error = "Missing required argument 'path'.";
+            return false;
+        }
+        fs::path filePath = rawPath;
+        if (filePath.is_relative())
+            filePath = fs::path(manager->projectPath.c_str()) / filePath;
+        std::error_code ec;
+        if (!fs::exists(filePath, ec))
+        {
+            error = "Particle file not found: " + filePath.string();
+            return false;
+        }
+        panel->openFile(filePath.string());
+        const bool preview = command.arguments.value("preview", true);
+        if (preview)
+        {
+            showPanel.particleEditor = true;
+            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath.string(), ".particle");
+            manager->updateParticlePreview(0.0f);
+        }
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_new")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        panel->newDocument();
+        if (command.arguments.contains("name"))
+        {
+            panel->getDocumentMutable().name = command.arguments.value("name", std::string());
+            panel->markDirty();
+        }
+        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+        {
+            manager->updateParticlePreview(0.0f);
+        }
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_save")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const std::string rawPath = command.arguments.value("path", std::string());
+        bool saved = false;
+        if (!rawPath.empty())
+        {
+            fs::path filePath = rawPath;
+            if (filePath.is_relative() && manager->projectOpened)
+                filePath = fs::path(manager->projectPath.c_str()) / filePath;
+            if (filePath.extension() != ".particle")
+                filePath += ".particle";
+            saved = panel->saveTo(filePath.string());
+        }
+        else
+        {
+            if (panel->getFilePath().empty())
+            {
+                error = "The particle document has no file path yet; pass 'path'.";
+                return false;
+            }
+            panel->saveCurrent();
+            saved = true;
+        }
+        if (!saved)
+        {
+            error = "Could not write the particle file.";
+            return false;
+        }
+        result = {{"saved", true}, {"path", panel->getFilePath()}};
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_set")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        ParticleDoc &doc = panel->getDocumentMutable();
+        bool changed = false;
+        try
+        {
+            if (command.arguments.contains("name"))
+            {
+                doc.name = command.arguments.value("name", std::string());
+                changed = true;
+            }
+            if (command.arguments.contains("duration"))
+            {
+                const float v = command.arguments.value("duration", doc.duration);
+                if (v < 0.01f)
+                {
+                    error = "'duration' must be at least 0.01 seconds.";
+                    return false;
+                }
+                doc.duration = v;
+                changed = true;
+            }
+            if (command.arguments.contains("looping"))
+            {
+                doc.looping = command.arguments.value("looping", true);
+                changed = true;
+            }
+            if (command.arguments.contains("emitterIndex") || command.arguments.contains("fields"))
+            {
+                const int idx = command.arguments.value("emitterIndex", -1);
+                if (idx < 0 || idx >= (int)doc.emitters.size())
+                {
+                    error = "'emitterIndex' is out of range.";
+                    return false;
+                }
+                if (command.arguments.contains("fields"))
+                {
+                    std::string fieldError;
+                    if (!applyParticleEmitterFields(doc.emitters[idx], command.arguments["fields"], fieldError))
+                    {
+                        error = fieldError;
+                        return false;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        catch (const std::exception &ex)
+        {
+            error = std::string("Invalid particle fields: ") + ex.what();
+            return false;
+        }
+        if (changed)
+            panel->markDirty();
+        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+            manager->updateParticlePreview(0.0f);
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_add_emitter")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const std::string name = command.arguments.value("name", std::string());
+        const int index = panel->addEmitterPublic(name);
+        if (index < 0)
+        {
+            error = "Could not add an emitter.";
+            return false;
+        }
+        if (command.arguments.contains("fields"))
+        {
+            try
+            {
+                std::string fieldError;
+                if (!applyParticleEmitterFields(panel->getDocumentMutable().emitters[index],
+                                                command.arguments["fields"], fieldError))
+                {
+                    error = fieldError;
+                    return false;
+                }
+                panel->markDirty();
+            }
+            catch (const std::exception &ex)
+            {
+                error = std::string("Invalid particle fields: ") + ex.what();
+                return false;
+            }
+        }
+        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+            manager->updateParticlePreview(0.0f);
+        result = particleDocSummary(panel, manager);
+        result["index"] = index;
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_remove_emitter")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const int index = command.arguments.value("index", -1);
+        if (!panel->removeEmitterPublic(index))
+        {
+            error = "Invalid emitter index.";
+            return false;
+        }
+        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+            manager->updateParticlePreview(0.0f);
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_preview")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const std::string action = toLowerCopy(command.arguments.value("action", std::string("status")));
+        if (action == "show" || action == "play")
+        {
+            showPanel.particleEditor = true;
+            if (manager->activeMode != Manager::EditorMode::ParticlePreview)
+                manager->setEditorMode(Manager::EditorMode::ParticlePreview,
+                                       panel->getFilePath(), ".particle");
+            manager->updateParticlePreview(0.0f);
+            if (action == "play")
+                panel->setPreviewPlaying(true);
+        }
+        else if (action == "stop")
+        {
+            panel->setPreviewPlaying(false);
+        }
+        else if (action == "restart")
+        {
+            manager->restartParticlePreview();
+        }
+        else if (action != "status")
+        {
+            error = "Unknown particle preview action '" + action +
+                    "'. Expected show, play, stop, restart or status.";
+            return false;
+        }
+        result = particleDocSummary(panel, manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_particle_attach")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        PanelParticle *panel = manager->panelParticle;
+        if (panel == nullptr)
+        {
+            error = "The Particle Editor panel is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("uuid", std::string());
+        kObject *object = nullptr;
+        if (!uuid.empty())
+        {
+            object = manager->findObjectByUuid(uuid);
+            if (object == nullptr)
+            {
+                error = "No scene object with UUID " + uuid + ".";
+                return false;
+            }
+        }
+        else
+        {
+            object = manager->getActiveSelectedObject();
+        }
+        if (object == nullptr)
+        {
+            error = "Select a scene object (or pass uuid) to attach the particle system to.";
+            return false;
+        }
+        std::vector<kParticle> emitters = panel->buildRuntimeEmitters();
+        auto &particles = object->getParticles();
+        particles.clear();
+        for (kParticle &p : emitters)
+            object->addParticle(p);
+        manager->projectSaved = false;
+        manager->refreshWindowTitle();
+        if (manager->panelHierarchy)
+            manager->panelHierarchy->refreshList();
+        result = {{"attached", true},
+                  {"objectUuid", object->getUuid()},
+                  {"objectName", object->getName()},
+                  {"emitterCount", (int)emitters.size()}};
+        return true;
+    }
+
+    // =======================================================================
+    // Static lighting / probe groups
+    // =======================================================================
+    if (command.tool == "kemena_close_prefab")
+    {
+        if (!manager || !manager->prefabEditing)
+        {
+            error = "No prefab is being edited.";
+            return false;
+        }
+        const bool save = command.arguments.value("save", true);
+        manager->closePrefabEditor(save);
+        result = {{"prefabEditing", manager->prefabEditing},
+                  {"hierarchyShowsPrefab", manager->hierarchyShowsPrefab},
+                  {"saved", save}};
+        return true;
+    }
+
+    if (command.tool == "kemena_lighting_info")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        manager->ensureLightingSettingsLoaded();
+        result = lightingInfoJson(manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_set_lighting_settings")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        manager->ensureLightingSettingsLoaded();
+        LightingBakeSettings &s = manager->lightingSettings;
+        bool changed = false;
+        if (command.arguments.contains("lightmapResolution"))
+        {
+            s.lightmapResolution = std::clamp(command.arguments.value("lightmapResolution", 128), 16, 2048);
+            changed = true;
+        }
+        if (command.arguments.contains("lightmapSamples"))
+        {
+            s.lightmapSamples = std::clamp(command.arguments.value("lightmapSamples", 8), 1, 64);
+            changed = true;
+        }
+        if (command.arguments.contains("lightBounces"))
+        {
+            s.lightBounces = std::clamp(command.arguments.value("lightBounces", 2), 1, 8);
+            changed = true;
+        }
+        if (command.arguments.contains("bakeLightmaps"))
+        {
+            s.bakeLightmaps = command.arguments.value("bakeLightmaps", true);
+            changed = true;
+        }
+        if (command.arguments.contains("bakeLightProbes"))
+        {
+            s.bakeLightProbes = command.arguments.value("bakeLightProbes", true);
+            changed = true;
+        }
+        if (command.arguments.contains("bakeReflectionProbes"))
+        {
+            s.bakeReflectionProbes = command.arguments.value("bakeReflectionProbes", true);
+            changed = true;
+        }
+        if (command.arguments.contains("lightProbeSpacing"))
+        {
+            s.lightProbeSpacing = std::clamp(command.arguments.value("lightProbeSpacing", 2.0f), 0.1f, 100.0f);
+            changed = true;
+        }
+        if (command.arguments.contains("lightProbeSamples"))
+        {
+            s.lightProbeSamples = std::clamp(command.arguments.value("lightProbeSamples", 16), 1, 128);
+            changed = true;
+        }
+        if (command.arguments.contains("reflectionProbeSpacing"))
+        {
+            s.reflectionProbeSpacing = std::clamp(command.arguments.value("reflectionProbeSpacing", 4.0f), 0.1f, 100.0f);
+            changed = true;
+        }
+        if (command.arguments.contains("reflectionProbeSamples"))
+        {
+            s.reflectionProbeSamples = std::clamp(command.arguments.value("reflectionProbeSamples", 4), 1, 32);
+            changed = true;
+        }
+        if (command.arguments.contains("reflectionProbeResolution"))
+        {
+            s.reflectionProbeResolution = std::clamp(command.arguments.value("reflectionProbeResolution", 32), 8, 256);
+            changed = true;
+        }
+        if (!changed)
+        {
+            error = "Provide at least one lighting setting.";
+            return false;
+        }
+        manager->saveLightingSettings();
+        result = lightingInfoJson(manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_generate_lighting")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        if (manager->worldLoading)
+        {
+            error = "Wait for the world to finish loading.";
+            return false;
+        }
+        if (manager->hierarchyShowsPrefab)
+        {
+            error = "Exit prefab editing before generating lighting.";
+            return false;
+        }
+        manager->ensureLightingSettingsLoaded();
+        manager->generateLighting();
+        result = lightingInfoJson(manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_clear_lighting")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        const std::string target = toLowerCopy(command.arguments.value("target", ""));
+        if (target == "lightmaps")
+            manager->clearLightmaps();
+        else if (target == "lightprobes" || target == "light_probes")
+            manager->clearLightProbes();
+        else if (target == "reflectionprobes" || target == "reflection_probes")
+            manager->clearReflectionProbes();
+        else
+        {
+            error = "Invalid target. Expected lightmaps, light_probes or reflection_probes.";
+            return false;
+        }
+        result = lightingInfoJson(manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_set_object_static")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("uuid", "");
+        kObject *object = manager->findObjectByUuid(uuid);
+        if (!object)
+        {
+            error = "No scene object with UUID " + uuid + ".";
+            return false;
+        }
+        const bool isStatic = command.arguments.value("static", true);
+        object->setStatic(isStatic);
+        manager->projectSaved = false;
+        manager->refreshWindowTitle();
+        result = {{"uuid", uuid}, {"name", object->getName()}, {"isStatic", isStatic}};
+        return true;
+    }
+
+    if (command.tool == "kemena_create_probe_group")
+    {
+        if (!manager || !manager->projectOpened)
+        {
+            error = "No project is open.";
+            return false;
+        }
+        const std::string type = toLowerCopy(command.arguments.value("type", "light"));
+        if (type == "light" || type == "lightprobe" || type == "light_probe")
+            manager->createLightProbeGroup();
+        else if (type == "reflection" || type == "reflectionprobe" || type == "reflection_probe")
+            manager->createReflectionProbeGroup();
+        else
+        {
+            error = "Invalid type. Expected light or reflection.";
+            return false;
+        }
+        result = lightingInfoJson(manager);
+        return true;
+    }
+
+    if (command.tool == "kemena_add_probes")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        kObject *selected = manager->getActiveSelectedObject();
+        kLightProbeGroup *lightGroup = dynamic_cast<kLightProbeGroup *>(selected);
+        kReflectionProbeGroup *reflectionGroup = dynamic_cast<kReflectionProbeGroup *>(selected);
+        if (!lightGroup && !reflectionGroup)
+        {
+            error = "Select a Light Probe Group or Reflection Probe Group first.";
+            return false;
+        }
+        const std::string mode = toLowerCopy(command.arguments.value("mode", "single"));
+        if (mode != "single" && mode != "auto")
+        {
+            error = "Invalid mode. Expected single or auto.";
+            return false;
+        }
+        const int count = std::clamp(command.arguments.value("count", 1), 1, 64);
+        kObject *group = lightGroup ? (kObject *)lightGroup : (kObject *)reflectionGroup;
+
+        auto probeCount = [&]() -> int
+        {
+            int n = 0;
+            for (kObject *child : group->getChildren())
+            {
+                if (lightGroup)
+                {
+                    if (dynamic_cast<kLightProbe *>(child))
+                        ++n;
+                }
+                else if (dynamic_cast<kReflectionProbe *>(child))
+                    ++n;
+            }
+            return n;
+        };
+
+        const int before = probeCount();
+        for (int i = 0; i < count; ++i)
+        {
+            if (mode == "single")
+            {
+                if (lightGroup)
+                    manager->addLightProbeToSelectedGroup();
+                else
+                    manager->addReflectionProbeToSelectedGroup();
+            }
+            else
+            {
+                if (lightGroup)
+                    manager->autoAddLightProbesToSelectedGroup();
+                else
+                    manager->autoAddReflectionProbesToSelectedGroup();
+            }
+        }
+        const int after = probeCount();
+        result = lightingInfoJson(manager);
+        result["probeGroupUuid"] = group->getUuid();
+        result["probeGroupName"] = group->getName();
+        result["mode"] = mode;
+        result["added"] = after - before;
+        result["probeCount"] = after;
+        return true;
+    }
+
+    if (command.tool == "kemena_set_probe_influence")
+    {
+        if (!manager)
+        {
+            error = "Editor is not available.";
+            return false;
+        }
+        const std::string uuid = command.arguments.value("uuid", "");
+        if (uuid.empty())
+        {
+            error = "Missing required argument 'uuid'.";
+            return false;
+        }
+        kObject *target = manager->findObjectByUuid(uuid);
+        if (!target)
+        {
+            error = "No scene object with UUID " + uuid + ".";
+            return false;
+        }
+        const bool targetIsProbe =
+            dynamic_cast<kLightProbe *>(target) != nullptr ||
+            dynamic_cast<kReflectionProbe *>(target) != nullptr;
+        const bool targetIsGroup =
+            dynamic_cast<kLightProbeGroup *>(target) != nullptr ||
+            dynamic_cast<kReflectionProbeGroup *>(target) != nullptr;
+        if (!targetIsProbe && !targetIsGroup)
+        {
+            error = "The UUID must identify a Light/Reflection Probe or a probe group.";
+            return false;
+        }
+
+        const bool setRadius = command.arguments.contains("radius");
+        const bool setLayerMask = command.arguments.contains("layerMask") ||
+                                  command.arguments.contains("layers");
+        if (!setRadius && !setLayerMask)
+        {
+            error = "Provide at least one of radius, layerMask or layers.";
+            return false;
+        }
+
+        float radius = 0.0f;
+        if (setRadius)
+            radius = std::max(0.0f, command.arguments.value("radius", 0.0f));
+
+        uint32_t layerMask = 0xFFFFFFFFu;
+        if (command.arguments.contains("layers"))
+        {
+            const auto &layerArray = command.arguments["layers"];
+            if (!layerArray.is_array())
+            {
+                error = "'layers' must be an array of layer names.";
+                return false;
+            }
+            layerMask = 0u;
+            for (const auto &entry : layerArray)
+            {
+                if (!entry.is_string())
+                {
+                    error = "'layers' must contain only layer-name strings.";
+                    return false;
+                }
+                const std::string layerName = entry.get<std::string>();
+                int layerIndex = -1;
+                for (size_t i = 0; i < manager->layerSettings.layers.size() && i < 32; ++i)
+                {
+                    if (manager->layerSettings.layers[i] == layerName)
+                    {
+                        layerIndex = (int)i;
+                        break;
+                    }
+                }
+                if (layerIndex < 0)
+                {
+                    error = "Unknown layer '" + layerName + "'.";
+                    return false;
+                }
+                layerMask |= (1u << layerIndex);
+            }
+        }
+        else if (command.arguments.contains("layerMask"))
+        {
+            layerMask = command.arguments.value("layerMask", 0xFFFFFFFFu);
+        }
+
+        std::vector<kObject *> probes;
+        if (targetIsProbe)
+        {
+            probes.push_back(target);
+        }
+        else
+        {
+            std::function<void(kObject *)> collect = [&](kObject *node)
+            {
+                if (!node)
+                    return;
+                if (dynamic_cast<kLightProbe *>(node) != nullptr ||
+                    dynamic_cast<kReflectionProbe *>(node) != nullptr)
+                    probes.push_back(node);
+                for (kObject *child : node->getChildren())
+                    collect(child);
+            };
+            for (kObject *child : target->getChildren())
+                collect(child);
+        }
+        if (probes.empty())
+        {
+            error = "No probes were found under that group.";
+            return false;
+        }
+
+        nlohmann::json updated = nlohmann::json::array();
+        for (kObject *probeObject : probes)
+        {
+            if (kLightProbe *lightProbe = dynamic_cast<kLightProbe *>(probeObject))
+            {
+                if (setRadius)
+                    lightProbe->setInfluenceRadius(radius);
+                if (setLayerMask)
+                    lightProbe->setAffectLayerMask(layerMask);
+                updated.push_back({
+                    {"uuid", lightProbe->getUuid()},
+                    {"name", lightProbe->getName()},
+                    {"type", "light_probe"},
+                    {"radius", lightProbe->getInfluenceRadius()},
+                    {"affectLayerMask", lightProbe->getAffectLayerMask()}});
+            }
+            else if (kReflectionProbe *reflectionProbe = dynamic_cast<kReflectionProbe *>(probeObject))
+            {
+                if (setRadius)
+                    reflectionProbe->setInfluenceRadius(radius);
+                if (setLayerMask)
+                    reflectionProbe->setAffectLayerMask(layerMask);
+                updated.push_back({
+                    {"uuid", reflectionProbe->getUuid()},
+                    {"name", reflectionProbe->getName()},
+                    {"type", "reflection_probe"},
+                    {"radius", reflectionProbe->getInfluenceRadius()},
+                    {"affectLayerMask", reflectionProbe->getAffectLayerMask()}});
+            }
+        }
+
+        manager->projectSaved = false;
+        manager->refreshWindowTitle();
+        result = {{"updated", updated.size()}, {"probes", updated}};
         return true;
     }
 
