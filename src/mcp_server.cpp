@@ -1614,11 +1614,15 @@ nlohmann::json McpServer::buildToolList()
             {"type", "object"},
             {"properties", {
                 {"lightmapResolution", {{"type", "integer"},
-                    {"description", "Lightmap edge length in pixels (16-2048)."}}},
+                    {"description", "Lightmap edge length in pixels (power of two, 32-4096)."}}},
                 {"lightmapSamples", {{"type", "integer"},
-                    {"description", "Indirect samples per lightmap texel (1-64)."}}},
+                    {"description", "Path samples per lightmap texel (direct + indirect, 1-64)."}}},
                 {"lightBounces", {{"type", "integer"},
-                    {"description", "Direct + indirect path length (1-8)."}}},
+                    {"description", "Direct + indirect path length (1-64)."}}},
+                {"lightmapDenoiser", {{"type", "integer"},
+                    {"description", "Indirect lightmap denoiser (0 = none, 1 = Gaussian, 2 = Bilateral, 3 = A-Trous, 4 = Median, 5 = BM3D, 6 = LFBM5D, 7 = Non-Local Means). Runs on the selected OpenCL device."}}},
+                {"bakeDevice", {{"type", "integer"},
+                    {"description", "OpenCL bake device: 0 = CPU OpenCL runtime, 1 = GPU OpenCL device. Falls back to legacy CPU when OpenCL is unavailable."}}},
                 {"bakeLightmaps", {{"type", "boolean"}, {"description", "Bake lightmaps."}}},
                 {"bakeLightProbes", {{"type", "boolean"}, {"description", "Bake light probes."}}},
                 {"bakeReflectionProbes", {{"type", "boolean"},
@@ -1686,13 +1690,17 @@ nlohmann::json McpServer::buildToolList()
         {"title", "Create Probe Group"},
         {"description",
          "Create and select a Light Probe Group or Reflection Probe Group at the "
-         "editor's current creation position. Scale the group to define its volume."},
+         "editor's current creation position. Scale the group to define its volume. "
+         "probeSize sets the size of probes in the group; it controls Auto Add "
+         "placement spacing and the influence radius of probes created in the group."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
                 {"type", {{"type", "string"},
                     {"description", "Group kind."},
-                    {"enum", nlohmann::json::array({"light", "reflection"})}}}}},
+                    {"enum", nlohmann::json::array({"light", "reflection"})}}},
+                {"probeSize", {{"type", "number"},
+                    {"description", "Probe size / auto-placement spacing in world units (>= 0.05)."}}}}},
             {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
                          {"openWorldHint", false}}}});
@@ -1722,9 +1730,11 @@ nlohmann::json McpServer::buildToolList()
         {"name", "kemena_set_probe_influence"},
         {"title", "Set Probe Influence"},
         {"description",
-         "Set the influence radius and/or affected mesh-layer mask of a light or "
-         "reflection probe. Passing a probe-group UUID updates every probe under "
-         "that group. A radius of 0 means unlimited."},
+         "Set the influence radius, group probe size and/or affected mesh-layer "
+         "mask of a light or reflection probe. Passing a probe-group UUID updates "
+         "every probe under that group; probeSize sets the group's probe size "
+         "(auto-placement spacing and default influence radius for new probes). "
+         "A radius of 0 means unlimited."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
@@ -1732,6 +1742,8 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Probe or probe-group UUID."}}},
                 {"radius", {{"type", "number"},
                     {"description", "Influence radius in world units; 0 = unlimited."}}},
+                {"probeSize", {{"type", "number"},
+                    {"description", "Probe size for a probe group (>= 0.05 world units)."}}},
                 {"layerMask", {{"type", "integer"},
                     {"description", "Bitmask of mesh layers this probe affects."}}},
                 {"layers", {{"type", "array"},

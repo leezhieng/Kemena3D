@@ -17,6 +17,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 
 #include <kemena/kwindow.h>
 #include <kemena/kworld.h>
@@ -49,7 +50,7 @@
 #include "panel_animation.h"
 #include "panel_particle.h"
 #include "panel_gui.h"
-#include "lighting_baker.h"
+#include <kemena/lighting_baker.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -268,10 +269,25 @@ public:
     void setIconGizmoSize(float size);
     /** @brief Returns the current node gizmo icon billboard size. */
     float getIconGizmoSize() const { return iconGizmoSize; }
+    /** @brief Sets the visual radius of probe preview spheres. */
+    void setProbeGizmoSize(float size);
+    /** @brief Returns the visual radius of probe preview spheres. */
+    float getProbeGizmoSize() const { return probeGizmoSize; }
     kObject *findObjectByUuid(const kString &uuid);
     void deleteSelectedObjects();
     void duplicateSelectedObjects();
     std::vector<TransformState> captureSelectedTransforms();
+
+    /**
+     * @brief Marks the static geometry octree of every active renderer dirty.
+     *
+     * The world, game, particle-preview and prefab renderers each keep their
+     * own octree. Any scene mutation that adds, removes, reparents or transforms
+     * a mesh must invalidate all of them — otherwise a newly added static mesh
+     * is missing from the cached visibility set and is culled (the object
+     * "disappears") until some unrelated action happens to rebuild the octree.
+     */
+    void dirtySceneOctrees();
 
     // --- Accessors ----------------------------------------------------------
     kWindow *getWindow() { return window; }
@@ -370,11 +386,29 @@ public:
     kReflectionProbeGroup *getSelectedReflectionProbeGroup();
     void addLightProbeToSelectedGroup();
     void autoAddLightProbesToSelectedGroup();
+    void clearLightProbesInSelectedGroup();
     void addReflectionProbeToSelectedGroup();
     void autoAddReflectionProbesToSelectedGroup();
+    void clearReflectionProbesInSelectedGroup();
 
-    /** @brief Bake lightmaps and probes for the current world. */
-    void generateLighting();
+    /**
+     * @brief Bake lightmaps and probes for the current world.
+     *
+     * By default the bake runs on a worker thread so the editor stays
+     * responsive; call updateLightingBake() each frame and
+     * drawLightingBakeOverlay() to show the modal progress bar. Pass
+     * @p blocking = true to run the bake inline on the calling thread (used by
+     * MCP tool calls that need the result immediately).
+     */
+    void generateLighting(bool blocking = false);
+    /** @brief Advances a background lighting bake and applies its result when finished. */
+    void updateLightingBake();
+    /** @brief Draws the modal "Baking Lighting" progress overlay while a bake is active. */
+    void drawLightingBakeOverlay();
+    /** @brief True while a background lighting bake is running. */
+    bool isLightingBakeActive() const { return lightingBakeActive; }
+    /** @brief Requests cancellation of the active lighting bake. */
+    void cancelLightingBake();
     void clearLightmaps();
     void clearLightProbes();
     void clearReflectionProbes();
@@ -1228,6 +1262,21 @@ public:
     int lightingLightProbeCount = 0;
     int lightingReflectionProbeCount = 0;
 
+    // --- Asynchronous lighting bake ----------------------------------------
+    bool lightingBakeActive = false;               ///< Worker bake is in flight.
+    bool lightingBakePopupOpened = false;          ///< Progress modal is open.
+    float lightingBakeDisplayProgress = 0.0f;      ///< Snapshot of worker progress (main thread).
+    kString lightingBakeDisplayStatus;             ///< Snapshot of worker status (main thread).
+    std::chrono::steady_clock::time_point lightingBakeStartTime;
+    std::unique_ptr<LightingBakeJob> lightingBakeJob; ///< Scene snapshot owned by the worker.
+    std::thread lightingBakeThread;                ///< Bake worker thread.
+    std::mutex lightingBakeMutex;                  ///< Guards progress/status/result hand-off.
+    std::atomic<bool> lightingBakeCancel{false};   ///< Set by the Cancel button / lifecycle.
+    std::atomic<bool> lightingBakeDone{false};     ///< Set when the worker finishes.
+    LightingBakeResult lightingBakeWorkerResult;   ///< Result produced by the worker.
+    float lightingBakeSharedProgress = 0.0f;       ///< Worker-written progress (guarded).
+    std::string lightingBakeSharedStatus;          ///< Worker-written status (guarded).
+
     kTerrainManager *terrainManager = nullptr;
     kCamera *editorCamera = nullptr;
     kCamera *defaultGameCamera = nullptr;
@@ -1352,6 +1401,10 @@ public:
     /// and pushed to every renderer (editor, game, prefab). Persisted per-project
     /// (Config/project.json -> "icon_gizmo_size").
     float iconGizmoSize = 0.5f;
+    /// Visual radius of the light/reflection probe preview spheres
+    /// (Config/project.json -> "probe_gizmo_size"). Independent from the
+    /// probe group's influence radius / probe size.
+    float probeGizmoSize = 0.5f;
 
     /// World viewport overlay toggles (Preview Settings dropdown). Both default
     /// to on; they only affect the editor viewport, never the game.
@@ -1423,6 +1476,25 @@ private:
     kString lightingCacheProject;
     bool lightingSettingsLoaded = false;
     bool lightingCacheLoaded = false;
+
+    /** @brief Applies a completed bake result, refreshes textures/cache/UI. */
+    void finishLightingBake(LightingBakeResult &result,
+                            std::chrono::steady_clock::time_point startTime);
+    /** @brief Cancels and joins an active bake before scene objects are destroyed. */
+    void cancelLightingBakeAndWait();
+    /**
+     * @brief Effective linear diffuse albedo of a material for GI bounces.
+     *
+     * Multiplies the material diffuse colour by the average colour of its
+     * albedo/diffuse texture (decoded from sRGB to linear) when the texture
+     * pixels are available in the project. Falls back to the flat material
+     * colour for untextured materials.
+     */
+    kVec3 resolveMaterialAlbedo(kMaterial *material);
+    /** @brief Effective linear emissive radiance of a material (colour + emissive map average). */
+    kVec3 resolveMaterialEmissive(kMaterial *material);
+    /** @brief Averages a project texture's pixels in linear space. */
+    bool sampleMaterialTextureAverage(kTexture *texture, kVec3 &outAverage);
 
     kString checkAssetType(const fs::path &p);
     void startBatchImport(const std::vector<ImportTask> &tasks);

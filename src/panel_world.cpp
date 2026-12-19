@@ -206,6 +206,19 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
         if (gui->isItemHovered())
             gui->setItemTooltip("Show the transform gizmo, probe gizmos and debug overlays");
 
+        ImGui::Separator();
+        ImGui::TextUnformatted("Probe Size");
+        ImGui::Separator();
+        float probeSize = manager->probeGizmoSize;
+        gui->setNextItemWidth(180.0f);
+        if (gui->sliderFloat("##ProbeGizmoSize", &probeSize, 0.05f, 2.0f, "%.2f"))
+            manager->setProbeGizmoSize(probeSize);
+        if (gui->isItemHovered())
+            ImGui::SetTooltip("Visual radius of the probe gizmo spheres (independent from the probe influence radius / distance)");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##ProbeGizmoSize"))
+            manager->setProbeGizmoSize(0.5f);
+
         // Live physics cost. If Step is high while Awake is non-zero, the cost
         // is moving-body contact/solver work; when Awake drops to 0 the pile has
         // gone to sleep and the step should collapse.
@@ -344,6 +357,18 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
                     else if (kMesh *hovMesh = dynamic_cast<kMesh *>(hovObj))
                         if (hovMesh->getSerializeType() == "terrain")
                             hovObj = nullptr;
+                }
+
+                // Material drops only target renderable geometry. Light, camera,
+                // audio and empty-object gizmo billboards are pickable too, but
+                // applying a material to them would overwrite the editor gizmo
+                // icon material (the gizmo would change/disappear).
+                if (hovObj && info.type == "material")
+                {
+                    const kNodeType hovType = hovObj->getType();
+                    if (hovType != kNodeType::NODE_TYPE_MESH &&
+                        hovType != kNodeType::NODE_TYPE_DECAL)
+                        hovObj = nullptr;
                 }
 
                 manager->dragHoverObjectUuid = hovObj ? hovObj->getUuid() : kString("");
@@ -1103,6 +1128,7 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
                 auto after = manager->captureSelectedTransforms();
                 manager->undoRedo.push(std::make_unique<TransformCommand>(
                     manager, gizmoStartStates, std::move(after)));
+                manager->dirtySceneOctrees();
                 manager->projectSaved = false;
                 manager->refreshWindowTitle();
             }

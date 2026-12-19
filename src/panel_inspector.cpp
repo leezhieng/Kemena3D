@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <map>
 #include <regex>
 #include <functional>
 #include <unordered_set>
@@ -671,11 +672,805 @@ static bool beginPropTable(kGuiManager *gui, const char *id)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Inspector property clipboard + right-click context menus
+//
+// Copy/paste is supported at three granularities:
+//   * an individual component of a vector / colour field (e.g. Position X)
+//   * a whole property (e.g. Position)
+//   * a whole section (e.g. Transform / Mesh)
+//
+// The clipboard lives at file scope so it survives a change of selection:
+// copy from one object, select another object, then paste.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+enum class PropClipKind
+{
+    None = 0,
+    Number,
+    Int,
+    Vec2,
+    Vec3,
+    Vec4,
+    Bool,
+    Section
+};
+
+struct PropClipboard
+{
+    PropClipKind kind = PropClipKind::None;
+    std::string label;
+    nlohmann::json value;
+};
+
+PropClipboard g_propClip;
+
+// Per-row state shared between propLabel() and the widget helper drawn after it.
+std::string g_propRowKey;
+bool g_propRowKeyValid = false;
+bool g_propMenuRequested = false;
+ImVec2 g_propMenuPos(0.0f, 0.0f);
+bool g_propLastPasted = false;
+
+// Per-section state used by section-wide copy / paste.
+bool g_propSectionActive = false;
+std::string g_propSectionName;
+std::map<std::string, int> g_propSectionKeyCounts;
+nlohmann::json g_propSectionCaptured = nlohmann::json::object();
+bool g_propSectionCopyRequested = false;
+nlohmann::json g_propSectionPasteMap = nlohmann::json();
+
+std::string propIdToLabel(const char *id)
+{
+    std::string s = id ? id : "";
+    size_t pos = s.find("##");
+    if (pos == 0)
+        s = s.substr(2);
+    else if (pos != std::string::npos)
+        s = s.substr(0, pos);
+    else if (!s.empty() && s[0] == '#')
+        s.erase(0, 1);
+    if (s.empty())
+        s = "Value";
+    return s;
+}
+
+PropClipKind propClipFloatKind(int count)
+{
+    switch (count)
+    {
+    case 2: return PropClipKind::Vec2;
+    case 3: return PropClipKind::Vec3;
+    case 4: return PropClipKind::Vec4;
+    default: return PropClipKind::None;
+    }
+}
+
+bool propClipIsNumber()
+{
+    return g_propClip.kind == PropClipKind::Number && g_propClip.value.is_number();
+}
+
+bool propClipIsBool()
+{
+    return g_propClip.kind == PropClipKind::Bool && g_propClip.value.is_boolean();
+}
+
+bool propClipIsInt()
+{
+    return g_propClip.kind == PropClipKind::Int && g_propClip.value.is_number_integer();
+}
+
+bool propClipIsFloats(int count)
+{
+    return g_propClip.kind == propClipFloatKind(count) &&
+           g_propClip.value.is_array() &&
+           (int)g_propClip.value.size() == count;
+}
+
+void propClipSetText(const nlohmann::json &value)
+{
+    if (value.is_string())
+        ImGui::SetClipboardText(value.get_ref<const std::string &>().c_str());
+    else
+        ImGui::SetClipboardText(value.dump().c_str());
+}
+
+void propClipCopyNumber(const std::string &label, float v)
+{
+    g_propClip.kind = PropClipKind::Number;
+    g_propClip.label = label;
+    g_propClip.value = v;
+    propClipSetText(g_propClip.value);
+}
+
+bool propClipPasteNumber(float &out)
+{
+    if (!propClipIsNumber())
+        return false;
+    out = g_propClip.value.get<float>();
+    return true;
+}
+
+void propClipCopyBool(const std::string &label, bool v)
+{
+    g_propClip.kind = PropClipKind::Bool;
+    g_propClip.label = label;
+    g_propClip.value = v;
+    propClipSetText(g_propClip.value);
+}
+
+bool propClipPasteBool(bool &out)
+{
+    if (!propClipIsBool())
+        return false;
+    out = g_propClip.value.get<bool>();
+    return true;
+}
+
+void propClipCopyInt(const std::string &label, int v)
+{
+    g_propClip.kind = PropClipKind::Int;
+    g_propClip.label = label;
+    g_propClip.value = v;
+    propClipSetText(g_propClip.value);
+}
+
+bool propClipPasteInt(int &out)
+{
+    if (!propClipIsInt())
+        return false;
+    out = g_propClip.value.get<int>();
+    return true;
+}
+
+void propClipCopyFloats(const std::string &label, const float *v, int count)
+{
+    PropClipKind kind = propClipFloatKind(count);
+    if (kind == PropClipKind::None)
+        return;
+    g_propClip.kind = kind;
+    g_propClip.label = label;
+    g_propClip.value = nlohmann::json::array();
+    for (int i = 0; i < count; ++i)
+        g_propClip.value.push_back(v[i]);
+    propClipSetText(g_propClip.value);
+}
+
+bool propClipPasteFloats(float *v, int count)
+{
+    if (!propClipIsFloats(count))
+        return false;
+    for (int i = 0; i < count; ++i)
+    {
+        if (!g_propClip.value[i].is_number())
+            return false;
+    }
+    float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < count; ++i)
+        tmp[i] = g_propClip.value[i].get<float>();
+    for (int i = 0; i < count; ++i)
+        v[i] = tmp[i];
+    return true;
+}
+
+bool propJsonToFloatArray(const nlohmann::json &j, float *out, int count)
+{
+    if (!j.is_array() || (int)j.size() != count)
+        return false;
+    for (int i = 0; i < count; ++i)
+        if (!j[i].is_number())
+            return false;
+    for (int i = 0; i < count; ++i)
+        out[i] = j[i].get<float>();
+    return true;
+}
+
+// Generates a per-section key. Repeated captions within the same section get a
+// "#2", "#3"... suffix so a section copy never collides between two rows that
+// share a caption (e.g. three "Bright Threshold" rows in the Camera section).
+std::string propSectionKeyFor(const std::string &key)
+{
+    if (!g_propSectionActive)
+        return key;
+    int count = ++g_propSectionKeyCounts[key];
+    if (count <= 1)
+        return key;
+    return key + "#" + std::to_string(count);
+}
+
+void propSectionCapture(const std::string &secKey, const nlohmann::json &value)
+{
+    if (!g_propSectionActive)
+        return;
+    g_propSectionCaptured[secKey] = value;
+}
+
+bool propSectionTryPaste(const std::string &secKey, nlohmann::json &out)
+{
+    if (!g_propSectionActive || !g_propSectionPasteMap.is_object())
+        return false;
+    auto it = g_propSectionPasteMap.find(secKey);
+    if (it == g_propSectionPasteMap.end())
+        return false;
+    out = *it;
+    g_propSectionPasteMap.erase(it);
+    return true;
+}
+
+void endPropSection()
+{
+    if (!g_propSectionActive)
+        return;
+
+    if (g_propSectionCopyRequested)
+    {
+        g_propClip.kind = PropClipKind::Section;
+        g_propClip.label = g_propSectionName;
+        g_propClip.value = g_propSectionCaptured;
+        if (g_propClip.value.is_object() && !g_propClip.value.empty())
+            propClipSetText(g_propClip.value);
+    }
+
+    g_propSectionActive = false;
+    g_propSectionName.clear();
+    g_propSectionKeyCounts.clear();
+    g_propSectionCaptured = nlohmann::json::object();
+    g_propSectionCopyRequested = false;
+    g_propSectionPasteMap = nlohmann::json();
+    g_propRowKeyValid = false;
+    g_propMenuRequested = false;
+}
+
+// Ends a property table and drops any caption that was not consumed by a
+// property helper (e.g. a Material combo row), so a later unlabelled widget
+// cannot accidentally inherit the previous row's clipboard key.
+void propTableEnd(kGuiManager *gui)
+{
+    g_propRowKeyValid = false;
+    g_propMenuRequested = false;
+    gui->tableEnd();
+}
+
+bool drawPropScalarMenu(const std::string &label, float *v)
+{
+    bool changed = false;
+    if (ImGui::MenuItem(("Copy " + label).c_str()))
+        propClipCopyNumber(label, *v);
+    if (ImGui::MenuItem(("Paste " + label).c_str(), nullptr, false, propClipIsNumber()))
+    {
+        float nv = *v;
+        if (propClipPasteNumber(nv))
+        {
+            *v = nv;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool drawPropBoolMenu(const std::string &label, bool *v)
+{
+    bool changed = false;
+    if (ImGui::MenuItem(("Copy " + label).c_str()))
+        propClipCopyBool(label, *v);
+    if (ImGui::MenuItem(("Paste " + label).c_str(), nullptr, false, propClipIsBool()))
+    {
+        bool nv = *v;
+        if (propClipPasteBool(nv))
+        {
+            *v = nv;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool drawPropIntMenu(const std::string &label, int *v)
+{
+    bool changed = false;
+    if (ImGui::MenuItem(("Copy " + label).c_str()))
+        propClipCopyInt(label, *v);
+    if (ImGui::MenuItem(("Paste " + label).c_str(), nullptr, false, propClipIsInt()))
+    {
+        int nv = *v;
+        if (propClipPasteInt(nv))
+        {
+            *v = nv;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool drawPropVecMenu(const std::string &label, float *v, int count, int activeComp,
+                     const char *const *compNames = nullptr)
+{
+    static const char *defaultCompNames[4] = {"X", "Y", "Z", "W"};
+    if (compNames == nullptr)
+        compNames = defaultCompNames;
+
+    bool changed = false;
+
+    auto drawComponent = [&](int i)
+    {
+        std::string compLabel = label + " " + compNames[i];
+        if (ImGui::MenuItem(("Copy " + compLabel).c_str()))
+            propClipCopyNumber(compLabel, v[i]);
+        if (ImGui::MenuItem(("Paste " + compLabel).c_str(), nullptr, false, propClipIsNumber()))
+        {
+            float nv = v[i];
+            if (propClipPasteNumber(nv))
+            {
+                v[i] = nv;
+                changed = true;
+            }
+        }
+    };
+
+    auto drawWhole = [&]()
+    {
+        if (ImGui::MenuItem(("Copy " + label).c_str()))
+            propClipCopyFloats(label, v, count);
+        if (ImGui::MenuItem(("Paste " + label).c_str(), nullptr, false, propClipIsFloats(count)))
+        {
+            if (propClipPasteFloats(v, count))
+                changed = true;
+        }
+    };
+
+    if (activeComp >= 0 && activeComp < count)
+    {
+        drawComponent(activeComp);
+        ImGui::Separator();
+    }
+    drawWhole();
+    ImGui::Separator();
+    for (int i = 0; i < count; ++i)
+    {
+        if (i == activeComp)
+            continue;
+        drawComponent(i);
+    }
+    return changed;
+}
+
+// --- Property widget helpers ------------------------------------------------
+// These mirror kGuiManager drag/colour/checkbox widgets but attach the
+// copy/paste context menu and participate in section copy/paste.
+
+bool propFieldFloat(const char *id, float *v, float speed = 1.0f, float min = 0.0f,
+                    float max = 0.0f, const char *fmt = "%.3f")
+{
+    g_propLastPasted = false;
+    bool changed = ImGui::DragFloat(id, v, speed, min, max, fmt);
+
+    // Capture item state before any popup menu items overwrite LastItemData.
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropScalarMenu(key, v))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        if (jv.is_number())
+        {
+            *v = jv.get<float>();
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, *v);
+    return changed;
+}
+
+bool propFieldVecN(const char *id, float *v, int count, float speed, float min, float max,
+                   const char *fmt, const char *const *compNames)
+{
+    g_propLastPasted = false;
+    bool changed = false;
+    if (count == 2)
+        changed = ImGui::DragFloat2(id, v, speed, min, max, fmt);
+    else if (count == 4)
+        changed = ImGui::DragFloat4(id, v, speed, min, max, fmt);
+    else
+        changed = ImGui::DragFloat3(id, v, speed, min, max, fmt);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+    ImVec2 itemMin = ImGui::GetItemRectMin();
+    ImVec2 itemMax = ImGui::GetItemRectMax();
+
+    int activeComp = -1;
+    if (widgetRightClicked && count > 1)
+    {
+        float w = (itemMax.x - itemMin.x) / (float)count;
+        if (w > 0.0f)
+        {
+            int c = (int)((ImGui::GetIO().MousePos.x - itemMin.x) / w);
+            activeComp = std::clamp(c, 0, count - 1);
+        }
+    }
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropVecMenu(key, v, count, activeComp, compNames))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (propJsonToFloatArray(jv, tmp, count))
+        {
+            for (int i = 0; i < count; ++i)
+                v[i] = tmp[i];
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    nlohmann::json cap = nlohmann::json::array();
+    for (int i = 0; i < count; ++i)
+        cap.push_back(v[i]);
+    propSectionCapture(secKey, cap);
+    return changed;
+}
+
+bool propFieldVec2(const char *id, float v[2], float speed = 1.0f, float min = 0.0f,
+                   float max = 0.0f, const char *fmt = "%.3f")
+{
+    return propFieldVecN(id, v, 2, speed, min, max, fmt, nullptr);
+}
+
+bool propFieldVec3(const char *id, float v[3], float speed = 1.0f, float min = 0.0f,
+                   float max = 0.0f, const char *fmt = "%.3f")
+{
+    return propFieldVecN(id, v, 3, speed, min, max, fmt, nullptr);
+}
+
+bool propFieldColor3(const char *id, float v[3])
+{
+    static const char *channelNames[4] = {"R", "G", "B", "A"};
+    g_propLastPasted = false;
+    bool changed = ImGui::ColorEdit3(id, v);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropVecMenu(key, v, 3, -1, channelNames))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        float tmp[3] = {0.0f, 0.0f, 0.0f};
+        if (propJsonToFloatArray(jv, tmp, 3))
+        {
+            for (int i = 0; i < 3; ++i)
+                v[i] = tmp[i];
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, nlohmann::json::array({v[0], v[1], v[2]}));
+    return changed;
+}
+
+bool propFieldColor4(const char *id, float v[4])
+{
+    static const char *channelNames[4] = {"R", "G", "B", "A"};
+    g_propLastPasted = false;
+    bool changed = ImGui::ColorEdit4(id, v);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropVecMenu(key, v, 4, -1, channelNames))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (propJsonToFloatArray(jv, tmp, 4))
+        {
+            for (int i = 0; i < 4; ++i)
+                v[i] = tmp[i];
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, nlohmann::json::array({v[0], v[1], v[2], v[3]}));
+    return changed;
+}
+
+bool propFieldBool(const char *id, bool *v)
+{
+    g_propLastPasted = false;
+    bool changed = ImGui::Checkbox(id, v);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropBoolMenu(key, v))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        if (jv.is_boolean())
+        {
+            *v = jv.get<bool>();
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, *v);
+    return changed;
+}
+
+bool propFieldSliderFloat(const char *id, float *v, float min, float max, const char *fmt = "%.3f")
+{
+    g_propLastPasted = false;
+    bool changed = ImGui::SliderFloat(id, v, min, max, fmt);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropScalarMenu(key, v))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        if (jv.is_number())
+        {
+            *v = jv.get<float>();
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, *v);
+    return changed;
+}
+
+bool propFieldInt(const char *id, int *v, float speed = 1.0f, int min = 0, int max = 0,
+                  const char *fmt = "%d")
+{
+    g_propLastPasted = false;
+    bool changed = ImGui::DragInt(id, v, speed, min, max, fmt);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropIntMenu(key, v))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        if (jv.is_number())
+        {
+            *v = (int)std::lround(jv.get<double>());
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, *v);
+    return changed;
+}
+
+bool propFieldSliderInt(const char *id, int *v, int min, int max, const char *fmt = "%d")
+{
+    g_propLastPasted = false;
+    bool changed = ImGui::SliderInt(id, v, min, max, fmt);
+
+    bool widgetHovered = ImGui::IsItemHovered();
+    bool widgetRightClicked = widgetHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    ImGuiID widgetId = ImGui::GetItemID();
+
+    std::string key = (g_propRowKeyValid && !g_propRowKey.empty()) ? g_propRowKey : propIdToLabel(id);
+    g_propRowKeyValid = false;
+    std::string secKey = propSectionKeyFor(key);
+
+    bool openMenu = g_propMenuRequested || widgetRightClicked;
+    g_propMenuRequested = false;
+    if (openMenu)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    ImGui::PushID((int)(widgetId & 0x7FFFFFFF));
+    if (openMenu)
+        ImGui::OpenPopup("##PropCtx");
+    if (openMenu || ImGui::IsPopupOpen("##PropCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##PropCtx"))
+    {
+        if (drawPropIntMenu(key, v))
+            changed = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    nlohmann::json jv;
+    if (propSectionTryPaste(secKey, jv))
+    {
+        if (jv.is_number())
+        {
+            *v = (int)std::lround(jv.get<double>());
+            changed = true;
+            g_propLastPasted = true;
+        }
+    }
+
+    propSectionCapture(secKey, *v);
+    return changed;
+}
+
+} // namespace
+
 static void propLabel(kGuiManager *gui, const char *label)
 {
+    // A caption is only valid for the widget drawn directly after it.
+    g_propMenuRequested = false;
+    g_propRowKeyValid = false;
+
     gui->tableNextRow();
     gui->tableSetColumnIndex(0);
     gui->alignTextToFramePadding();
+
+    ImVec2 labelMin = ImGui::GetCursorScreenPos();
+    std::string labelStr = label ? label : "";
+    ImVec2 labelSize = ImGui::CalcTextSize(labelStr.c_str());
+
     gui->text(label);
     if (gui->isItemHovered() && gui->calcTextSize(label).x > gui->getColumnWidth())
     {
@@ -683,19 +1478,84 @@ static void propLabel(kGuiManager *gui, const char *label)
         gui->textUnformatted(label);
         gui->endTooltip();
     }
+
+    // Right-clicking the caption opens the copy/paste menu for the widget
+    // drawn next in column 1 (the helper consumes g_propMenuRequested).
+    if (!labelStr.empty() &&
+        ImGui::IsMouseHoveringRect(labelMin,
+            ImVec2(labelMin.x + labelSize.x, labelMin.y + labelSize.y)) &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        g_propMenuRequested = true;
+        g_propMenuPos = ImGui::GetIO().MousePos;
+    }
+
+    g_propRowKey = labelStr;
+    g_propRowKeyValid = true;
+
     gui->tableSetColumnIndex(1);
     gui->setNextItemWidth(-FLT_MIN);
 }
 
 // Collapsing section header whose title turns orange when the section's
-// properties differ from the prefab template (dirty).
+// properties differ from the prefab template (dirty). Also hosts the
+// section-wide Copy Section / Paste Section context menu.
 static bool sectionHeader(kGuiManager *gui, const char *label, bool dirty)
 {
+    endPropSection();
+
     if (dirty)
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.0f, 1.0f)); // yellow/orange
     bool open = gui->collapsingHeader(label, ImGuiTreeNodeFlags_DefaultOpen);
     if (dirty)
         ImGui::PopStyleColor();
+
+    bool headerHovered = gui->isItemHovered();
+    bool rightClicked = headerHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    if (rightClicked)
+        g_propMenuPos = ImGui::GetIO().MousePos;
+
+    bool copyReq = false;
+    bool pasteReq = false;
+    ImGui::PushID(label);
+    if (rightClicked)
+        ImGui::OpenPopup("##SectionCtx");
+    if (rightClicked || ImGui::IsPopupOpen("##SectionCtx"))
+        ImGui::SetNextWindowPos(g_propMenuPos, ImGuiCond_Appearing);
+    if (ImGui::BeginPopup("##SectionCtx"))
+    {
+        if (ImGui::MenuItem("Copy Section", nullptr, false, open))
+            copyReq = true;
+        bool canPaste = open &&
+                        g_propClip.kind == PropClipKind::Section &&
+                        g_propClip.value.is_object() &&
+                        !g_propClip.value.empty();
+        if (ImGui::MenuItem("Paste Section", nullptr, false, canPaste))
+            pasteReq = true;
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    if (open)
+    {
+        g_propSectionActive = true;
+        g_propSectionName = label ? label : "";
+        g_propSectionKeyCounts.clear();
+        g_propSectionCaptured = nlohmann::json::object();
+        g_propSectionCopyRequested = copyReq;
+        g_propSectionPasteMap = pasteReq ? g_propClip.value : nlohmann::json();
+    }
+    else
+    {
+        g_propSectionActive = false;
+        g_propSectionName.clear();
+        g_propSectionKeyCounts.clear();
+        g_propSectionCaptured = nlohmann::json::object();
+        g_propSectionCopyRequested = false;
+        g_propSectionPasteMap = nlohmann::json();
+    }
+
     return open;
 }
 
@@ -704,7 +1564,7 @@ static bool sectionHeader(kGuiManager *gui, const char *label, bool dirty)
 // ---------------------------------------------------------------------------
 static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
 {
-    if (!gui->collapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!sectionHeader(gui, "Transform", false))
         return;
 
     bool isStatic = obj->getStatic();
@@ -724,12 +1584,15 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         float p[3] = {pos.x, pos.y, pos.z};
 
         propLabel(gui, "Position");
-        if (gui->dragFloat3("##Pos", p, 0.1f))
+        bool posPasted = false;
+        if (propFieldVec3("##Pos", p, 0.1f))
         {
             // Use force-setter so the editor can always author the transform.
             obj->setPositionForced(kVec3(p[0], p[1], p[2]));
+            mgr->dirtySceneOctrees();
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
+            posPasted = g_propLastPasted;
         }
         if (gui->isItemActivated())
             s_posBefore = posPreEdit;
@@ -737,6 +1600,17 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         {
             kVec3 after = obj->getPosition();
             kVec3 before = s_posBefore;
+            kObject *cap = obj;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, before]()
+                { cap->setPositionForced(before); },
+                [cap, after]()
+                { cap->setPositionForced(after); }));
+        }
+        else if (posPasted)
+        {
+            kVec3 after = obj->getPosition();
+            kVec3 before = posPreEdit;
             kObject *cap = obj;
             mgr->undoRedo.push(std::make_unique<PropertyCommand>(
                 [cap, before]()
@@ -758,12 +1632,15 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
                 r[i] = 0.0f;
 
         propLabel(gui, "Rotation");
-        if (gui->dragFloat3("##Rot", r, 0.5f))
+        bool rotPasted = false;
+        if (propFieldVec3("##Rot", r, 0.5f))
         {
             // Use force-setter so the editor can always author the transform.
             obj->setRotationForced(kQuat(glm::radians(kVec3(r[0], r[1], r[2]))));
+            mgr->dirtySceneOctrees();
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
+            rotPasted = g_propLastPasted;
         }
         if (gui->isItemActivated())
             s_rotBefore = eulerPreEdit;
@@ -771,6 +1648,17 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         {
             kVec3 after = obj->getRotationEuler();
             kVec3 before = s_rotBefore;
+            kObject *cap = obj;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, before]()
+                { cap->setRotationForced(kQuat(glm::radians(before))); },
+                [cap, after]()
+                { cap->setRotationForced(kQuat(glm::radians(after))); }));
+        }
+        else if (rotPasted)
+        {
+            kVec3 after = obj->getRotationEuler();
+            kVec3 before = eulerPreEdit;
             kObject *cap = obj;
             mgr->undoRedo.push(std::make_unique<PropertyCommand>(
                 [cap, before]()
@@ -789,12 +1677,15 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         float s[3] = {scl.x, scl.y, scl.z};
 
         propLabel(gui, "Scale");
-        if (gui->dragFloat3("##Scl", s, 0.01f, 0.001f, 10000.0f))
+        bool sclPasted = false;
+        if (propFieldVec3("##Scl", s, 0.01f, 0.001f, 10000.0f))
         {
             // Use force-setter so the editor can always author the transform.
             obj->setScaleForced(kVec3(s[0], s[1], s[2]));
+            mgr->dirtySceneOctrees();
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
+            sclPasted = g_propLastPasted;
         }
         if (gui->isItemActivated())
             s_scaleBefore = sclPreEdit;
@@ -809,9 +1700,20 @@ static void drawTransformSection(kGuiManager *gui, kObject *obj, Manager *mgr)
                 [cap, after]()
                 { cap->setScaleForced(after); }));
         }
+        else if (sclPasted)
+        {
+            kVec3 after = obj->getScale();
+            kVec3 before = sclPreEdit;
+            kObject *cap = obj;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, before]()
+                { cap->setScaleForced(before); },
+                [cap, after]()
+                { cap->setScaleForced(after); }));
+        }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 }
 
 // ---------------------------------------------------------------------------
@@ -849,7 +1751,7 @@ static void drawDecalSection(kGuiManager *gui, kDecal *decal, Manager *mgr, bool
             for (size_t i = 0; i < mgr->layerSettings.layers.size() && i < 32; ++i)
             {
                 bool on = (mask & (1u << i)) != 0u;
-                if (ImGui::Checkbox(mgr->layerSettings.layers[i].c_str(), &on))
+                if (propFieldBool(mgr->layerSettings.layers[i].c_str(), &on))
                 {
                     if (on) mask |= (1u << i);
                     else    mask &= ~(1u << i);
@@ -880,7 +1782,7 @@ static void drawDecalSection(kGuiManager *gui, kDecal *decal, Manager *mgr, bool
         propLabel(gui, "Surface Offset");
         float offset = decal->getSurfaceOffset();
         gui->setNextItemWidth(-FLT_MIN);
-        if (ImGui::DragFloat("##DecalOffset", &offset, 0.001f, 0.0f, 1.0f, "%.3f"))
+        if (propFieldFloat("##DecalOffset", &offset, 0.001f, 0.0f, 1.0f, "%.3f"))
         {
             float before = decal->getSurfaceOffset();
             float after = offset;
@@ -993,7 +1895,7 @@ static void drawDecalSection(kGuiManager *gui, kDecal *decal, Manager *mgr, bool
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     gui->spacing();
     gui->textDisabled("Renders as a flat quad.");
@@ -1147,7 +2049,7 @@ static void drawMeshSection(kGuiManager *gui, kMesh *mesh, Manager *mgr, PanelTe
     propLabel(gui, "Cast Shadow");
     bool castShadow = mesh->getCastShadow();
     bool prevCastShadow = castShadow;
-    if (gui->checkbox("##CastShadow", &castShadow))
+    if (propFieldBool("##CastShadow", &castShadow))
     {
         mesh->setCastShadow(castShadow);
         kMesh *cap = mesh;
@@ -1163,7 +2065,7 @@ static void drawMeshSection(kGuiManager *gui, kMesh *mesh, Manager *mgr, PanelTe
     propLabel(gui, "Receive Shadow");
     bool receiveShadow = mesh->getReceiveShadow();
     bool prevReceiveShadow = receiveShadow;
-    if (gui->checkbox("##ReceiveShadow", &receiveShadow))
+    if (propFieldBool("##ReceiveShadow", &receiveShadow))
     {
         mesh->setReceiveShadow(receiveShadow);
         kMesh *cap = mesh;
@@ -1176,7 +2078,7 @@ static void drawMeshSection(kGuiManager *gui, kMesh *mesh, Manager *mgr, PanelTe
             { cap->setReceiveShadow(after); }));
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     // --- Terrain tools (only for terrain meshes) ---
     if (isTerrain && panelTerrain)
@@ -1226,8 +2128,8 @@ static void drawMeshSection(kGuiManager *gui, kMesh *mesh, Manager *mgr, PanelTe
                 sculpt.mode = static_cast<kTerrain::BrushMode>(currentMode);
                 sculpt.affectedTile = nullptr;
             }
-            ImGui::SliderFloat("Brush Radius", &sculpt.radius, 0.5f, 50.0f, "%.1f");
-            ImGui::SliderFloat("Brush Strength", &sculpt.strength, 0.01f, 1.0f, "%.2f");
+            propFieldSliderFloat("Brush Radius", &sculpt.radius, 0.5f, 50.0f, "%.1f");
+            propFieldSliderFloat("Brush Strength", &sculpt.strength, 0.01f, 1.0f, "%.2f");
             if (sculpt.mode == kTerrain::BrushMode::Flatten)
                 ImGui::Text("Flatten target: %.2f (sampled on first click)", sculpt.flattenHeight);
         }
@@ -1333,10 +2235,10 @@ static void drawMeshSection(kGuiManager *gui, kMesh *mesh, Manager *mgr, PanelTe
         gui->spacing();
 
         // Common paint controls (strength & fade)
-        if (gui->dragFloat("Strength", &paint.strength, 0.01f, 0.0f, 5.0f, "%.2f"))
+        if (propFieldFloat("Strength", &paint.strength, 0.01f, 0.0f, 5.0f, "%.2f"))
             paint.strength = glm::max(0.0f, paint.strength);
 
-        if (gui->dragFloat("Fade", &paint.fade, 0.01f, 0.0f, 1.0f, "%.2f"))
+        if (propFieldFloat("Fade", &paint.fade, 0.01f, 0.0f, 1.0f, "%.2f"))
             paint.fade = glm::clamp(paint.fade, 0.0f, 1.0f);
 
         // Mask texture selection (optional)
@@ -1474,7 +2376,7 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         float fov = cam->getFOV();
         float fovPreEdit = fov;
         propLabel(gui, "FOV");
-        if (gui->dragFloat("##FOV", &fov, 0.5f, 1.0f, 179.0f, "%.1f deg"))
+        if (propFieldFloat("##FOV", &fov, 0.5f, 1.0f, 179.0f, "%.1f deg"))
             cam->setFOV(fov);
         if (gui->isItemActivated())
             s_fovBefore = fovPreEdit;
@@ -1497,7 +2399,7 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         float nearClip = cam->getNearClip();
         float nearPreEdit = nearClip;
         propLabel(gui, "Near Clip");
-        if (gui->dragFloat("##Near", &nearClip, 0.01f, 0.001f, 10000.0f, "%.3f"))
+        if (propFieldFloat("##Near", &nearClip, 0.01f, 0.001f, 10000.0f, "%.3f"))
             cam->setNearClip(nearClip);
         if (gui->isItemActivated())
             s_nearBefore = nearPreEdit;
@@ -1520,7 +2422,7 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         float farClip = cam->getFarClip();
         float farPreEdit = farClip;
         propLabel(gui, "Far Clip");
-        if (gui->dragFloat("##Far", &farClip, 1.0f, 0.1f, 100000.0f, "%.1f"))
+        if (propFieldFloat("##Far", &farClip, 1.0f, 0.1f, 100000.0f, "%.1f"))
             cam->setFarClip(farClip);
         if (gui->isItemActivated())
             s_farBefore = farPreEdit;
@@ -1574,271 +2476,271 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         bool changed = false;
 
         propLabel(gui, "HDR");
-        changed |= gui->checkbox("##CamHDR", &fx.hdr);
+        changed |= propFieldBool("##CamHDR", &fx.hdr);
         if (fx.hdr)
         {
             propLabel(gui, "Auto Exposure");
-            changed |= gui->checkbox("##CamAutoExposure", &fx.autoExposure);
+            changed |= propFieldBool("##CamAutoExposure", &fx.autoExposure);
             if (fx.autoExposure)
             {
                 propLabel(gui, "AE Key");
                 gui->setNextItemWidth(150.0f);
-                changed |= ImGui::SliderFloat("##CamAEKey", &fx.autoExposureKey, 0.05f, 1.0f, "%.2f");
+                changed |= propFieldSliderFloat("##CamAEKey", &fx.autoExposureKey, 0.05f, 1.0f, "%.2f");
                 propLabel(gui, "AE Min");
                 gui->setNextItemWidth(150.0f);
-                changed |= ImGui::SliderFloat("##CamAEMin", &fx.autoExposureMin, 0.05f, 4.0f, "%.2f");
+                changed |= propFieldSliderFloat("##CamAEMin", &fx.autoExposureMin, 0.05f, 4.0f, "%.2f");
                 propLabel(gui, "AE Max");
                 gui->setNextItemWidth(150.0f);
-                changed |= ImGui::SliderFloat("##CamAEMax", &fx.autoExposureMax, 0.5f, 20.0f, "%.2f");
+                changed |= propFieldSliderFloat("##CamAEMax", &fx.autoExposureMax, 0.5f, 20.0f, "%.2f");
                 propLabel(gui, "AE Speed");
                 gui->setNextItemWidth(150.0f);
-                changed |= ImGui::SliderFloat("##CamAESpeed", &fx.autoExposureSpeed, 0.1f, 10.0f, "%.2f");
+                changed |= propFieldSliderFloat("##CamAESpeed", &fx.autoExposureSpeed, 0.1f, 10.0f, "%.2f");
             }
             else
             {
                 propLabel(gui, "Exposure");
                 gui->setNextItemWidth(150.0f);
-                changed |= ImGui::SliderFloat("##CamExposure", &fx.exposure, 0.2f, 4.0f, "%.2f");
+                changed |= propFieldSliderFloat("##CamExposure", &fx.exposure, 0.2f, 4.0f, "%.2f");
             }
         }
 
         propLabel(gui, "SSAO");
-        changed |= gui->checkbox("##CamSSAO", &fx.ssao);
+        changed |= propFieldBool("##CamSSAO", &fx.ssao);
         if (fx.ssao)
         {
             propLabel(gui, "AO Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSAORadius", &fx.ssaoRadius, 0.1f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSAORadius", &fx.ssaoRadius, 0.1f, 3.0f, "%.2f");
             propLabel(gui, "AO Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSAOStrength", &fx.ssaoIntensity, 0.1f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSAOStrength", &fx.ssaoIntensity, 0.1f, 4.0f, "%.2f");
             propLabel(gui, "AO Resolution");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSAORes", &fx.ssaoResolution, 0.25f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSAORes", &fx.ssaoResolution, 0.25f, 2.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("AO buffer resolution relative to the screen (1 = native, 2 = supersampled).");
             propLabel(gui, "AO Blur");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSAOBlur", &fx.ssaoBlur, 0, 3);
+            changed |= propFieldSliderInt("##CamSSAOBlur", &fx.ssaoBlur, 0, 3);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Depth-aware bilateral blur radius on the AO buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
         }
 
         propLabel(gui, "SSR");
-        changed |= gui->checkbox("##CamSSR", &fx.ssr);
+        changed |= propFieldBool("##CamSSR", &fx.ssr);
         if (fx.ssr)
         {
             propLabel(gui, "SSR Distance");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSRDist", &fx.ssrMaxDistance, 1.0f, 80.0f, "%.0f");
+            changed |= propFieldSliderFloat("##CamSSRDist", &fx.ssrMaxDistance, 1.0f, 80.0f, "%.0f");
             propLabel(gui, "SSR Steps");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSRSteps", &fx.ssrSteps, 4, 64);
+            changed |= propFieldSliderInt("##CamSSRSteps", &fx.ssrSteps, 4, 64);
             propLabel(gui, "SSR Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSRIntensity", &fx.ssrIntensity, 0.02f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSRIntensity", &fx.ssrIntensity, 0.02f, 1.0f, "%.2f");
             propLabel(gui, "SSR Resolution");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSRRes", &fx.ssrResolution, 0.25f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSRRes", &fx.ssrResolution, 0.25f, 2.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("SSR buffer resolution relative to the screen (1 = native, 2 = supersampled).");
             propLabel(gui, "SSR Blur");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSRBlur", &fx.ssrBlur, 0, 3);
+            changed |= propFieldSliderInt("##CamSSRBlur", &fx.ssrBlur, 0, 3);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Depth-aware bilateral blur radius on the SSR buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
             propLabel(gui, "SSR Thickness");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSRThickness", &fx.ssrThickness, 0.05f, 8.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSRThickness", &fx.ssrThickness, 0.05f, 8.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Max view-space depth gap accepted as an SSR hit. Larger catches thicker occluders; smaller avoids halos.");
             propLabel(gui, "SSR Edge Fade");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSREdgeFade", &fx.ssrEdgeFade, 0.0f, 0.25f, "%.3f");
+            changed |= propFieldSliderFloat("##CamSSREdgeFade", &fx.ssrEdgeFade, 0.0f, 0.25f, "%.3f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Fade SSR out near the screen border to hide rays that leave the view. 0 = off.");
         }
 
         propLabel(gui, "SSGI");
-        changed |= gui->checkbox("##CamSSGI", &fx.ssgi);
+        changed |= propFieldBool("##CamSSGI", &fx.ssgi);
         if (fx.ssgi)
         {
             propLabel(gui, "GI Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSGIRadius", &fx.ssgiRadius, 0.5f, 6.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSGIRadius", &fx.ssgiRadius, 0.5f, 6.0f, "%.2f");
             propLabel(gui, "GI Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSGIStrength", &fx.ssgiIntensity, 0.1f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSGIStrength", &fx.ssgiIntensity, 0.1f, 3.0f, "%.2f");
             propLabel(gui, "GI Resolution");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSGIRes", &fx.ssgiResolution, 0.25f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSGIRes", &fx.ssgiResolution, 0.25f, 2.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("SSGI buffer resolution relative to the screen (1 = native, 2 = supersampled).");
             propLabel(gui, "GI Rays");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSGIRays", &fx.ssgiRays, 8, 64);
+            changed |= propFieldSliderInt("##CamSSGIRays", &fx.ssgiRays, 8, 64);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Hemisphere rays per pixel; more rays reduce noise.");
             propLabel(gui, "GI Steps");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSGISteps", &fx.ssgiSteps, 4, 16);
+            changed |= propFieldSliderInt("##CamSSGISteps", &fx.ssgiSteps, 4, 16);
             propLabel(gui, "GI Blur");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSGIBlur", &fx.ssgiBlur, 0, 3);
+            changed |= propFieldSliderInt("##CamSSGIBlur", &fx.ssgiBlur, 0, 3);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Box-blur radius on the SSGI buffer in texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).");
         }
 
         propLabel(gui, "Contact Shadows");
-        changed |= gui->checkbox("##CamContactShadows", &fx.contactShadows);
+        changed |= propFieldBool("##CamContactShadows", &fx.contactShadows);
         if (fx.contactShadows)
         {
             propLabel(gui, "Contact Distance");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamContactDistance", &fx.contactShadowDistance, 0.05f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamContactDistance", &fx.contactShadowDistance, 0.05f, 2.0f, "%.2f");
             propLabel(gui, "Contact Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamContactStrength", &fx.contactShadowIntensity, 0.0f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamContactStrength", &fx.contactShadowIntensity, 0.0f, 1.0f, "%.2f");
             propLabel(gui, "Contact Thickness");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamContactThickness", &fx.contactShadowThickness, 0.02f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamContactThickness", &fx.contactShadowThickness, 0.02f, 1.0f, "%.2f");
             propLabel(gui, "Contact Steps");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamContactSteps", &fx.contactShadowSteps, 4, 32);
+            changed |= propFieldSliderInt("##CamContactSteps", &fx.contactShadowSteps, 4, 32);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Depth ray-march steps towards the primary directional light.");
         }
 
         propLabel(gui, "Bloom");
-        changed |= gui->checkbox("##CamBloom", &fx.bloom);
+        changed |= propFieldBool("##CamBloom", &fx.bloom);
         if (fx.bloom)
         {
             propLabel(gui, "Bloom Threshold");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamBloomThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamBloomThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
             propLabel(gui, "Bloom Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamBloomStrength", &fx.bloomIntensity, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamBloomStrength", &fx.bloomIntensity, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Bloom Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamBloomRadius", &fx.bloomRadius, 0.5f, 6.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamBloomRadius", &fx.bloomRadius, 0.5f, 6.0f, "%.2f");
             propLabel(gui, "Bloom Resolution");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamBloomRes", &fx.bloomResolution, 0.25f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamBloomRes", &fx.bloomResolution, 0.25f, 1.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Bloom target resolution relative to the screen.");
         }
 
         propLabel(gui, "Lens Flare");
-        changed |= gui->checkbox("##CamLensFlare", &fx.lensFlare);
+        changed |= propFieldBool("##CamLensFlare", &fx.lensFlare);
         if (fx.lensFlare)
         {
             propLabel(gui, "Flare Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFlareStrength", &fx.lensFlareIntensity, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFlareStrength", &fx.lensFlareIntensity, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Flare Ghosts");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamFlareGhosts", &fx.lensFlareGhosts, 1, 8);
+            changed |= propFieldSliderInt("##CamFlareGhosts", &fx.lensFlareGhosts, 1, 8);
             propLabel(gui, "Flare Spread");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFlareSpread", &fx.lensFlareSpread, 0.2f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFlareSpread", &fx.lensFlareSpread, 0.2f, 3.0f, "%.2f");
             propLabel(gui, "Bright Threshold");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFlareThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFlareThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Brightness above which pixels feed bloom, lens flare and lens dirt. Shared with Bloom.");
         }
 
         propLabel(gui, "Lens Dirt");
-        changed |= gui->checkbox("##CamLensDirt", &fx.lensDirt);
+        changed |= propFieldBool("##CamLensDirt", &fx.lensDirt);
         if (fx.lensDirt)
         {
             propLabel(gui, "Dirt Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDirtStrength", &fx.lensDirtIntensity, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDirtStrength", &fx.lensDirtIntensity, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Dirt Scale");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDirtScale", &fx.lensDirtScale, 0.2f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDirtScale", &fx.lensDirtScale, 0.2f, 3.0f, "%.2f");
             propLabel(gui, "Bright Threshold");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDirtThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDirtThreshold", &fx.bloomThreshold, 0.0f, 4.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Procedural dirt modulated by light above this threshold. Shared with Bloom.");
         }
 
         propLabel(gui, "Water Drops / Rain");
-        changed |= gui->checkbox("##CamWaterDrops", &fx.waterDrops);
+        changed |= propFieldBool("##CamWaterDrops", &fx.waterDrops);
         if (fx.waterDrops)
         {
             propLabel(gui, "Drop Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDropStrength", &fx.waterDropIntensity, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDropStrength", &fx.waterDropIntensity, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Drop Density");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDropDensity", &fx.waterDropDensity, 0.0f, 1.5f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDropDensity", &fx.waterDropDensity, 0.0f, 1.5f, "%.2f");
             propLabel(gui, "Drop Speed");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDropSpeed", &fx.waterDropSpeed, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDropSpeed", &fx.waterDropSpeed, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Rain");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamRain", &fx.waterRain, 0.0f, 1.5f, "%.2f");
+            changed |= propFieldSliderFloat("##CamRain", &fx.waterRain, 0.0f, 1.5f, "%.2f");
         }
 
         propLabel(gui, "Depth of Field");
-        changed |= gui->checkbox("##CamDoF", &fx.depthOfField);
+        changed |= propFieldBool("##CamDoF", &fx.depthOfField);
         if (fx.depthOfField)
         {
             propLabel(gui, "Focus Distance");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDoFFocus", &fx.dofFocusDistance, 0.5f, 60.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDoFFocus", &fx.dofFocusDistance, 0.5f, 60.0f, "%.2f");
             propLabel(gui, "Focus Range");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDoFRange", &fx.dofFocusRange, 0.1f, 30.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamDoFRange", &fx.dofFocusRange, 0.1f, 30.0f, "%.2f");
             propLabel(gui, "Blur Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamDoFBlur", &fx.dofIntensity, 0.0f, 40.0f, "%.1f px");
+            changed |= propFieldSliderFloat("##CamDoFBlur", &fx.dofIntensity, 0.0f, 40.0f, "%.1f px");
             propLabel(gui, "Samples");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamDoFSamples", &fx.dofSamples, 4, 32);
+            changed |= propFieldSliderInt("##CamDoFSamples", &fx.dofSamples, 4, 32);
         }
 
         propLabel(gui, "Motion Blur (Vector)");
-        changed |= gui->checkbox("##CamMotionBlur", &fx.motionBlur);
+        changed |= propFieldBool("##CamMotionBlur", &fx.motionBlur);
         if (fx.motionBlur)
         {
             propLabel(gui, "Blur Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamMotionStrength", &fx.motionBlurStrength, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamMotionStrength", &fx.motionBlurStrength, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Samples");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamMotionSamples", &fx.motionBlurSamples, 2, 16);
+            changed |= propFieldSliderInt("##CamMotionSamples", &fx.motionBlurSamples, 2, 16);
             if (gui->isItemHovered())
                 gui->setItemTooltip("Camera-motion vectors are reprojected from the previous frame.");
         }
 
         propLabel(gui, "Fog Scattering");
-        changed |= gui->checkbox("##CamFogScattering", &fx.fogScattering);
+        changed |= propFieldBool("##CamFogScattering", &fx.fogScattering);
         if (fx.fogScattering)
         {
             propLabel(gui, "Fog Density");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFogDensity", &fx.fogDensity, 0.0001f, 0.2f, "%.4f");
+            changed |= propFieldSliderFloat("##CamFogDensity", &fx.fogDensity, 0.0001f, 0.2f, "%.4f");
             propLabel(gui, "Fog Start");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFogStart", &fx.fogStart, 0.0f, 100.0f, "%.1f");
+            changed |= propFieldSliderFloat("##CamFogStart", &fx.fogStart, 0.0f, 100.0f, "%.1f");
             propLabel(gui, "Fog Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFogStrength", &fx.fogIntensity, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFogStrength", &fx.fogIntensity, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Anisotropy");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFogAnisotropy", &fx.fogAnisotropy, -0.9f, 0.9f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFogAnisotropy", &fx.fogAnisotropy, -0.9f, 0.9f, "%.2f");
             propLabel(gui, "Sun Scatter");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFogSun", &fx.fogSunStrength, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFogSun", &fx.fogSunStrength, 0.0f, 3.0f, "%.2f");
             {
                 float fogCol[3] = {fx.fogColorR, fx.fogColorG, fx.fogColorB};
                 propLabel(gui, "Fog Color");
-                if (ImGui::ColorEdit3("##CamFogColor", fogCol))
+                if (propFieldColor3("##CamFogColor", fogCol))
                 {
                     fx.fogColorR = fogCol[0];
                     fx.fogColorG = fogCol[1];
@@ -1849,39 +2751,39 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         }
 
         propLabel(gui, "Refraction");
-        changed |= gui->checkbox("##CamRefraction", &fx.refraction);
+        changed |= propFieldBool("##CamRefraction", &fx.refraction);
         if (fx.refraction)
         {
             propLabel(gui, "Refraction Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamRefractionStrength", &fx.refractionStrength, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamRefractionStrength", &fx.refractionStrength, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Ripple Scale");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamRefractionScale", &fx.refractionScale, 1.0f, 20.0f, "%.1f");
+            changed |= propFieldSliderFloat("##CamRefractionScale", &fx.refractionScale, 1.0f, 20.0f, "%.1f");
             propLabel(gui, "Ripple Speed");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamRefractionSpeed", &fx.refractionSpeed, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamRefractionSpeed", &fx.refractionSpeed, 0.0f, 3.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Screen-space refraction: animated procedural ripple distortion.");
         }
 
         propLabel(gui, "Subsurface Scattering");
-        changed |= gui->checkbox("##CamSubsurface", &fx.subsurface);
+        changed |= propFieldBool("##CamSubsurface", &fx.subsurface);
         if (fx.subsurface)
         {
             propLabel(gui, "Scatter Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSSStrength", &fx.sssStrength, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamSSSStrength", &fx.sssStrength, 0.0f, 2.0f, "%.2f");
             propLabel(gui, "Scatter Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamSSSRadius", &fx.sssRadius, 0.0f, 32.0f, "%.1f px");
+            changed |= propFieldSliderFloat("##CamSSSRadius", &fx.sssRadius, 0.0f, 32.0f, "%.1f px");
             propLabel(gui, "Scatter Samples");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamSSSSamples", &fx.sssSamples, 4, 24);
+            changed |= propFieldSliderInt("##CamSSSSamples", &fx.sssSamples, 4, 24);
             {
                 float sssCol[3] = {fx.sssColorR, fx.sssColorG, fx.sssColorB};
                 propLabel(gui, "Scatter Color");
-                if (ImGui::ColorEdit3("##CamSSSColor", sssCol))
+                if (propFieldColor3("##CamSSSColor", sssCol))
                 {
                     fx.sssColorR = sssCol[0];
                     fx.sssColorG = sssCol[1];
@@ -1894,107 +2796,107 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         }
 
         propLabel(gui, "Vignette");
-        changed |= gui->checkbox("##CamVignette", &fx.vignette);
+        changed |= propFieldBool("##CamVignette", &fx.vignette);
         if (fx.vignette)
         {
             propLabel(gui, "Vignette Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamVignetteStrength", &fx.vignetteStrength, 0.0f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamVignetteStrength", &fx.vignetteStrength, 0.0f, 1.0f, "%.2f");
             propLabel(gui, "Vignette Radius");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamVignetteRadius", &fx.vignetteRadius, 0.0f, 1.5f, "%.2f");
+            changed |= propFieldSliderFloat("##CamVignetteRadius", &fx.vignetteRadius, 0.0f, 1.5f, "%.2f");
             propLabel(gui, "Vignette Softness");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamVignetteSoftness", &fx.vignetteSoftness, 0.01f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamVignetteSoftness", &fx.vignetteSoftness, 0.01f, 1.0f, "%.2f");
         }
 
         propLabel(gui, "Fisheye");
-        changed |= gui->checkbox("##CamFisheye", &fx.fisheye);
+        changed |= propFieldBool("##CamFisheye", &fx.fisheye);
         if (fx.fisheye)
         {
             propLabel(gui, "Fisheye Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamFisheyeStrength", &fx.fisheyeStrength, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamFisheyeStrength", &fx.fisheyeStrength, 0.0f, 2.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Barrel/fisheye lens distortion; corners are preserved.");
         }
 
         propLabel(gui, "FXAA");
-        changed |= gui->checkbox("##CamFXAA", &fx.fxaa);
+        changed |= propFieldBool("##CamFXAA", &fx.fxaa);
         if (gui->isItemHovered())
             gui->setItemTooltip("Final-pass FXAA edge smoothing. Does not require camera motion.");
 
         propLabel(gui, "TAA");
-        changed |= gui->checkbox("##CamTAA", &fx.taa);
+        changed |= propFieldBool("##CamTAA", &fx.taa);
         if (gui->isItemHovered())
             gui->setItemTooltip("Temporal AA: sub-pixel camera jitter plus reprojected history. Can ghost on fast motion or camera cuts.");
         if (fx.taa)
         {
             propLabel(gui, "TAA Blend");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamTAABlend", &fx.taaBlend, 0.0f, 0.95f, "%.2f");
+            changed |= propFieldSliderFloat("##CamTAABlend", &fx.taaBlend, 0.0f, 0.95f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("History weight. Higher is smoother but ghosts more; lower is more responsive.");
         }
 
         propLabel(gui, "Chromatic Aberration");
-        changed |= gui->checkbox("##CamChromaticAberration", &fx.chromaticAberration);
+        changed |= propFieldBool("##CamChromaticAberration", &fx.chromaticAberration);
         if (fx.chromaticAberration)
         {
             propLabel(gui, "CA Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamCAStrength", &fx.chromaticAberrationIntensity, 0.0f, 2.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamCAStrength", &fx.chromaticAberrationIntensity, 0.0f, 2.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Radial RGB channel separation; strongest toward the frame edges.");
         }
 
         propLabel(gui, "Film Grain");
-        changed |= gui->checkbox("##CamFilmGrain", &fx.filmGrain);
+        changed |= propFieldBool("##CamFilmGrain", &fx.filmGrain);
         if (fx.filmGrain)
         {
             propLabel(gui, "Grain Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGrainStrength", &fx.filmGrainIntensity, 0.0f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGrainStrength", &fx.filmGrainIntensity, 0.0f, 1.0f, "%.2f");
             propLabel(gui, "Grain Size");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGrainSize", &fx.filmGrainSize, 0.25f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGrainSize", &fx.filmGrainSize, 0.25f, 4.0f, "%.2f");
             propLabel(gui, "Grain Speed");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGrainSpeed", &fx.filmGrainSpeed, 0.0f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGrainSpeed", &fx.filmGrainSpeed, 0.0f, 4.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Animated monochrome film grain, applied after anti-aliasing.");
         }
 
         propLabel(gui, "God Rays");
-        changed |= gui->checkbox("##CamGodRays", &fx.godRays);
+        changed |= propFieldBool("##CamGodRays", &fx.godRays);
         if (fx.godRays)
         {
             propLabel(gui, "Ray Strength");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGodRayStrength", &fx.godRayIntensity, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGodRayStrength", &fx.godRayIntensity, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Bright Threshold");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGodRayThreshold", &fx.godRayThreshold, 0.0f, 4.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGodRayThreshold", &fx.godRayThreshold, 0.0f, 4.0f, "%.2f");
             propLabel(gui, "Decay");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGodRayDecay", &fx.godRayDecay, 0.5f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGodRayDecay", &fx.godRayDecay, 0.5f, 1.0f, "%.2f");
             propLabel(gui, "Samples");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderInt("##CamGodRaySamples", &fx.godRaySamples, 8, 64);
+            changed |= propFieldSliderInt("##CamGodRaySamples", &fx.godRaySamples, 8, 64);
             propLabel(gui, "Ray Resolution");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamGodRayResolution", &fx.godRayResolution, 0.25f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamGodRayResolution", &fx.godRayResolution, 0.25f, 1.0f, "%.2f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Screen-space radial light shafts toward the primary directional light; the sun must be visible in the Game view.");
         }
 
         propLabel(gui, "Tone Mapping");
-        changed |= gui->checkbox("##CamToneMap", &fx.toneMap);
+        changed |= propFieldBool("##CamToneMap", &fx.toneMap);
         if (fx.toneMap)
         {
             float color[3] = {fx.toneMapColorR, fx.toneMapColorG, fx.toneMapColorB};
             propLabel(gui, "Color");
-            if (ImGui::ColorEdit3("##CamToneColor", color))
+            if (propFieldColor3("##CamToneColor", color))
             {
                 fx.toneMapColorR = color[0];
                 fx.toneMapColorG = color[1];
@@ -2003,25 +2905,25 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
             }
             propLabel(gui, "Brightness");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneBrightness", &fx.toneMapBrightness, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneBrightness", &fx.toneMapBrightness, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Contrast");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneContrast", &fx.toneMapContrast, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneContrast", &fx.toneMapContrast, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Saturation");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneSaturation", &fx.toneMapSaturation, 0.0f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneSaturation", &fx.toneMapSaturation, 0.0f, 3.0f, "%.2f");
             propLabel(gui, "Hue");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneHue", &fx.toneMapHue, -180.0f, 180.0f, "%.0f deg");
+            changed |= propFieldSliderFloat("##CamToneHue", &fx.toneMapHue, -180.0f, 180.0f, "%.0f deg");
             propLabel(gui, "Gamma");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneGamma", &fx.toneMapGamma, 0.2f, 3.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneGamma", &fx.toneMapGamma, 0.2f, 3.0f, "%.2f");
             propLabel(gui, "Level Black");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneBlack", &fx.toneMapBlack, 0.0f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneBlack", &fx.toneMapBlack, 0.0f, 1.0f, "%.2f");
             propLabel(gui, "Level White");
             gui->setNextItemWidth(150.0f);
-            changed |= ImGui::SliderFloat("##CamToneWhite", &fx.toneMapWhite, 0.0f, 1.0f, "%.2f");
+            changed |= propFieldSliderFloat("##CamToneWhite", &fx.toneMapWhite, 0.0f, 1.0f, "%.2f");
         }
 
         if (changed)
@@ -2031,7 +2933,7 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     // Set / unset this camera as the default for the Game panel
     gui->spacing();
@@ -2078,7 +2980,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
         float pwr = light->getPower();
         float pwrPreEdit = pwr;
         propLabel(gui, "Power");
-        if (gui->dragFloat("##Power", &pwr, 0.1f, 0.0f, 10000.0f))
+        if (propFieldFloat("##Power", &pwr, 0.1f, 0.0f, 10000.0f))
             light->setPower(pwr);
         if (gui->isItemActivated())
             s_pwrBefore = pwrPreEdit;
@@ -2102,7 +3004,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
         kVec3 diffPreEdit = diff;
         float diffF[3] = {diff.r, diff.g, diff.b};
         propLabel(gui, "Diffuse");
-        if (gui->colorEdit3("##Diffuse", diffF))
+        if (propFieldColor3("##Diffuse", diffF))
             light->setDiffuseColor(kVec3(diffF[0], diffF[1], diffF[2]));
         if (gui->isItemActivated())
             s_diffBefore = diffPreEdit;
@@ -2126,7 +3028,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
         kVec3 specPreEdit = spec;
         float specF[3] = {spec.r, spec.g, spec.b};
         propLabel(gui, "Specular");
-        if (gui->colorEdit3("##Specular", specF))
+        if (propFieldColor3("##Specular", specF))
             light->setSpecularColor(kVec3(specF[0], specF[1], specF[2]));
         if (gui->isItemActivated())
             s_specBefore = specPreEdit;
@@ -2151,7 +3053,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             float c = light->getConstant();
             float cPreEdit = c;
             propLabel(gui, "Constant");
-            if (gui->dragFloat("##Constant", &c, 0.01f, 0.0f, 10.0f))
+            if (propFieldFloat("##Constant", &c, 0.01f, 0.0f, 10.0f))
                 light->setConstant(c);
             if (gui->isItemActivated())
                 s_constBefore = cPreEdit;
@@ -2173,7 +3075,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             float l = light->getLinear();
             float lPreEdit = l;
             propLabel(gui, "Linear");
-            if (gui->dragFloat("##Linear", &l, 0.01f, 0.0f, 10.0f))
+            if (propFieldFloat("##Linear", &l, 0.01f, 0.0f, 10.0f))
                 light->setLinear(l);
             if (gui->isItemActivated())
                 s_linBefore = lPreEdit;
@@ -2195,7 +3097,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             float q = light->getQuadratic();
             float qPreEdit = q;
             propLabel(gui, "Quadratic");
-            if (gui->dragFloat("##Quadratic", &q, 0.01f, 0.0f, 10.0f))
+            if (propFieldFloat("##Quadratic", &q, 0.01f, 0.0f, 10.0f))
                 light->setQuadratic(q);
             if (gui->isItemActivated())
                 s_quadBefore = qPreEdit;
@@ -2221,7 +3123,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             float inner = glm::degrees(glm::acos(light->getCutOff()));
             float innerPreEdit = inner;
             propLabel(gui, "Inner Cone");
-            if (gui->dragFloat("##InnerCone", &inner, 0.5f, 0.0f, 89.0f, "%.1f deg"))
+            if (propFieldFloat("##InnerCone", &inner, 0.5f, 0.0f, 89.0f, "%.1f deg"))
                 light->setCutOff(glm::cos(glm::radians(inner)));
             if (gui->isItemActivated())
                 s_innerBefore = innerPreEdit;
@@ -2243,7 +3145,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             float outer = glm::degrees(glm::acos(light->getOuterCutOff()));
             float outerPreEdit = outer;
             propLabel(gui, "Outer Cone");
-            if (gui->dragFloat("##OuterCone", &outer, 0.5f, 0.0f, 89.0f, "%.1f deg"))
+            if (propFieldFloat("##OuterCone", &outer, 0.5f, 0.0f, 89.0f, "%.1f deg"))
                 light->setOuterCutOff(glm::cos(glm::radians(outer)));
             if (gui->isItemActivated())
                 s_outerBefore = outerPreEdit;
@@ -2261,7 +3163,7 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 }
 
 // ---------------------------------------------------------------------------
@@ -2354,42 +3256,42 @@ static void drawAudioSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool 
         auto &src = sources[0];
 
         propLabel(gui, "Active");
-        if (ImGui::Checkbox("##AudAct", &src.isActive))
+        if (propFieldBool("##AudAct", &src.isActive))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
 
         propLabel(gui, "Play On Awake");
-        if (ImGui::Checkbox("##AudPOA", &src.playOnAwake))
+        if (propFieldBool("##AudPOA", &src.playOnAwake))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
 
         propLabel(gui, "Loop");
-        if (ImGui::Checkbox("##AudLoop", &src.loop))
+        if (propFieldBool("##AudLoop", &src.loop))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
 
         propLabel(gui, "Volume");
-        if (ImGui::DragFloat("##AudVol", &src.volume, 0.01f, 0.0f, 5.0f, "%.2f"))
+        if (propFieldFloat("##AudVol", &src.volume, 0.01f, 0.0f, 5.0f, "%.2f"))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
 
         propLabel(gui, "Pitch");
-        if (ImGui::DragFloat("##AudPitch", &src.pitch, 0.01f, 0.1f, 3.0f, "%.2f"))
+        if (propFieldFloat("##AudPitch", &src.pitch, 0.01f, 0.1f, 3.0f, "%.2f"))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
 
         propLabel(gui, "3D Spatial");
-        if (ImGui::Checkbox("##AudSpat", &src.spatialize))
+        if (propFieldBool("##AudSpat", &src.spatialize))
         {
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
@@ -2406,14 +3308,14 @@ static void drawAudioSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool 
             }
 
             propLabel(gui, "Min Distance");
-            if (ImGui::DragFloat("##AudMin", &src.minDistance, 0.1f, 0.0f, src.maxDistance))
+            if (propFieldFloat("##AudMin", &src.minDistance, 0.1f, 0.0f, src.maxDistance))
             {
                 mgr->projectSaved = false;
                 mgr->refreshWindowTitle();
             }
 
             propLabel(gui, "Max Distance");
-            if (ImGui::DragFloat("##AudMax", &src.maxDistance, 1.0f, src.minDistance, 10000.0f))
+            if (propFieldFloat("##AudMax", &src.maxDistance, 1.0f, src.minDistance, 10000.0f))
             {
                 mgr->projectSaved = false;
                 mgr->refreshWindowTitle();
@@ -2421,7 +3323,7 @@ static void drawAudioSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool 
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     gui->spacing();
     if (!sources.empty())
@@ -2725,7 +3627,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 		// --- Active / Looping ---
 		{
 			propLabel(gui, "Active");
-			if (ImGui::Checkbox("##PartActive", &p.isActive))
+			if (propFieldBool("##PartActive", &p.isActive))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
@@ -2733,7 +3635,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 		}
 		{
 			propLabel(gui, "Looping");
-			if (ImGui::Checkbox("##PartLoop", &p.looping))
+			if (propFieldBool("##PartLoop", &p.looping))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
@@ -2744,7 +3646,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 		{
 			float maxP = (float)p.maxParticles;
 			propLabel(gui, "Max Particles");
-			if (ImGui::DragFloat("##PartMaxP", &maxP, 1.0f, 1.0f, 100000.0f, "%.0f"))
+			if (propFieldFloat("##PartMaxP", &maxP, 1.0f, 1.0f, 100000.0f, "%.0f"))
 			{
 				p.maxParticles = (int)std::max(1.0f, maxP);
 				mgr->projectSaved = false;
@@ -2752,21 +3654,21 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 			}
 
 			propLabel(gui, "Emission Rate");
-			if (ImGui::DragFloat("##PartRate", &p.emissionRate, 0.5f, 0.0f, 10000.0f, "%.1f"))
+			if (propFieldFloat("##PartRate", &p.emissionRate, 0.5f, 0.0f, 10000.0f, "%.1f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
 			}
 
 			propLabel(gui, "Lifetime");
-			if (ImGui::DragFloat("##PartLife", &p.lifetime, 0.05f, 0.01f, 300.0f, "%.2f"))
+			if (propFieldFloat("##PartLife", &p.lifetime, 0.05f, 0.01f, 300.0f, "%.2f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
 			}
 
 			propLabel(gui, "Gravity Scale");
-			if (ImGui::DragFloat("##PartGravity", &p.gravityScale, 0.01f, -10.0f, 10.0f, "%.2f"))
+			if (propFieldFloat("##PartGravity", &p.gravityScale, 0.01f, -10.0f, 10.0f, "%.2f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
@@ -2777,7 +3679,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 		{
 			float vel[3] = {p.startVelocity.x, p.startVelocity.y, p.startVelocity.z};
 			propLabel(gui, "Start Velocity");
-			if (ImGui::DragFloat3("##PartVel", vel, 0.01f))
+			if (propFieldVec3("##PartVel", vel, 0.01f))
 			{
 				p.startVelocity = kVec3(vel[0], vel[1], vel[2]);
 				mgr->projectSaved = false;
@@ -2785,7 +3687,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 			}
 
 			propLabel(gui, "Start Speed");
-			if (ImGui::DragFloat("##PartSpeed", &p.startSpeed, 0.05f, 0.0f, 1000.0f, "%.2f"))
+			if (propFieldFloat("##PartSpeed", &p.startSpeed, 0.05f, 0.0f, 1000.0f, "%.2f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
@@ -2793,7 +3695,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 
 			float var[3] = {p.velocityVariance.x, p.velocityVariance.y, p.velocityVariance.z};
 			propLabel(gui, "Vel. Variance");
-			if (ImGui::DragFloat3("##PartVar", var, 0.01f))
+			if (propFieldVec3("##PartVar", var, 0.01f))
 			{
 				p.velocityVariance = kVec3(var[0], var[1], var[2]);
 				mgr->projectSaved = false;
@@ -2805,7 +3707,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 		{
 			float cs[4] = {p.colorStart.r, p.colorStart.g, p.colorStart.b, p.colorStart.a};
 			propLabel(gui, "Start Color");
-			if (ImGui::ColorEdit4("##PartCStart", cs))
+			if (propFieldColor4("##PartCStart", cs))
 			{
 				p.colorStart = kVec4(cs[0], cs[1], cs[2], cs[3]);
 				mgr->projectSaved = false;
@@ -2814,7 +3716,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 
 			float ce[4] = {p.colorEnd.r, p.colorEnd.g, p.colorEnd.b, p.colorEnd.a};
 			propLabel(gui, "End Color");
-			if (ImGui::ColorEdit4("##PartCEnd", ce))
+			if (propFieldColor4("##PartCEnd", ce))
 			{
 				p.colorEnd = kVec4(ce[0], ce[1], ce[2], ce[3]);
 				mgr->projectSaved = false;
@@ -2822,14 +3724,14 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 			}
 
 			propLabel(gui, "Start Size");
-			if (ImGui::DragFloat("##PartSzStart", &p.sizeStart, 0.01f, 0.0f, 100.0f, "%.2f"))
+			if (propFieldFloat("##PartSzStart", &p.sizeStart, 0.01f, 0.0f, 100.0f, "%.2f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
 			}
 
 			propLabel(gui, "End Size");
-			if (ImGui::DragFloat("##PartSzEnd", &p.sizeEnd, 0.01f, 0.0f, 100.0f, "%.2f"))
+			if (propFieldFloat("##PartSzEnd", &p.sizeEnd, 0.01f, 0.0f, 100.0f, "%.2f"))
 			{
 				mgr->projectSaved = false;
 				mgr->refreshWindowTitle();
@@ -2850,7 +3752,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 
 			float sz[3] = {p.shapeSize.x, p.shapeSize.y, p.shapeSize.z};
 			propLabel(gui, "Shape Size");
-			if (ImGui::DragFloat3("##PartShapeSz", sz, 0.01f, 0.01f, 1000.0f))
+			if (propFieldVec3("##PartShapeSz", sz, 0.01f, 0.01f, 1000.0f))
 			{
 				p.shapeSize = kVec3(sz[0], sz[1], sz[2]);
 				mgr->projectSaved = false;
@@ -2871,7 +3773,7 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 			}
 		}
 
-		gui->tableEnd();
+		propTableEnd(gui);
 
 		gui->spacing();
 		gui->separator();
@@ -2892,7 +3794,7 @@ static void drawAudioListenerSection(kGuiManager *gui, kObject *obj, Manager *ma
 
     auto &l = obj->getAudioListeners()[0];
     ImGui::PushID(l.uuid.c_str());
-    if (ImGui::Checkbox("Active##ListActive", &l.isActive))
+    if (propFieldBool("Active##ListActive", &l.isActive))
         manager->projectSaved = false;
     ImGui::SameLine();
     ImGui::TextUnformatted("Audio Listener");
@@ -2915,7 +3817,7 @@ static void drawAudioListenerSection(kGuiManager *gui, kObject *obj, Manager *ma
 // ---------------------------------------------------------------------------
 static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
 {
-    if (!gui->collapsingHeader("Gizmo", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!sectionHeader(gui, "Gizmo", false))
         return;
 
     if (!beginPropTable(gui, "GizmoTable"))
@@ -2938,7 +3840,7 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         kVec3 p = obj->getGizmoOffsetPosition();
         float v[3] = {p.x, p.y, p.z};
         propLabel(gui, "Offset Position");
-        if (gui->dragFloat3("##GizmoPos", v, 0.01f))
+        if (propFieldVec3("##GizmoPos", v, 0.01f))
         {
             obj->setGizmoOffsetPosition(kVec3(v[0], v[1], v[2]));
             mgr->projectSaved = false;
@@ -2950,7 +3852,7 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         kVec3 euler = glm::degrees(glm::eulerAngles(obj->getGizmoOffsetRotation()));
         float v[3] = {euler.x, euler.y, euler.z};
         propLabel(gui, "Offset Rotation");
-        if (gui->dragFloat3("##GizmoRot", v, 0.5f))
+        if (propFieldVec3("##GizmoRot", v, 0.5f))
         {
             obj->setGizmoOffsetRotation(kQuat(glm::radians(kVec3(v[0], v[1], v[2]))));
             mgr->projectSaved = false;
@@ -2962,7 +3864,7 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
         kVec3 s = obj->getGizmoOffsetScale();
         float v[3] = {s.x, s.y, s.z};
         propLabel(gui, "Offset Scale");
-        if (gui->dragFloat3("##GizmoScale", v, 0.01f))
+        if (propFieldVec3("##GizmoScale", v, 0.01f))
         {
             obj->setGizmoOffsetScale(kVec3(v[0], v[1], v[2]));
             mgr->projectSaved = false;
@@ -2972,7 +3874,7 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
 
     gui->endDisabled();
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     gui->spacing();
 }
@@ -2994,9 +3896,38 @@ static void drawLightProbeGroupSection(kGuiManager *gui, kLightProbeGroup *group
     {
         propLabel(gui, "Probes");
         ImGui::Text("%d", count);
+        if (group)
+        {
+            propLabel(gui, "Probe Size");
+            float probeSize = group->getProbeSize();
+            gui->setNextItemWidth(-FLT_MIN);
+            if (propFieldFloat("##LightProbeGroupProbeSize", &probeSize, 0.05f, 0.05f,
+                               1000.0f, "%.2f m"))
+            {
+                group->setProbeSize(probeSize);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Size of each probe in this group. Changing it resizes every "
+                                    "child probe (sphere and influence radius). Auto Add Probes "
+                                    "spaces probes by this size (a smaller size packs more probes "
+                                    "into the same volume).");
+            propLabel(gui, "Show Probes");
+            bool showProbes = group->getProbesVisible();
+            if (propFieldBool("##LightProbeGroupShowProbes", &showProbes))
+            {
+                group->setProbesVisible(showProbes);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Toggle the viewport display of every probe in this group. "
+                                    "Hidden probes still contribute to baked lighting.");
+        }
         propLabel(gui, "Volume");
         ImGui::TextWrapped("Scale and move this group's transform to define where probes are placed.");
-        gui->tableEnd();
+        propTableEnd(gui);
     }
 
     if (ImGui::Button("Add Probe##LightProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
@@ -3004,7 +3935,13 @@ static void drawLightProbeGroupSection(kGuiManager *gui, kLightProbeGroup *group
     if (ImGui::Button("Auto Add Probes##LightProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
         mgr->autoAddLightProbesToSelectedGroup();
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Places probes inside this group near scene geometry. Scale the group over the area first.");
+        ImGui::SetTooltip("Places probes inside this group near scene geometry, spaced by the group's Probe Size. Scale the group over the area first.");
+    gui->beginDisabled(count == 0);
+    if (ImGui::Button("Clear Probes##LightProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->clearLightProbesInSelectedGroup();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Removes every light probe from this group.");
+    gui->endDisabled();
     ImGui::TextDisabled("Each child probe has its own influence radius and affected layers.");
 }
 
@@ -3025,9 +3962,38 @@ static void drawReflectionProbeGroupSection(kGuiManager *gui, kReflectionProbeGr
     {
         propLabel(gui, "Probes");
         ImGui::Text("%d", count);
+        if (group)
+        {
+            propLabel(gui, "Probe Size");
+            float probeSize = group->getProbeSize();
+            gui->setNextItemWidth(-FLT_MIN);
+            if (propFieldFloat("##ReflectionProbeGroupProbeSize", &probeSize, 0.05f, 0.05f,
+                               1000.0f, "%.2f m"))
+            {
+                group->setProbeSize(probeSize);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Size of each probe in this group. Changing it resizes every "
+                                    "child probe (sphere and influence radius). Auto Add Probes "
+                                    "spaces probes by this size (a smaller size packs more probes "
+                                    "into the same volume).");
+            propLabel(gui, "Show Probes");
+            bool showProbes = group->getProbesVisible();
+            if (propFieldBool("##ReflectionProbeGroupShowProbes", &showProbes))
+            {
+                group->setProbesVisible(showProbes);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Toggle the viewport display of every probe in this group. "
+                                    "Hidden probes still contribute to baked lighting.");
+        }
         propLabel(gui, "Volume");
         ImGui::TextWrapped("Scale and move this group's transform to define where probes are placed.");
-        gui->tableEnd();
+        propTableEnd(gui);
     }
 
     if (ImGui::Button("Add Probe##ReflectionProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
@@ -3035,7 +4001,13 @@ static void drawReflectionProbeGroupSection(kGuiManager *gui, kReflectionProbeGr
     if (ImGui::Button("Auto Add Probes##ReflectionProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
         mgr->autoAddReflectionProbesToSelectedGroup();
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Places probes inside this group near scene geometry. Scale the group over the area first.");
+        ImGui::SetTooltip("Places probes inside this group near scene geometry, spaced by the group's Probe Size. Scale the group over the area first.");
+    gui->beginDisabled(count == 0);
+    if (ImGui::Button("Clear Probes##ReflectionProbeGroup", ImVec2(-FLT_MIN, 0.0f)))
+        mgr->clearReflectionProbesInSelectedGroup();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Removes every reflection probe from this group.");
+    gui->endDisabled();
     ImGui::TextDisabled("Each child probe has its own influence radius and affected layers.");
 }
 
@@ -3050,7 +4022,7 @@ static bool drawProbeLayerMaskCombo(kGuiManager *gui, Manager *mgr, uint32_t &ma
         for (size_t i = 0; i < mgr->layerSettings.layers.size() && i < 32; ++i)
         {
             bool on = (mask & (1u << i)) != 0u;
-            if (ImGui::Checkbox(mgr->layerSettings.layers[i].c_str(), &on))
+            if (propFieldBool(mgr->layerSettings.layers[i].c_str(), &on))
             {
                 if (on)
                     mask |= (1u << i);
@@ -3087,7 +4059,7 @@ static void drawLightProbeSection(kGuiManager *gui, kLightProbe *probe, Manager 
         propLabel(gui, "Influence Radius");
         float radius = probe->getInfluenceRadius();
         gui->setNextItemWidth(-FLT_MIN);
-        if (ImGui::DragFloat("##LightProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
+        if (propFieldFloat("##LightProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
         {
             probe->setInfluenceRadius(radius);
             mgr->projectSaved = false;
@@ -3104,7 +4076,7 @@ static void drawLightProbeSection(kGuiManager *gui, kLightProbe *probe, Manager 
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
-        gui->tableEnd();
+        propTableEnd(gui);
     }
 }
 
@@ -3125,7 +4097,7 @@ static void drawReflectionProbeSection(kGuiManager *gui, kReflectionProbe *probe
         propLabel(gui, "Influence Radius");
         float radius = probe->getInfluenceRadius();
         gui->setNextItemWidth(-FLT_MIN);
-        if (ImGui::DragFloat("##ReflectionProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
+        if (propFieldFloat("##ReflectionProbeInfluence", &radius, 0.1f, 0.0f, 10000.0f, "%.2f m"))
         {
             probe->setInfluenceRadius(radius);
             mgr->projectSaved = false;
@@ -3142,7 +4114,7 @@ static void drawReflectionProbeSection(kGuiManager *gui, kReflectionProbe *probe
             mgr->projectSaved = false;
             mgr->refreshWindowTitle();
         }
-        gui->tableEnd();
+        propTableEnd(gui);
     }
 }
 
@@ -3261,7 +4233,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 {
                     float he[3] = {desc.shape.halfExtents.x, desc.shape.halfExtents.y, desc.shape.halfExtents.z};
                     propLabel(gui, "Half Extents");
-                    if (ImGui::DragFloat3("##PhysHE", he, 0.01f, 0.001f, 1000.0f))
+                    if (propFieldVec3("##PhysHE", he, 0.01f, 0.001f, 1000.0f))
                     {
                         desc.shape.halfExtents = kVec3(he[0], he[1], he[2]);
                         manager->projectSaved = false;
@@ -3270,16 +4242,16 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 }
                 case kPhysicsShapeType::Sphere:
                     propLabel(gui, "Radius");
-                    if (ImGui::DragFloat("##PhysR", &desc.shape.radius, 0.01f, 0.001f, 1000.0f))
+                    if (propFieldFloat("##PhysR", &desc.shape.radius, 0.01f, 0.001f, 1000.0f))
                         manager->projectSaved = false;
                     break;
                 case kPhysicsShapeType::Capsule:
                 case kPhysicsShapeType::Cylinder:
                     propLabel(gui, "Radius");
-                    if (ImGui::DragFloat("##PhysR", &desc.shape.radius, 0.01f, 0.001f, 1000.0f))
+                    if (propFieldFloat("##PhysR", &desc.shape.radius, 0.01f, 0.001f, 1000.0f))
                         manager->projectSaved = false;
                     propLabel(gui, "Height");
-                    if (ImGui::DragFloat("##PhysH", &desc.shape.height, 0.01f, 0.001f, 1000.0f))
+                    if (propFieldFloat("##PhysH", &desc.shape.height, 0.01f, 0.001f, 1000.0f))
                         manager->projectSaved = false;
                     break;
                 case kPhysicsShapeType::ConvexHull:
@@ -3295,7 +4267,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                                    desc.shape.customScale.y,
                                    desc.shape.customScale.z};
                     propLabel(gui, "Size");
-                    if (ImGui::DragFloat3("##PhysScale", sc, 0.01f, 0.01f, 1000.0f, "%.3f"))
+                    if (propFieldVec3("##PhysScale", sc, 0.01f, 0.01f, 1000.0f, "%.3f"))
                     {
                         desc.shape.customScale = kVec3(sc[0], sc[1], sc[2]);
                         manager->projectSaved = false;
@@ -3314,7 +4286,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                                    desc.shape.halfExtents.y,
                                    desc.shape.halfExtents.z};
                     propLabel(gui, "Half Size");
-                    if (ImGui::DragFloat3("##PlaneHE", he, 0.05f, 0.1f, 10000.0f, "%.2f"))
+                    if (propFieldVec3("##PlaneHE", he, 0.05f, 0.1f, 10000.0f, "%.2f"))
                     {
                         desc.shape.halfExtents = kVec3(he[0], he[1], he[2]);
                         manager->projectSaved = false;
@@ -3329,7 +4301,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 {
                     float offPos[3] = {desc.offsetPosition.x, desc.offsetPosition.y, desc.offsetPosition.z};
                     propLabel(gui, "Offset Position");
-                    if (ImGui::DragFloat3("##PhysOffPos", offPos, 0.01f, -10000.0f, 10000.0f, "%.3f"))
+                    if (propFieldVec3("##PhysOffPos", offPos, 0.01f, -10000.0f, 10000.0f, "%.3f"))
                     {
                         desc.offsetPosition = kVec3(offPos[0], offPos[1], offPos[2]);
                         manager->projectSaved = false;
@@ -3340,7 +4312,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                     kVec3 offEuler = glm::degrees(glm::eulerAngles(desc.offsetRotation));
                     float offRot[3] = {offEuler.x, offEuler.y, offEuler.z};
                     propLabel(gui, "Offset Rotation");
-                    if (ImGui::DragFloat3("##PhysOffRot", offRot, 0.5f, -360.0f, 360.0f, "%.1f"))
+                    if (propFieldVec3("##PhysOffRot", offRot, 0.5f, -360.0f, 360.0f, "%.1f"))
                     {
                         desc.offsetRotation = kQuat(glm::radians(kVec3(offRot[0], offRot[1], offRot[2])));
                         manager->projectSaved = false;
@@ -3353,33 +4325,33 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 // out otherwise so the user still sees the value.
                 gui->beginDisabled(!dynamic);
                 propLabel(gui, "Mass (kg)");
-                if (ImGui::DragFloat("##PhysMass", &desc.mass, 0.05f, 0.001f, 10000.0f, "%.3f"))
+                if (propFieldFloat("##PhysMass", &desc.mass, 0.05f, 0.001f, 10000.0f, "%.3f"))
                     manager->projectSaved = false;
                 gui->endDisabled();
 
                 propLabel(gui, "Friction");
-                if (ImGui::DragFloat("##PhysFr", &desc.friction, 0.01f, 0.0f, 1.0f, "%.2f"))
+                if (propFieldFloat("##PhysFr", &desc.friction, 0.01f, 0.0f, 1.0f, "%.2f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Restitution");
-                if (ImGui::DragFloat("##PhysRest", &desc.restitution, 0.01f, 0.0f, 1.0f, "%.2f"))
+                if (propFieldFloat("##PhysRest", &desc.restitution, 0.01f, 0.0f, 1.0f, "%.2f"))
                     manager->projectSaved = false;
 
                 gui->beginDisabled(!dynamic);
                 propLabel(gui, "Linear Damping");
-                if (ImGui::DragFloat("##PhysLD", &desc.linearDamping, 0.01f, 0.0f, 10.0f, "%.3f"))
+                if (propFieldFloat("##PhysLD", &desc.linearDamping, 0.01f, 0.0f, 10.0f, "%.3f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Angular Damping");
-                if (ImGui::DragFloat("##PhysAD", &desc.angularDamping, 0.01f, 0.0f, 10.0f, "%.3f"))
+                if (propFieldFloat("##PhysAD", &desc.angularDamping, 0.01f, 0.0f, 10.0f, "%.3f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Gravity Factor");
-                if (ImGui::DragFloat("##PhysGF", &desc.gravityFactor, 0.01f, -10.0f, 10.0f, "%.2f"))
+                if (propFieldFloat("##PhysGF", &desc.gravityFactor, 0.01f, -10.0f, 10.0f, "%.2f"))
                     manager->projectSaved = false;
                 gui->endDisabled();
 
-                gui->tableEnd();
+                propTableEnd(gui);
             }
 
             gui->spacing();
@@ -3402,34 +4374,34 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
             if (beginPropTable(gui, "CharTable"))
             {
                 propLabel(gui, "Radius");
-                if (ImGui::DragFloat("##CCRad", &cd.radius, 0.01f, 0.01f, 100.0f, "%.3f"))
+                if (propFieldFloat("##CCRad", &cd.radius, 0.01f, 0.01f, 100.0f, "%.3f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Height");
-                if (ImGui::DragFloat("##CCHt", &cd.height, 0.01f, 0.05f, 100.0f, "%.3f"))
+                if (propFieldFloat("##CCHt", &cd.height, 0.01f, 0.05f, 100.0f, "%.3f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Mass (kg)");
-                if (ImGui::DragFloat("##CCMass", &cd.mass, 0.5f, 0.1f, 10000.0f, "%.2f"))
+                if (propFieldFloat("##CCMass", &cd.mass, 0.5f, 0.1f, 10000.0f, "%.2f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Friction");
-                if (ImGui::DragFloat("##CCFr", &cd.friction, 0.01f, 0.0f, 1.0f, "%.2f"))
+                if (propFieldFloat("##CCFr", &cd.friction, 0.01f, 0.0f, 1.0f, "%.2f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Slope Limit");
-                if (ImGui::DragFloat("##CCSlope", &cd.slopeLimit, 0.5f, 0.0f, 89.0f, "%.1f"))
+                if (propFieldFloat("##CCSlope", &cd.slopeLimit, 0.5f, 0.0f, 89.0f, "%.1f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Step Height");
-                if (ImGui::DragFloat("##CCStep", &cd.stepHeight, 0.01f, 0.0f, 10.0f, "%.3f"))
+                if (propFieldFloat("##CCStep", &cd.stepHeight, 0.01f, 0.0f, 10.0f, "%.3f"))
                     manager->projectSaved = false;
 
                 propLabel(gui, "Gravity Factor");
-                if (ImGui::DragFloat("##CCGF", &cd.gravityFactor, 0.01f, -10.0f, 10.0f, "%.2f"))
+                if (propFieldFloat("##CCGF", &cd.gravityFactor, 0.01f, -10.0f, 10.0f, "%.2f"))
                     manager->projectSaved = false;
 
-                gui->tableEnd();
+                propTableEnd(gui);
             }
 
             gui->spacing();
@@ -3474,7 +4446,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 {
                     float sz[3] = {nd.areaSize.x, nd.areaSize.y, nd.areaSize.z};
                     propLabel(gui, "Area Size");
-                    if (ImGui::DragFloat3("##NavSz", sz, 0.1f, 0.1f, 100000.0f))
+                    if (propFieldVec3("##NavSz", sz, 0.1f, 0.1f, 100000.0f))
                     {
                         nd.areaSize = kVec3(sz[0], sz[1], sz[2]);
                         manager->projectSaved = false;
@@ -3482,22 +4454,22 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                 }
 
                 propLabel(gui, "Agent Radius");
-                if (ImGui::DragFloat("##NavAR", &nd.config.agentRadius, 0.01f, 0.01f, 100.0f, "%.2f"))
+                if (propFieldFloat("##NavAR", &nd.config.agentRadius, 0.01f, 0.01f, 100.0f, "%.2f"))
                     manager->projectSaved = false;
                 propLabel(gui, "Agent Height");
-                if (ImGui::DragFloat("##NavAH", &nd.config.agentHeight, 0.01f, 0.01f, 100.0f, "%.2f"))
+                if (propFieldFloat("##NavAH", &nd.config.agentHeight, 0.01f, 0.01f, 100.0f, "%.2f"))
                     manager->projectSaved = false;
                 propLabel(gui, "Max Climb");
-                if (ImGui::DragFloat("##NavMC", &nd.config.agentMaxClimb, 0.01f, 0.0f, 100.0f, "%.2f"))
+                if (propFieldFloat("##NavMC", &nd.config.agentMaxClimb, 0.01f, 0.0f, 100.0f, "%.2f"))
                     manager->projectSaved = false;
                 propLabel(gui, "Max Slope");
-                if (ImGui::DragFloat("##NavMS", &nd.config.agentMaxSlope, 0.5f, 0.0f, 89.0f, "%.1f"))
+                if (propFieldFloat("##NavMS", &nd.config.agentMaxSlope, 0.5f, 0.0f, 89.0f, "%.1f"))
                     manager->projectSaved = false;
                 propLabel(gui, "Cell Size");
-                if (ImGui::DragFloat("##NavCS", &nd.config.cellSize, 0.01f, 0.01f, 10.0f, "%.2f"))
+                if (propFieldFloat("##NavCS", &nd.config.cellSize, 0.01f, 0.01f, 10.0f, "%.2f"))
                     manager->projectSaved = false;
 
-                gui->tableEnd();
+                propTableEnd(gui);
             }
 
             if (nd.useArea)
@@ -3580,7 +4552,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
             for (auto &s : scripts)
             {
                 ImGui::PushID(s.uuid.c_str());
-                if (ImGui::Checkbox("##ScActive", &s.isActive))
+                if (propFieldBool("##ScActive", &s.isActive))
                     manager->projectSaved = false;
                 ImGui::SameLine();
                 ImGui::TextUnformatted(scriptDisplayName(manager, s.fileName).c_str());
@@ -3621,7 +4593,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                         if (decl.typeName == "int")
                         {
                             int iv = (int)binding->valueFloat[0];
-                            if (ImGui::DragInt("##scvar", &iv, 1.0f))
+                            if (propFieldInt("##scvar", &iv, 1.0f))
                             {
                                 binding->valueFloat[0] = (float)iv;
                                 binding->assigned = true;
@@ -3630,7 +4602,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                         }
                         else if (decl.typeName == "float")
                         {
-                            if (ImGui::DragFloat("##scvar", &binding->valueFloat[0], 0.05f))
+                            if (propFieldFloat("##scvar", &binding->valueFloat[0], 0.05f))
                             {
                                 binding->assigned = true;
                                 manager->projectSaved = false;
@@ -3638,7 +4610,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                         }
                         else if (decl.typeName == "bool")
                         {
-                            if (ImGui::Checkbox("##scvar", &binding->valueBool))
+                            if (propFieldBool("##scvar", &binding->valueBool))
                             {
                                 binding->assigned = true;
                                 manager->projectSaved = false;
@@ -3649,7 +4621,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                             float v[3] = {binding->valueFloat[0],
                                           binding->valueFloat[1],
                                           binding->valueFloat[2]};
-                            if (ImGui::DragFloat3("##scvar", v, 0.05f))
+                            if (propFieldVec3("##scvar", v, 0.05f))
                             {
                                 binding->valueFloat[0] = v[0];
                                 binding->valueFloat[1] = v[1];
@@ -4013,7 +4985,7 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
 // ---------------------------------------------------------------------------
 static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
 {
-    if (!gui->collapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!sectionHeader(gui, "Scene", false))
         return;
 
     if (!beginPropTable(gui, "SceneTable"))
@@ -4025,7 +4997,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         kVec3 amb = scene->getAmbientLightColor();
         float ambF[3] = {amb.r, amb.g, amb.b};
         propLabel(gui, "Ambient");
-        if (gui->colorEdit3("##SceneAmbient", ambF))
+        if (propFieldColor3("##SceneAmbient", ambF))
             scene->setAmbientLightColor(kVec3(ambF[0], ambF[1], ambF[2]));
         if (gui->isItemActivated())
             s_ambBefore = amb;
@@ -4046,7 +5018,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
     {
         bool shadows = scene->getShadowsEnabled();
         propLabel(gui, "Shadows");
-        if (gui->checkbox("##SceneShadows", &shadows))
+        if (propFieldBool("##SceneShadows", &shadows))
         {
             bool before = !shadows;
             bool after = shadows;
@@ -4067,7 +5039,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         float bias = scene->getShadowBias();
         float biasPreEdit = bias;
         propLabel(gui, "Shadow Bias");
-        if (gui->dragFloat("##ShadowBias", &bias, 0.0001f, 0.0f, 0.05f, "%.5f"))
+        if (propFieldFloat("##ShadowBias", &bias, 0.0001f, 0.0f, 0.05f, "%.5f"))
             scene->setShadowBias(bias);
         if (gui->isItemActivated())
             s_shadowBiasBefore = biasPreEdit;
@@ -4087,7 +5059,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         float nbias = scene->getShadowNormalBias();
         float nbiasPreEdit = nbias;
         propLabel(gui, "Shadow N.Bias");
-        if (gui->dragFloat("##ShadowNBias", &nbias, 0.0005f, 0.0f, 0.1f, "%.5f"))
+        if (propFieldFloat("##ShadowNBias", &nbias, 0.0005f, 0.0f, 0.1f, "%.5f"))
             scene->setShadowNormalBias(nbias);
         if (gui->isItemActivated())
             s_shadowNBiasBefore = nbiasPreEdit;
@@ -4109,7 +5081,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         float noff = scene->getShadowNormalOffset();
         float noffPreEdit = noff;
         propLabel(gui, "Shadow N.Offset");
-        if (gui->dragFloat("##ShadowNormalOffset", &noff, 0.05f, 0.0f, 5.0f, "%.2f"))
+        if (propFieldFloat("##ShadowNormalOffset", &noff, 0.05f, 0.0f, 5.0f, "%.2f"))
             scene->setShadowNormalOffset(noff);
         if (gui->isItemActivated())
             s_normalOffsetBefore = noffPreEdit;
@@ -4156,7 +5128,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         float soft = scene->getShadowSoftness();
         float softPreEdit = soft;
         propLabel(gui, "Shadow Softness");
-        if (gui->dragFloat("##ShadowSoftness", &soft, 0.05f, 0.0f, 5.0f, "%.2f"))
+        if (propFieldFloat("##ShadowSoftness", &soft, 0.05f, 0.0f, 5.0f, "%.2f"))
             scene->setShadowSoftness(soft);
         if (gui->isItemActivated())
             s_softnessBefore = softPreEdit;
@@ -4177,7 +5149,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
     {
         bool enabled = scene->getSkyboxAmbientEnabled();
         propLabel(gui, "Sky Ambient");
-        if (gui->checkbox("##SkyAmbient", &enabled))
+        if (propFieldBool("##SkyAmbient", &enabled))
         {
             bool before = !enabled;
             bool after = enabled;
@@ -4198,7 +5170,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         float str = scene->getSkyboxAmbientStrength();
         float strPreEdit = str;
         propLabel(gui, "Sky Strength");
-        if (gui->dragFloat("##SkyStrength", &str, 0.01f, 0.0f, 5.0f))
+        if (propFieldFloat("##SkyStrength", &str, 0.01f, 0.0f, 5.0f))
             scene->setSkyboxAmbientStrength(str);
         if (gui->isItemActivated())
             s_skyStrBefore = strPreEdit;
@@ -4215,7 +5187,7 @@ static void drawSceneSection(kGuiManager *gui, kScene *scene, Manager *mgr)
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     // Skybox controls — for now just a "use the bundled default" button.
     // Future: pick a custom cubemap asset here.
@@ -4269,7 +5241,7 @@ static void drawAudioAssetPreview(kGuiManager *gui, const PanelProject::Selected
     ImGui::InputText("##AudUuid", uuidBuf, sizeof(uuidBuf));
     gui->endDisabled();
 
-    gui->tableEnd();
+    propTableEnd(gui);
 
     gui->spacing();
 
@@ -4633,7 +5605,7 @@ static bool drawBoneMaskGroups(kGuiManager *gui, std::vector<MaskGroupEdit> &gro
                 anyMatch = true;
                 ImGui::PushID(i);
                 bool on = nodeSel[i] != 0;
-                if (ImGui::Checkbox(tree.nodes[i].name.c_str(), &on))
+                if (propFieldBool(tree.nodes[i].name.c_str(), &on))
                 {
                     if (on) sel.insert(tree.nodes[i].name);
                     else    sel.erase(tree.nodes[i].name);
@@ -4816,7 +5788,7 @@ static void drawMeshImportSettings(kGuiManager *gui, const PanelProject::Selecte
 
     propLabel(gui, "Scale Factor");
     gui->setNextItemWidth(-FLT_MIN);
-    if (ImGui::DragFloat("##ScaleFactor", &scaleFactor, 0.001f, 0.0001f, 100.0f, "%.4f"))
+    if (propFieldFloat("##ScaleFactor", &scaleFactor, 0.001f, 0.0001f, 100.0f, "%.4f"))
         dirty = true;
 
     propLabel(gui, "Mesh Compression");
@@ -4825,7 +5797,7 @@ static void drawMeshImportSettings(kGuiManager *gui, const PanelProject::Selecte
         dirty = true;
 
     propLabel(gui, "Generate Collider");
-    if (ImGui::Checkbox("##GenCollider", &generateCollider))
+    if (propFieldBool("##GenCollider", &generateCollider))
         dirty = true;
 
     propLabel(gui, "Tangents");
@@ -4834,13 +5806,13 @@ static void drawMeshImportSettings(kGuiManager *gui, const PanelProject::Selecte
         dirty = true;
 
     propLabel(gui, "Generate Lightmap");
-    if (ImGui::Checkbox("##LightmapUV", &generateLightmapUV))
+    if (propFieldBool("##LightmapUV", &generateLightmapUV))
         dirty = true;
     if (gui->isItemHovered())
         gui->setItemTooltip("Imports a second UV channel (TEXCOORD_1) for lightmap baking when the source mesh has none. Existing second UVs are preserved.");
 
     propLabel(gui, "Import Animation");
-    if (ImGui::Checkbox("##ImportAnim", &importAnimation))
+    if (propFieldBool("##ImportAnim", &importAnimation))
         dirty = true;
 
     propLabel(gui, "Anim Compression");
@@ -4860,7 +5832,7 @@ static void drawMeshImportSettings(kGuiManager *gui, const PanelProject::Selecte
         // TODO: extract embedded textures from the mesh asset
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
     gui->spacing();
 
     // Partial-animation bone masks authored on this mesh.
@@ -5014,18 +5986,18 @@ static void drawImageImportSettings(kGuiManager *gui, const PanelProject::Select
     if (isNormal)
     {
         propLabel(gui, "Flip Green Channel");
-        if (ImGui::Checkbox("##FlipGreen", &s.flipGreen))
+        if (propFieldBool("##FlipGreen", &s.flipGreen))
             dirty = true;
 
         propLabel(gui, "Create From Grayscale");
-        if (ImGui::Checkbox("##FromGray", &s.fromGrayscale))
+        if (propFieldBool("##FromGray", &s.fromGrayscale))
             dirty = true;
 
         propLabel(gui, "Bumpiness");
         gui->setNextItemWidth(-FLT_MIN);
         if (!s.fromGrayscale)
             gui->beginDisabled(true);
-        if (ImGui::DragFloat("##Bumpiness", &s.bumpiness, 0.05f, 0.0f, 20.0f))
+        if (propFieldFloat("##Bumpiness", &s.bumpiness, 0.05f, 0.0f, 20.0f))
             dirty = true;
         if (!s.fromGrayscale)
             gui->endDisabled();
@@ -5067,11 +6039,11 @@ static void drawImageImportSettings(kGuiManager *gui, const PanelProject::Select
         dirty = true;
 
     propLabel(gui, "Generate Mipmap");
-    if (ImGui::Checkbox("##GenMipmap", &s.generateMipmap))
+    if (propFieldBool("##GenMipmap", &s.generateMipmap))
         dirty = true;
 
     propLabel(gui, "Flip Vertically");
-    if (ImGui::Checkbox("##FlipVert", &s.flipVertical))
+    if (propFieldBool("##FlipVert", &s.flipVertical))
         dirty = true;
 
     propLabel(gui, "Wrap Mode");
@@ -5084,7 +6056,7 @@ static void drawImageImportSettings(kGuiManager *gui, const PanelProject::Select
     if (ImGui::Combo("##FilterMode", &s.filterMode, kFilterModeItems, IM_ARRAYSIZE(kFilterModeItems)))
         dirty = true;
 
-    gui->tableEnd();
+    propTableEnd(gui);
     gui->spacing();
 
     bool wasDisabled = !dirty;
@@ -5183,6 +6155,8 @@ static void migrateLegacyMaterialJson(nlohmann::json &m)
         move("diffuse", "material.diffuse");
         move("ambient", "material.ambient");
         move("specular", "material.specular");
+        move("emissive", "material.emissive");
+        move("emissive_power", "material.emissivePower");
         move("shininess", "material.shininess");
         move("metallic", "material.metallic");
         move("roughness", "material.roughness");
@@ -5194,6 +6168,16 @@ static void migrateLegacyMaterialJson(nlohmann::json &m)
         move("texture_glossiness", "glossinessMap");
         move("texture_emissive", "emissiveMap");
         m["params"] = p;
+    }
+    else if (m.contains("emissive") && !m["params"].contains("material.emissive"))
+    {
+        // Material already in @var format but saved before emissive colour.
+        m["params"]["material.emissive"] = m["emissive"];
+    }
+    if (m.contains("emissive_power") && m["params"].is_object() &&
+        !m["params"].contains("material.emissivePower"))
+    {
+        m["params"]["material.emissivePower"] = m["emissive_power"];
     }
 
     // Layered materials (terrain .mat) own tiling/rotation per layer. Map the
@@ -5417,10 +6401,12 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             {
                 int n = (v.type == "vec4") ? 4 : 3;
                 float c[4] = {1, 1, 1, 1};
+                if (v.name == "material.emissive")
+                    c[0] = c[1] = c[2] = 0.0f;
                 if (params.contains(v.name) && params[v.name].is_array())
                     for (int i = 0; i < n && i < (int)params[v.name].size(); ++i)
                         c[i] = params[v.name][i];
-                bool ch = (n == 4) ? ImGui::ColorEdit4(id.c_str(), c) : ImGui::ColorEdit3(id.c_str(), c);
+                bool ch = (n == 4) ? propFieldColor4(id.c_str(), c) : propFieldColor3(id.c_str(), c);
                 if (ch)
                 {
                     if (n == 4)
@@ -5437,7 +6423,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                     for (int i = 0; i < 2 && i < (int)params[v.name].size(); ++i)
                         t[i] = params[v.name][i];
                 gui->setNextItemWidth(-FLT_MIN);
-                if (ImGui::DragFloat2(id.c_str(), t, 0.01f))
+                if (propFieldVec2(id.c_str(), t, 0.01f))
                 {
                     params[v.name] = {t[0], t[1]};
                     changed();
@@ -5445,13 +6431,14 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             }
             else if (v.type == "float")
             {
-                float fdef = (v.name == "material.shininess")    ? 32.0f
-                             : (v.name == "material.roughness")  ? 0.5f
-                             : (v.name == "material.glossiness") ? 1.0f
-                                                                 : 0.0f;
+                float fdef = (v.name == "material.shininess")       ? 32.0f
+                             : (v.name == "material.roughness")     ? 0.5f
+                             : (v.name == "material.glossiness")    ? 1.0f
+                             : (v.name == "material.emissivePower") ? 1.0f
+                                                                    : 0.0f;
                 float f = (params.contains(v.name) && params[v.name].is_number()) ? params[v.name].get<float>() : fdef;
                 gui->setNextItemWidth(-FLT_MIN);
-                if (ImGui::DragFloat(id.c_str(), &f, 0.01f))
+                if (propFieldFloat(id.c_str(), &f, 0.01f))
                 {
                     params[v.name] = f;
                     changed();
@@ -5461,7 +6448,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             {
                 int iv = (params.contains(v.name) && params[v.name].is_number()) ? params[v.name].get<int>() : 0;
                 gui->setNextItemWidth(-FLT_MIN);
-                if (ImGui::DragInt(id.c_str(), &iv))
+                if (propFieldInt(id.c_str(), &iv))
                 {
                     params[v.name] = iv;
                     changed();
@@ -5470,7 +6457,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             else if (v.type == "bool")
             {
                 bool b = (params.contains(v.name) && params[v.name].is_boolean()) ? params[v.name].get<bool>() : false;
-                if (ImGui::Checkbox(id.c_str(), &b))
+                if (propFieldBool(id.c_str(), &b))
                 {
                     params[v.name] = b;
                     changed();
@@ -5649,7 +6636,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
 
             float tiling = layer.value("tiling", 16.0f);
             gui->setNextItemWidth(-FLT_MIN);
-            if (ImGui::DragFloat("Tiling##layerUV", &tiling, 0.1f, 1.0f, 128.0f, "%.1f"))
+            if (propFieldFloat("Tiling##layerUV", &tiling, 0.1f, 1.0f, 128.0f, "%.1f"))
             {
                 layer["tiling"] = tiling;
                 changed();
@@ -5663,14 +6650,14 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             }
             float offset[2] = {ox, oy};
             gui->setNextItemWidth(-FLT_MIN);
-            if (ImGui::DragFloat2("UV Offset##layerUV", offset, 0.01f, -64.0f, 64.0f, "%.3f"))
+            if (propFieldVec2("UV Offset##layerUV", offset, 0.01f, -64.0f, 64.0f, "%.3f"))
             {
                 layer["uvOffset"] = {{"x", offset[0]}, {"y", offset[1]}};
                 changed();
             }
 
             bool rotateUV = layer.value("rotateUV", false);
-            if (ImGui::Checkbox("Rotate UV##layerUV", &rotateUV))
+            if (propFieldBool("Rotate UV##layerUV", &rotateUV))
             {
                 layer["rotateUV"] = rotateUV;
                 changed();
@@ -5679,7 +6666,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             ImGui::BeginDisabled(!rotateUV);
             float rotationDeg = layer.value("uvRotation", 0.0f) * 57.29578f;
             gui->setNextItemWidth(-FLT_MIN);
-            if (ImGui::SliderFloat("UV Rotation##layerUV", &rotationDeg,
+            if (propFieldSliderFloat("UV Rotation##layerUV", &rotationDeg,
                                    0.0f, 360.0f, "%.1f deg"))
             {
                 layer["uvRotation"] = rotationDeg * 3.14159265f / 180.0f;
@@ -5695,14 +6682,14 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
     {
         propLabel(gui, "Single Sided");
         bool v = matInspJson.value("single_sided", true);
-        if (ImGui::Checkbox("##MatSingle", &v))
+        if (propFieldBool("##MatSingle", &v))
         {
             matInspJson["single_sided"] = v;
             changed();
         }
     }
 
-    gui->tableEnd();
+    propTableEnd(gui);
     gui->spacing();
 
     bool wasDisabled = !matInspDirty;
@@ -6033,7 +7020,7 @@ void PanelInspector::drawAnimationPreview(const PanelProject::SelectedProjectAss
         animPreviewFrame   = (float)animPreviewStartFrame;
     }
     ImGui::SameLine();
-    ImGui::Checkbox("Loop", &animPreviewLoop);
+    propFieldBool("Loop", &animPreviewLoop);
 
     // Info row
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
@@ -6046,10 +7033,10 @@ void PanelInspector::drawAnimationPreview(const PanelProject::SelectedProjectAss
     // that mesh-extracted .animation files no longer open in the editor.
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
     ImGui::SetNextItemWidth((sz - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-    ImGui::DragInt("Start Frame", &animPreviewStartFrameDraft, 1, 0, 1000);
+    propFieldInt("Start Frame", &animPreviewStartFrameDraft, 1, 0, 1000);
     ImGui::SameLine();
     ImGui::SetNextItemWidth((sz - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-    ImGui::DragInt("End Frame", &animPreviewEndFrameDraft, 1, 0, 1000);
+    propFieldInt("End Frame", &animPreviewEndFrameDraft, 1, 0, 1000);
 
     // -----------------------------------------------------------------------
     // Root Motion options — which root-bone channels are redirected to scripts
@@ -6090,13 +7077,13 @@ void PanelInspector::drawAnimationPreview(const PanelProject::SelectedProjectAss
         catch (...) {}
     };
 
-    if (ImGui::Checkbox("Root transform rotation", &animPreviewRootMotionRotationDraft))
+    if (propFieldBool("Root transform rotation", &animPreviewRootMotionRotationDraft))
         saveRootMotionFlags();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
-    if (ImGui::Checkbox("Root transform position (Y)", &animPreviewRootMotionPositionYDraft))
+    if (propFieldBool("Root transform position (Y)", &animPreviewRootMotionPositionYDraft))
         saveRootMotionFlags();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
-    if (ImGui::Checkbox("Root transform position (XZ)", &animPreviewRootMotionPositionXZDraft))
+    if (propFieldBool("Root transform position (XZ)", &animPreviewRootMotionPositionXZDraft))
         saveRootMotionFlags();
 
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
@@ -6312,6 +7299,10 @@ void PanelInspector::draw(bool &opened)
     if (!opened)
         return;
 
+    // Finalize any section left active by the previous frame (the inspector can
+    // switch between object / asset views between frames).
+    endPropSection();
+
     // Shader editor active and last focused: take over the inspector with the
     // live shader preview. Focusing another panel hands the inspector back.
     if (manager->shaderPreview.active && manager->lastFocusedPanel == Manager::FocusedPanel::Shader)
@@ -6452,7 +7443,7 @@ void PanelInspector::draw(bool &opened)
         gui->separator();
         gui->spacing();
 
-        if (gui->collapsingHeader("World", ImGuiTreeNodeFlags_DefaultOpen))
+        if (sectionHeader(gui, "World", false))
         {
             if (beginPropTable(gui, "WorldTable"))
             {
@@ -6487,7 +7478,7 @@ void PanelInspector::draw(bool &opened)
                 if (ImGui::Combo("##ActiveCamera", &comboIdx, camNamePtrs.data(), (int)camNamePtrs.size()))
                     manager->defaultGameCamera = (comboIdx == 0) ? nullptr : gameCams[comboIdx - 1];
 
-                gui->tableEnd();
+                propTableEnd(gui);
             }
         }
     }
@@ -6699,7 +7690,7 @@ void PanelInspector::draw(bool &opened)
                 {
                     bool active = obj->getActive();
                     bool prevActive = active;
-                    if (gui->checkbox("Active", &active))
+                    if (propFieldBool("Active", &active))
                     {
                         obj->setActive(active);
                         manager->projectSaved = false;
@@ -6718,10 +7709,10 @@ void PanelInspector::draw(bool &opened)
                     {
                         bool isStatic = obj->getStatic();
                         bool prevIsStatic = isStatic;
-                        if (gui->checkbox("Static", &isStatic))
+                        if (propFieldBool("Static", &isStatic))
                         {
                             obj->setStatic(isStatic);
-                            manager->getRenderer()->setOctreeDirty();
+                            manager->dirtySceneOctrees();
                             manager->projectSaved = false;
                             manager->refreshWindowTitle();
                             kObject *cap = obj;
@@ -6759,7 +7750,7 @@ void PanelInspector::draw(bool &opened)
                         for (const auto &t : manager->tagSettings.tags)
                         {
                             bool on = obj->hasTag(t);
-                            if (ImGui::Checkbox(t.c_str(), &on))
+                            if (propFieldBool(t.c_str(), &on))
                             {
                                 if (on) obj->addTag(t);
                                 else    obj->removeTag(t);
@@ -6788,7 +7779,7 @@ void PanelInspector::draw(bool &opened)
                         for (size_t i = 0; i < manager->layerSettings.layers.size() && i < 32; ++i)
                         {
                             bool on = (layerMask & (1u << i)) != 0u;
-                            if (ImGui::Checkbox(manager->layerSettings.layers[i].c_str(), &on))
+                            if (propFieldBool(manager->layerSettings.layers[i].c_str(), &on))
                             {
                                 if (on) layerMask |= (1u << i);
                                 else    layerMask &= ~(1u << i);
@@ -6949,6 +7940,9 @@ void PanelInspector::draw(bool &opened)
         }
 
     } // end selectedScene else
+
+    // Flush the section-wide clipboard for the last section drawn this frame.
+    endPropSection();
 
     gui->windowEnd();
 

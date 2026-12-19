@@ -480,6 +480,8 @@ namespace
             {"lightmapResolution", s.lightmapResolution},
             {"lightmapSamples", s.lightmapSamples},
             {"lightBounces", s.lightBounces},
+            {"lightmapDenoiser", s.lightmapDenoiser},
+            {"bakeDevice", s.bakeDevice},
             {"bakeLightmaps", s.bakeLightmaps},
             {"bakeLightProbes", s.bakeLightProbes},
             {"bakeReflectionProbes", s.bakeReflectionProbes},
@@ -526,6 +528,8 @@ namespace
             j["selectedGroup"] = {{"uuid", group->getUuid()},
                                   {"name", group->getName()},
                                   {"type", "light_probe_group"},
+                                  {"probeSize", group->getProbeSize()},
+                                  {"probesVisible", group->getProbesVisible()},
                                   {"probeCount", count}};
         }
         else if (kReflectionProbeGroup *group = manager->getSelectedReflectionProbeGroup())
@@ -537,6 +541,8 @@ namespace
             j["selectedGroup"] = {{"uuid", group->getUuid()},
                                   {"name", group->getName()},
                                   {"type", "reflection_probe_group"},
+                                  {"probeSize", group->getProbeSize()},
+                                  {"probesVisible", group->getProbesVisible()},
                                   {"probeCount", count}};
         }
         return j;
@@ -2062,6 +2068,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         material["diffuse"] = {color[0], color[1], color[2]};
         material["ambient"] = {1.0, 1.0, 1.0};
         material["specular"] = {1.0, 1.0, 1.0};
+        material["emissive"] = {0.0, 0.0, 0.0};
+        material["emissive_power"] = 1.0;
         material["shininess"] = 32.0;
         material["metallic"] = metallic;
         material["roughness"] = roughness;
@@ -2089,6 +2097,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             {"specularMap", ""},
             {"glossinessMap", ""},
             {"material.diffuse", {color[0], color[1], color[2]}},
+            {"material.emissive", {0.0, 0.0, 0.0}},
+            {"material.emissivePower", 1.0},
             {"material.metallic", metallic},
             {"material.roughness", roughness},
             {"material.tiling", {tiling, tiling}}};
@@ -4419,7 +4429,13 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         bool changed = false;
         if (command.arguments.contains("lightmapResolution"))
         {
-            s.lightmapResolution = std::clamp(command.arguments.value("lightmapResolution", 128), 16, 2048);
+            const int requested = std::clamp(command.arguments.value("lightmapResolution", 128), 32, 4096);
+            int snapped = 32;
+            while (snapped < requested && snapped < 4096)
+                snapped <<= 1;
+            if (requested > 32 && (snapped - requested) > (requested - (snapped >> 1)))
+                snapped >>= 1;
+            s.lightmapResolution = snapped;
             changed = true;
         }
         if (command.arguments.contains("lightmapSamples"))
@@ -4429,7 +4445,17 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         if (command.arguments.contains("lightBounces"))
         {
-            s.lightBounces = std::clamp(command.arguments.value("lightBounces", 2), 1, 8);
+            s.lightBounces = std::clamp(command.arguments.value("lightBounces", 2), 1, 64);
+            changed = true;
+        }
+        if (command.arguments.contains("lightmapDenoiser"))
+        {
+            s.lightmapDenoiser = std::clamp(command.arguments.value("lightmapDenoiser", 0), 0, 7);
+            changed = true;
+        }
+        if (command.arguments.contains("bakeDevice"))
+        {
+            s.bakeDevice = std::clamp(command.arguments.value("bakeDevice", 1), 0, 1);
             changed = true;
         }
         if (command.arguments.contains("bakeLightmaps"))
@@ -4499,8 +4525,14 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             error = "Exit prefab editing before generating lighting.";
             return false;
         }
+        if (manager->isLightingBakeActive())
+        {
+            error = "A lighting bake is already running.";
+            return false;
+        }
         manager->ensureLightingSettingsLoaded();
-        manager->generateLighting();
+        // MCP clients expect the tool call to return once the bake is done.
+        manager->generateLighting(true);
         result = lightingInfoJson(manager);
         return true;
     }
@@ -4566,6 +4598,17 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         {
             error = "Invalid type. Expected light or reflection.";
             return false;
+        }
+        if (command.arguments.contains("probeSize"))
+        {
+            const float probeSize = std::clamp(
+                command.arguments.value("probeSize", 2.0f), 0.05f, 1000.0f);
+            if (kLightProbeGroup *group = manager->getSelectedLightProbeGroup())
+                group->setProbeSize(probeSize);
+            else if (kReflectionProbeGroup *group = manager->getSelectedReflectionProbeGroup())
+                group->setProbeSize(probeSize);
+            manager->projectSaved = false;
+            manager->refreshWindowTitle();
         }
         result = lightingInfoJson(manager);
         return true;
@@ -4673,10 +4716,26 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         const bool setRadius = command.arguments.contains("radius");
         const bool setLayerMask = command.arguments.contains("layerMask") ||
                                   command.arguments.contains("layers");
-        if (!setRadius && !setLayerMask)
+        const bool setProbeSize = command.arguments.contains("probeSize");
+        if (!setRadius && !setLayerMask && !setProbeSize)
         {
-            error = "Provide at least one of radius, layerMask or layers.";
+            error = "Provide at least one of radius, probeSize, layerMask or layers.";
             return false;
+        }
+        float newProbeSize = 0.0f;
+        if (setProbeSize)
+        {
+            if (!targetIsGroup)
+            {
+                error = "'probeSize' applies to a probe group UUID, not an individual probe.";
+                return false;
+            }
+            newProbeSize = std::clamp(
+                command.arguments.value("probeSize", 2.0f), 0.05f, 1000.0f);
+            if (kLightProbeGroup *group = dynamic_cast<kLightProbeGroup *>(target))
+                group->setProbeSize(newProbeSize);
+            else if (kReflectionProbeGroup *group = dynamic_cast<kReflectionProbeGroup *>(target))
+                group->setProbeSize(newProbeSize);
         }
 
         float radius = 0.0f;
@@ -4745,8 +4804,17 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         if (probes.empty())
         {
-            error = "No probes were found under that group.";
-            return false;
+            if (setRadius || setLayerMask)
+            {
+                error = "No probes were found under that group.";
+                return false;
+            }
+            manager->projectSaved = false;
+            manager->refreshWindowTitle();
+            result = {{"updated", 0}, {"probes", nlohmann::json::array()}};
+            if (setProbeSize)
+                result["probeSize"] = newProbeSize;
+            return true;
         }
 
         nlohmann::json updated = nlohmann::json::array();
@@ -4783,6 +4851,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         manager->projectSaved = false;
         manager->refreshWindowTitle();
         result = {{"updated", updated.size()}, {"probes", updated}};
+        if (setProbeSize)
+            result["probeSize"] = newProbeSize;
         return true;
     }
 

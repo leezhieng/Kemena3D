@@ -273,27 +273,104 @@ void PanelHierarchy::drawNode(Node &node, Node &root, int level)
 		auto selBefore = manager->getActiveSelectedObjects();
 		auto selObjBefore = manager->getActiveSelectedObject();
 
-		if (!gui->isKeyShift())
-		{
-			deselectAll(root);
-		}
-		node.isSelected = !node.isSelected || gui->isKeyShift();
-
 		if (manager->panelProject != nullptr)
 			manager->panelProject->clearSelection();
 
+		const bool ctrl  = gui->isKeyCtrl();
+		const bool shift = gui->isKeyShift();
 		auto &activeSel = manager->getActiveSelectedObjects();
-		if (gui->isKeyShift())
+
+		// Depth-first display order of selectable rows (skipping the synthetic
+		// World/Scene wrapper rows). Used for Shift-click range selection.
+		std::vector<Node *> selectableOrder;
 		{
-			auto it = std::find(activeSel.begin(), activeSel.end(), node.uuid);
-			if (it == activeSel.end())
+			std::function<void(Node &)> walk = [&](Node &n)
+			{
+				if (!n.uuid.empty() && n.type != "world" && n.type != "scene")
+					selectableOrder.push_back(&n);
+				for (auto &c : n.children)
+					walk(*c);
+			};
+			walk(root);
+		}
+
+		const bool selectableRow = isObjectRow && node.type != "world" &&
+		                           node.type != "scene" && !node.uuid.empty();
+
+		if (shift && selectableRow)
+		{
+			// Shift-click selects the inclusive range between the anchor row
+			// and the clicked row. Ctrl+Shift extends the current selection
+			// instead of replacing it.
+			int anchorIdx = -1;
+			int clickIdx  = -1;
+			for (int i = 0; i < (int)selectableOrder.size(); ++i)
+			{
+				if (anchorIdx < 0 && !selectionAnchorUuid.empty() &&
+				    selectableOrder[i]->uuid == selectionAnchorUuid)
+					anchorIdx = i;
+				if (selectableOrder[i] == &node)
+					clickIdx = i;
+			}
+
+			if (anchorIdx >= 0 && clickIdx >= 0)
+			{
+				if (!ctrl)
+				{
+					activeSel.clear();
+					for (Node *n : selectableOrder)
+						n->isSelected = false;
+				}
+				int lo = std::min(anchorIdx, clickIdx);
+				int hi = std::max(anchorIdx, clickIdx);
+				for (int i = lo; i <= hi; ++i)
+				{
+					if (std::find(activeSel.begin(), activeSel.end(),
+					              selectableOrder[i]->uuid) == activeSel.end())
+						activeSel.push_back(selectableOrder[i]->uuid);
+					selectableOrder[i]->isSelected = true;
+				}
+				node.isSelected = true;
+			}
+			else
+			{
+				// No valid anchor yet: behave like a plain selection and set
+				// this row as the new anchor.
+				deselectAll(root);
+				activeSel.clear();
 				activeSel.push_back(node.uuid);
+				node.isSelected = true;
+				selectionAnchorUuid = node.uuid;
+			}
+		}
+		else if (ctrl && selectableRow)
+		{
+			// Ctrl-click toggles the clicked row without touching the rest.
+			auto it = std::find(activeSel.begin(), activeSel.end(), node.uuid);
+			if (it != activeSel.end())
+			{
+				activeSel.erase(it);
+				node.isSelected = false;
+			}
+			else
+			{
+				activeSel.push_back(node.uuid);
+				node.isSelected = true;
+			}
+			selectionAnchorUuid = node.uuid;
 		}
 		else
 		{
+			// Plain click (or a modifier click on a wrapper row): single select.
+			deselectAll(root);
 			activeSel.clear();
 			activeSel.push_back(node.uuid);
+			node.isSelected = true;
+			selectionAnchorUuid = node.uuid;
 		}
+
+		const bool clickedSelected =
+			std::find(activeSel.begin(), activeSel.end(), node.uuid) != activeSel.end();
 
 		std::cout << "Object clicked: " << node.uuid.c_str() << " ,Level:" << level << std::endl;
 
@@ -357,7 +434,30 @@ void PanelHierarchy::drawNode(Node &node, Node &root, int level)
 			if (clickedObj != nullptr)
 			{
 				std::cout << "FOUND: " << node.uuid.c_str() << std::endl;
-				manager->getActiveSelectedObject() = clickedObj;
+				if (clickedSelected)
+				{
+					manager->getActiveSelectedObject() = clickedObj;
+				}
+				else
+				{
+					// Ctrl-click removed this row from the selection — point the
+					// singular selection at another still-selected object (or
+					// clear it) so the Inspector follows the remaining set.
+					kObject *fallback = nullptr;
+					for (auto it = activeSel.rbegin(); it != activeSel.rend(); ++it)
+					{
+						auto mapIt2 = manager->objectMap.find(*it);
+						if (mapIt2 != manager->objectMap.end() && mapIt2->second.object)
+						{
+							fallback = mapIt2->second.object;
+							break;
+						}
+						fallback = manager->findObjectByUuid(*it);
+						if (fallback)
+							break;
+					}
+					manager->getActiveSelectedObject() = fallback;
+				}
 				newSelObj = manager->getActiveSelectedObject();
 			}
 			else

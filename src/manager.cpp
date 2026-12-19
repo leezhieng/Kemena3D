@@ -15,7 +15,10 @@
 #include <stb/stb_image_resize2.h>
 
 #include <algorithm> // std::find, std::remove
+#include <cctype>
 #include <chrono>
+#include <kemena/kmaterial.h>
+#include <kemena/ktexture2d.h>
 
 #include <kemena/kmesh.h>
 #include <kemena/klight.h>
@@ -117,6 +120,10 @@ Manager::Manager(kWindow *setWindow, kWorld *setWorld, kRenderer *setRenderer)
 
 Manager::~Manager()
 {
+    // A background lighting bake may still reference scene objects; cancel and
+    // join it before any member (or the scene) is torn down.
+    cancelLightingBakeAndWait();
+
     // A deferred world load may still have its JSON parse worker running. Join
     // it before any members are destroyed so the lambda cannot touch freed state.
     if (worldLoadParseThread.joinable())
@@ -162,6 +169,19 @@ void Manager::setIconGizmoSize(float size)
         gameRenderer->setIconGizmoSize(size);
     if (prefabRenderer)
         prefabRenderer->setIconGizmoSize(size);
+}
+
+void Manager::setProbeGizmoSize(float size)
+{
+    if (size < 0.01f)
+        size = 0.01f;
+    probeGizmoSize = size;
+    if (renderer)
+        renderer->setProbeGizmoSize(size);
+    if (gameRenderer)
+        gameRenderer->setProbeGizmoSize(size);
+    if (prefabRenderer)
+        prefabRenderer->setProbeGizmoSize(size);
 }
 
 kString Manager::getCurrentDirPath()
@@ -224,20 +244,25 @@ void Manager::drawNewProjectDialog()
     ImGui::OpenPopup("New Project");
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(500, 220), ImGuiCond_FirstUseEver);
+    // Fixed size modal: combining AlwaysAutoResize with widths derived from the
+    // content region creates a feedback loop that grows the window every frame.
+    const ImVec2 modalSize(560.0f, 320.0f);
+    ImGui::SetNextWindowSize(modalSize, ImGuiCond_Appearing);
 
     if (!ImGui::BeginPopupModal("New Project", &showNewProjectDialog,
-                                ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize))
+                                ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings))
         return;
+
+    const float labelW = 120.0f;
+    const float contentW = ImGui::GetContentRegionAvail().x;
 
     // --- Project Name ---
     char nameBuf[256];
     strncpy_s(nameBuf, sizeof(nameBuf), newProjectNameInput.c_str(), _TRUNCATE);
     nameBuf[sizeof(nameBuf) - 1] = '\0';
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 120.0f);
     ImGui::TextUnformatted("Project Name:");
-    ImGui::SameLine(120.0f);
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+    ImGui::SameLine(labelW);
+    ImGui::SetNextItemWidth(contentW - labelW);
     if (ImGui::InputText("##projName", nameBuf, sizeof(nameBuf)))
         newProjectNameInput = nameBuf;
 
@@ -247,11 +272,11 @@ void Manager::drawNewProjectDialog()
     char dirBuf[1024];
     strncpy_s(dirBuf, sizeof(dirBuf), newProjectDirInput.string().c_str(), _TRUNCATE);
     dirBuf[sizeof(dirBuf) - 1] = '\0';
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 120.0f);
     ImGui::TextUnformatted("Directory:");
-    ImGui::SameLine(120.0f);
-    float dirInputW = ImGui::GetContentRegionAvail().x - 40.0f;
-    ImGui::SetNextItemWidth(dirInputW);
+    ImGui::SameLine(labelW);
+    const float browseW = 24.0f;
+    const float dirInputW = contentW - labelW - browseW - ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(dirInputW > 40.0f ? dirInputW : 40.0f);
     if (ImGui::InputText("##projDir", dirBuf, sizeof(dirBuf)))
         newProjectDirInput = dirBuf;
 
@@ -267,8 +292,10 @@ void Manager::drawNewProjectDialog()
 
     // --- Create Project Folder checkbox ---
     ImGui::Checkbox("Create Project Folder", &newProjectCreateFolder);
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("  When checked, a subfolder matching the project name will be created.");
     ImGui::TextDisabled("  When unchecked, the selected directory is used directly.");
+    ImGui::PopTextWrapPos();
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -280,7 +307,9 @@ void Manager::drawNewProjectDialog()
         fs::path previewPath = newProjectDirInput;
         if (newProjectCreateFolder)
             previewPath /= newProjectNameInput;
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("  Project will be created at: %s", previewPath.string().c_str());
+        ImGui::PopTextWrapPos();
     }
 
     ImGui::Spacing();
@@ -502,6 +531,8 @@ bool Manager::openProject()
                 // Restore the saved node-gizmo icon size.
                 if (cfg.contains("icon_gizmo_size"))
                     setIconGizmoSize(cfg.value("icon_gizmo_size", 0.5f));
+                if (cfg.contains("probe_gizmo_size"))
+                    setProbeGizmoSize(cfg.value("probe_gizmo_size", 0.5f));
             }
             catch (...) {}
         }
@@ -606,6 +637,8 @@ bool Manager::openProjectFromPath(const kString &path)
                 // Restore the saved node-gizmo icon size.
                 if (cfg.contains("icon_gizmo_size"))
                     setIconGizmoSize(cfg.value("icon_gizmo_size", 0.5f));
+                if (cfg.contains("probe_gizmo_size"))
+                    setProbeGizmoSize(cfg.value("probe_gizmo_size", 0.5f));
             }
             catch (...) {}
         }
@@ -1583,6 +1616,10 @@ void Manager::clearWorld(bool forced)
 
     if (!world)
         return;
+
+    // A background lighting bake holds raw pointers to the scene objects that
+    // are about to be destroyed; stop it before tearing the world down.
+    cancelLightingBakeAndWait();
 
     // If the game is running, Stop it first: the Play snapshot, the physics
     // bodies and the script/animator runtimes all reference scene objects that
@@ -2591,6 +2628,14 @@ static void regenerateUuidsRecursive(nlohmann::json &j)
             regenerateUuidsRecursive(c);
 }
 
+void Manager::dirtySceneOctrees()
+{
+    if (renderer) renderer->setOctreeDirty();
+    if (gameRenderer) gameRenderer->setOctreeDirty();
+    if (particleRenderer) particleRenderer->setOctreeDirty();
+    if (prefabRenderer) prefabRenderer->setOctreeDirty();
+}
+
 void Manager::duplicateSelectedObjects()
 {
     kScene *s = getCreationScene();
@@ -2623,6 +2668,24 @@ void Manager::duplicateSelectedObjects()
             // Rebuild the runtime material from the cloned material UUID so the
             // duplicate looks identical immediately (not only after a reload).
             reapplyMaterialsRecursive(this, clone, projectPath);
+
+            // A procedural primitive is rebuilt from its marker, which creates
+            // a fresh default material. If that failed (e.g. the shader could
+            // not be created), the mesh would have no drawable material and
+            // silently vanish; fall back to the source object's working
+            // material in that case.
+            kMesh *dstMesh = dynamic_cast<kMesh *>(clone);
+            kMesh *srcMesh = dynamic_cast<kMesh *>(src);
+            if (dstMesh != nullptr && srcMesh != nullptr &&
+                srcMesh->getMaterial() != nullptr)
+            {
+                kMaterial *dm = dstMesh->getMaterial();
+                if (dm == nullptr || dm->getShader() == nullptr ||
+                    dm->getShader()->getShaderProgram() == 0)
+                {
+                    dstMesh->setMaterial(srcMesh->getMaterial(), /*setChildren*/ false);
+                }
+            }
             duplicates.push_back(clone);
         }
     }
@@ -2638,6 +2701,11 @@ void Manager::duplicateSelectedObjects()
 
     if (panelHierarchy)
         panelHierarchy->refreshList();
+
+    // New geometry may be static, so invalidate every renderer's cached octree
+    // (world + game panels). Without this the duplicate is absent from the
+    // visibility set and gets frustum-culled until the octree rebuilds.
+    dirtySceneOctrees();
 
     projectSaved = false;
     refreshWindowTitle();
@@ -2729,6 +2797,7 @@ void Manager::deleteSelectedObjects()
         selectedObject = nullptr;
         if (panelHierarchy)
             panelHierarchy->refreshList();
+        dirtySceneOctrees();
         return;
     }
 
@@ -2740,6 +2809,7 @@ void Manager::deleteSelectedObjects()
 
     if (panelHierarchy)
         panelHierarchy->refreshList();
+    dirtySceneOctrees();
 
     undoRedo.push(std::move(cmd));
 }
@@ -2961,6 +3031,9 @@ static void finishCreate(Manager *mgr, kObject *obj, kScene *scene,
     // where the user is looking. After an F-focus this is the framed object's
     // position; in prefab editing it is the prefab preview orbit pivot.
     obj->setPositionForced(mgr->getCreationPosition());
+    // Creation may add a static mesh (or geometry a static parent owns), so
+    // every renderer's octree must be rebuilt on the next frame.
+    mgr->dirtySceneOctrees();
 
     kString uuid = obj->getUuid();
     mgr->selectedObject = obj;
@@ -5408,6 +5481,8 @@ void Manager::createNewMaterial()
     mat["diffuse"] = {1.0f, 1.0f, 1.0f};
     mat["ambient"] = {1.0f, 1.0f, 1.0f};
     mat["specular"] = {1.0f, 1.0f, 1.0f};
+    mat["emissive"] = {0.0f, 0.0f, 0.0f};
+    mat["emissive_power"] = 1.0f;
     mat["shininess"] = 32.0f;
     mat["metallic"] = 0.0f;
     mat["roughness"] = 0.5f;
@@ -6325,6 +6400,7 @@ void Manager::saveProjectConfig()
         // Persist the editor's node-gizmo icon size so it is restored when the
         // project is reopened.
         j["icon_gizmo_size"] = iconGizmoSize;
+        j["probe_gizmo_size"] = probeGizmoSize;
         // Remember which panel had focus so reopening the project continues in
         // that panel (see loadEditorFocusSettings).
         j["last_focused_panel"] = focusedPanelKey(lastFocusedPanel);
@@ -7493,6 +7569,8 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         group->setName(name);
         group->setActive(active);
         group->setStatic(obj.value("static", false));
+        group->setProbeSize(obj.value("probe_size", group->getProbeSize()));
+        group->setProbesVisible(obj.value("probes_visible", true));
         if (topLevel)
             scene->addObject(group, uuid);
         else
@@ -7533,6 +7611,8 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         group->setName(name);
         group->setActive(active);
         group->setStatic(obj.value("static", false));
+        group->setProbeSize(obj.value("probe_size", group->getProbeSize()));
+        group->setProbesVisible(obj.value("probes_visible", true));
         if (topLevel)
             scene->addObject(group, uuid);
         else
@@ -7982,6 +8062,10 @@ void Manager::requestLoadWorld(const kString &path)
         return;
     }
 
+    // Stop any background lighting bake: its snapshot references the old
+    // scene objects that the load is about to replace.
+    cancelLightingBakeAndWait();
+
     fs::path loadPath = path;
     if (!fs::exists(loadPath))
     {
@@ -8225,8 +8309,8 @@ void Manager::updateWorldLoading()
                     newScene->setAmbientLightColor(kVec3(al.value("r", 0.1f), al.value("g", 0.1f), al.value("b", 0.1f)));
                 }
                 newScene->setShadowsEnabled(sceneJson.value("shadows_enabled", true));
-                newScene->setShadowBias(sceneJson.value("shadow_bias", 0.0006f));
-                newScene->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0015f));
+                newScene->setShadowBias(sceneJson.value("shadow_bias", 0.0f));
+                newScene->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0003f));
                 newScene->setShadowNormalOffset(sceneJson.value("shadow_normal_offset", 1.5f));
                 newScene->setShadowMapResolution(sceneJson.value("shadow_map_resolution", 2048));
                 newScene->setShadowSoftness(sceneJson.value("shadow_softness", 1.5f));
@@ -8320,6 +8404,12 @@ void Manager::updateWorldLoading()
                 ++worldLoadSceneIndex;
                 worldLoadObjectIndex = 0;
             }
+
+            // Objects were streamed in across many frames while the renderers
+            // kept drawing, so their static octrees were rebuilt from a partial
+            // scene. Invalidate them now that every object exists, otherwise
+            // late-loaded static meshes stay outside the visibility set.
+            dirtySceneOctrees();
 
             worldLoadSceneIndex = 0;
             worldLoadObjectIndex = 0;
@@ -8489,6 +8579,12 @@ void Manager::updateWorldLoading()
         {
             worldName = worldLoadPath.stem().string();
             worldPath = worldLoadPath;
+
+            // Final safety net: some load paths (e.g. worlds with no terrain)
+            // skip the terrain build phase that normally dirties the octrees.
+            // Rebuild every renderer's spatial index against the complete scene
+            // so all static meshes are visible immediately after loading.
+            dirtySceneOctrees();
 
             // Re-attach baked lighting from the project's lighting cache. This
             // happens after imported sub-mesh UUIDs have been regenerated, so
@@ -8835,8 +8931,8 @@ void Manager::loadDefaultWorldInto(kScene *target)
                                            al.value("b", 0.1f)));
     }
     target->setShadowsEnabled(sceneJson.value("shadows_enabled", true));
-    target->setShadowBias(sceneJson.value("shadow_bias", 0.0006f));
-    target->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0015f));
+    target->setShadowBias(sceneJson.value("shadow_bias", 0.0f));
+    target->setShadowNormalBias(sceneJson.value("shadow_normal_bias", 0.0003f));
     target->setShadowNormalOffset(sceneJson.value("shadow_normal_offset", 1.5f));
     target->setShadowMapResolution(sceneJson.value("shadow_map_resolution", 2048));
     target->setShadowSoftness(sceneJson.value("shadow_softness", 1.5f));
@@ -10411,6 +10507,7 @@ void Manager::reparentObject(const kString &uuid, const kString &newParentUuid)
 
     if (panelHierarchy)
         panelHierarchy->refreshList();
+    dirtySceneOctrees();
     projectSaved = false;
     refreshWindowTitle();
 }
@@ -10446,6 +10543,7 @@ void Manager::reorderBefore(const kString &uuid, const kString &siblingUuid)
 
     if (panelHierarchy)
         panelHierarchy->refreshList();
+    dirtySceneOctrees();
     projectSaved = false;
     refreshWindowTitle();
 }
@@ -11890,6 +11988,184 @@ kTexture2D *Manager::getProjectTexture(const kString &textureUuid, const kString
     return tex;
 }
 
+bool Manager::sampleMaterialTextureAverage(kTexture *texture, kVec3 &outAverage)
+{
+    if (texture == nullptr)
+        return false;
+
+    auto srgbToLinear = [](float c) -> float
+    {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return (c <= 0.04045f) ? (c / 12.92f)
+                               : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+
+    kTexture2D *tex2d = dynamic_cast<kTexture2D *>(texture);
+    unsigned char *pixels = tex2d ? tex2d->getData() : nullptr;
+    int width = tex2d ? tex2d->getWidth() : 0;
+    int height = tex2d ? tex2d->getHeight() : 0;
+    int channels = tex2d ? tex2d->getChannels() : 0;
+    unsigned char *ownedPixels = nullptr;
+
+    if (pixels == nullptr && tex2d != nullptr)
+    {
+        // Textures are uploaded with keepData=false, so walk back from the
+        // cached GPU texture to the project image and decode it for the bake.
+        kString uuid;
+        for (const auto &cached : textureCache)
+        {
+            if (cached.second != tex2d)
+                continue;
+            uuid = cached.first;
+            const size_t hashPos = uuid.find('#');
+            if (hashPos != kString::npos)
+                uuid = uuid.substr(0, hashPos);
+            break;
+        }
+        if (!uuid.empty())
+        {
+            auto fileIt = fileMap.find(uuid);
+            if (fileIt != fileMap.end() && fileIt->second.type == "image")
+            {
+                const fs::path imagePath = projectPath / "Assets" / fileIt->second.path;
+                int w = 0, h = 0, comp = 0;
+                pixels = stbi_load(imagePath.string().c_str(), &w, &h, &comp, 3);
+                if (pixels)
+                {
+                    ownedPixels = pixels;
+                    width = w;
+                    height = h;
+                    channels = 3;
+                }
+            }
+        }
+    }
+
+    bool hasAverage = false;
+    if (pixels != nullptr && width > 0 && height > 0 && channels > 0)
+    {
+        const int stepX = std::max(1, width / 64);
+        const int stepY = std::max(1, height / 64);
+        kVec3 sum(0.0f);
+        int count = 0;
+        for (int y = 0; y < height; y += stepY)
+        {
+            for (int x = 0; x < width; x += stepX)
+            {
+                const unsigned char *p = pixels +
+                    ((size_t)y * (size_t)width + (size_t)x) * (size_t)channels;
+                const float r = (float)p[0] / 255.0f;
+                const float g = channels >= 3 ? (float)p[1] / 255.0f : r;
+                const float b = channels >= 3 ? (float)p[2] / 255.0f : r;
+                sum += kVec3(srgbToLinear(r), srgbToLinear(g), srgbToLinear(b));
+                ++count;
+            }
+        }
+        if (count > 0)
+        {
+            outAverage = sum / (float)count;
+            hasAverage = true;
+        }
+    }
+
+    if (ownedPixels)
+        stbi_image_free(ownedPixels);
+    return hasAverage;
+}
+
+kVec3 Manager::resolveMaterialAlbedo(kMaterial *material)
+{
+    if (material == nullptr)
+        return kVec3(1.0f);
+
+    // The renderer uploads `material.diffuse` from the dynamic parameter map
+    // (PBR base colour / Phong diffuse are edited through it), so the parameter
+    // is authoritative; kMaterial::getDiffuseColor() can still be its default.
+    kVec3 baseColor = material->getDiffuseColor();
+    {
+        const auto &params = material->getParams();
+        auto diffIt = params.find("material.diffuse");
+        if (diffIt != params.end() && diffIt->second.type == kMaterialParamType::VEC3)
+        {
+            baseColor = kVec3(diffIt->second.value.x,
+                              diffIt->second.value.y,
+                              diffIt->second.value.z);
+        }
+    }
+
+    // Locate the material's albedo/diffuse sampler (PBR uses albedoMap, Phong
+    // uses diffuseMap, terrains use u_AlbedoMap[...]).
+    kTexture *albedoTex = nullptr;
+    for (const auto &entry : material->getParams())
+    {
+        if (entry.second.type != kMaterialParamType::SAMPLER2D || entry.second.texture == nullptr)
+            continue;
+        std::string name = entry.first;
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (name.find("albedo") != std::string::npos ||
+            name.find("diffuse") != std::string::npos ||
+            name.find("basecolor") != std::string::npos ||
+            name.find("base_color") != std::string::npos)
+        {
+            albedoTex = entry.second.texture;
+            break;
+        }
+    }
+    kVec3 average(1.0f);
+    if (albedoTex == nullptr || !sampleMaterialTextureAverage(albedoTex, average))
+        return baseColor;
+    return kVec3(baseColor.r * average.r, baseColor.g * average.g, baseColor.b * average.b);
+}
+
+kVec3 Manager::resolveMaterialEmissive(kMaterial *material)
+{
+    if (material == nullptr)
+        return kVec3(0.0f);
+
+    // Same rule as the renderer: `material.emissive` is the edited parameter;
+    // emissiveMap adds its colour on top (shader: (emissiveTex + material.emissive) *
+    // material.emissivePower). The power is the GI intensity control.
+    kVec3 emissive = material->getEmissiveColor();
+    float emissivePower = 1.0f;
+    {
+        const auto &params = material->getParams();
+        auto emIt = params.find("material.emissive");
+        if (emIt != params.end() && emIt->second.type == kMaterialParamType::VEC3)
+        {
+            emissive = kVec3(emIt->second.value.x,
+                             emIt->second.value.y,
+                             emIt->second.value.z);
+        }
+        auto pwIt = params.find("material.emissivePower");
+        if (pwIt != params.end() &&
+            (pwIt->second.type == kMaterialParamType::FLOAT ||
+             pwIt->second.type == kMaterialParamType::INT))
+        {
+            emissivePower = std::max(0.0f, pwIt->second.value.x);
+        }
+    }
+
+    kTexture *emissiveTex = nullptr;
+    for (const auto &entry : material->getParams())
+    {
+        if (entry.second.type != kMaterialParamType::SAMPLER2D || entry.second.texture == nullptr)
+            continue;
+        std::string name = entry.first;
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (name.find("emissive") != std::string::npos)
+        {
+            emissiveTex = entry.second.texture;
+            break;
+        }
+    }
+    kVec3 mapAverage(0.0f);
+    if (emissiveTex != nullptr && sampleMaterialTextureAverage(emissiveTex, mapAverage))
+        emissive += mapAverage;
+    return emissive * emissivePower;
+}
+
 /**
  * @brief Build image import options from a texture's Library metadata.
  *
@@ -12427,6 +12703,10 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
             return "ambient";
         if (name == "material.specular")
             return "specular";
+        if (name == "material.emissive")
+            return "emissive";
+        if (name == "material.emissivePower")
+            return "emissive_power";
         if (name == "material.shininess")
             return "shininess";
         if (name == "material.metallic")
@@ -12471,10 +12751,11 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
         const nlohmann::json *j = valueFor(v);
         if (v.type == "float")
         {
-            float def = (v.name == "material.shininess")    ? 32.0f
-                        : (v.name == "material.roughness")  ? 0.5f
-                        : (v.name == "material.glossiness") ? 1.0f
-                                                            : 0.0f;
+            float def = (v.name == "material.shininess")      ? 32.0f
+                        : (v.name == "material.roughness")    ? 0.5f
+                        : (v.name == "material.glossiness")   ? 1.0f
+                        : (v.name == "material.emissivePower") ? 1.0f
+                                                              : 0.0f;
             mat->setParamFloat(v.name, (j && j->is_number()) ? j->get<float>() : def);
         }
         else if (v.type == "int")
@@ -12488,8 +12769,14 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
         }
         else if (v.type == "vec3")
         {
-            kVec4 c = readVecN(j, 3, kVec4(1, 1, 1, 0));
+            // Emissive defaults to black (no emission); every other colour
+            // parameter keeps the historical white default.
+            const kVec4 def = (v.name == "material.emissive") ? kVec4(0, 0, 0, 0)
+                                                              : kVec4(1, 1, 1, 0);
+            kVec4 c = readVecN(j, 3, def);
             mat->setParamVec3(v.name, kVec3(c.x, c.y, c.z));
+            if (v.name == "material.emissive")
+                mat->setEmissiveColor(kVec3(c.x, c.y, c.z));
         }
         else if (v.type == "vec4")
             mat->setParamVec4(v.name, readVecN(j, 4, kVec4(1, 1, 1, 1)));
@@ -14268,9 +14555,22 @@ void Manager::ensureLightingSettingsLoaded()
             try { in >> j; } catch (...) { j = nlohmann::json::object(); }
             if (j.is_object())
             {
-                lightingSettings.lightmapResolution = j.value("lightmap_resolution", lightingSettings.lightmapResolution);
+                {
+                    int res = std::clamp(j.value("lightmap_resolution", lightingSettings.lightmapResolution),
+                                         32, 4096);
+                    int snapped = 32;
+                    while (snapped < res && snapped < 4096)
+                        snapped <<= 1;
+                    if (res > 32 && (snapped - res) > (res - (snapped >> 1)))
+                        snapped >>= 1;
+                    lightingSettings.lightmapResolution = snapped;
+                }
                 lightingSettings.lightmapSamples = j.value("lightmap_samples", lightingSettings.lightmapSamples);
                 lightingSettings.lightBounces = j.value("light_bounces", lightingSettings.lightBounces);
+                lightingSettings.lightmapDenoiser = std::clamp(
+                    j.value("lightmap_denoiser", lightingSettings.lightmapDenoiser), 0, 7);
+                lightingSettings.bakeDevice = std::clamp(
+                    j.value("bake_device", lightingSettings.bakeDevice), 0, 1);
                 lightingSettings.bakeLightmaps = j.value("bake_lightmaps", lightingSettings.bakeLightmaps);
                 lightingSettings.bakeLightProbes = j.value("bake_light_probes", lightingSettings.bakeLightProbes);
                 lightingSettings.bakeReflectionProbes = j.value("bake_reflection_probes", lightingSettings.bakeReflectionProbes);
@@ -14301,6 +14601,8 @@ void Manager::saveLightingSettings()
     j["lightmap_resolution"] = lightingSettings.lightmapResolution;
     j["lightmap_samples"] = lightingSettings.lightmapSamples;
     j["light_bounces"] = lightingSettings.lightBounces;
+    j["lightmap_denoiser"] = lightingSettings.lightmapDenoiser;
+    j["bake_device"] = lightingSettings.bakeDevice;
     j["bake_lightmaps"] = lightingSettings.bakeLightmaps;
     j["bake_light_probes"] = lightingSettings.bakeLightProbes;
     j["bake_reflection_probes"] = lightingSettings.bakeReflectionProbes;
@@ -14570,9 +14872,11 @@ void Manager::createLightProbeGroup()
     if (!s)
         return;
 
+    ensureLightingSettingsLoaded();
     kLightProbeGroup *group = new kLightProbeGroup();
     group->setName("Light Probe Group");
     group->setScaleForced(kVec3(10.0f, 10.0f, 10.0f));
+    group->setProbeSize(lightingSettings.lightProbeSpacing);
     s->addObject(group);
     kString uuid = group->getUuid();
 
@@ -14596,9 +14900,11 @@ void Manager::createReflectionProbeGroup()
     if (!s)
         return;
 
+    ensureLightingSettingsLoaded();
     kReflectionProbeGroup *group = new kReflectionProbeGroup();
     group->setName("Reflection Probe Group");
     group->setScaleForced(kVec3(10.0f, 10.0f, 10.0f));
+    group->setProbeSize(lightingSettings.reflectionProbeSpacing);
     s->addObject(group);
     kString uuid = group->getUuid();
 
@@ -14699,6 +15005,7 @@ void Manager::addLightProbeToSelectedGroup()
     kLightProbe *probe = new kLightProbe();
     probe->setName("Light Probe " + std::to_string(count + 1));
     probe->setUuid(generateUuid());
+    probe->setInfluenceRadius(group->getProbeSize());
     probe->setParent(group);
     probe->setPositionForced(local);
     lightingPushChildCommand(this, probe, s);
@@ -14732,6 +15039,7 @@ void Manager::addReflectionProbeToSelectedGroup()
     kReflectionProbe *probe = new kReflectionProbe();
     probe->setName("Reflection Probe " + std::to_string(count + 1));
     probe->setUuid(generateUuid());
+    probe->setInfluenceRadius(group->getProbeSize());
     probe->setParent(group);
     probe->setPositionForced(local);
     lightingPushChildCommand(this, probe, s);
@@ -14757,8 +15065,24 @@ namespace
 
         lightingRefreshTransforms(s->getRootNode());
 
-        const float spacing = std::max(0.05f, reflection ? settings.reflectionProbeSpacing
-                                                         : settings.lightProbeSpacing);
+        // The group's probe size drives placement density: smaller probes are
+        // spaced tighter and therefore pack more probes into the same volume.
+        // The global spacing setting is only a fallback when no size is set.
+        float groupProbeSize = 0.0f;
+        if (reflection)
+        {
+            if (kReflectionProbeGroup *rg = dynamic_cast<kReflectionProbeGroup *>(group))
+                groupProbeSize = rg->getProbeSize();
+        }
+        else
+        {
+            if (kLightProbeGroup *lg = dynamic_cast<kLightProbeGroup *>(group))
+                groupProbeSize = lg->getProbeSize();
+        }
+        const float fallbackSpacing = reflection ? settings.reflectionProbeSpacing
+                                                 : settings.lightProbeSpacing;
+        const float spacing = std::max(0.05f, groupProbeSize > 0.0f
+                                                  ? groupProbeSize : fallbackSpacing);
         const kMat4 gm = group->getModelMatrixWorld();
         const float sx = glm::length(kVec3(gm[0][0], gm[0][1], gm[0][2]));
         const float sy = glm::length(kVec3(gm[1][0], gm[1][1], gm[1][2]));
@@ -14766,13 +15090,44 @@ namespace
         if (sx < 1e-4f || sy < 1e-4f || sz < 1e-4f)
             return;
 
-        const int nx = std::max(1, std::min(8, (int)std::ceil(sx / spacing)));
-        const int ny = std::max(1, std::min(8, (int)std::ceil(sy / spacing)));
-        const int nz = std::max(1, std::min(8, (int)std::ceil(sz / spacing)));
+        // Grid cell size starts at the requested probe spacing. When a very
+        // small spacing would create more cells than can be sampled, grow the
+        // cell uniformly so the search stays bounded while still filling the
+        // whole volume instead of a single corner.
+        const int maxAxis = 64;
+        const int maxCells = 32768;
+        float cell = spacing;
+        auto gridDim = [maxAxis](float extent, float step)
+        {
+            return std::max(1, std::min(maxAxis, (int)std::ceil(extent / step)));
+        };
+        int nx = gridDim(sx, cell);
+        int ny = gridDim(sy, cell);
+        int nz = gridDim(sz, cell);
+        const double cellCount = (double)nx * (double)ny * (double)nz;
+        if (cellCount > (double)maxCells)
+        {
+            cell *= (float)std::cbrt(cellCount / (double)maxCells);
+            nx = gridDim(sx, cell);
+            ny = gridDim(sy, cell);
+            nz = gridDim(sz, cell);
+        }
+        while ((double)nx * ny * nz > (double)maxCells)
+        {
+            cell *= 1.25f;
+            nx = gridDim(sx, cell);
+            ny = gridDim(sy, cell);
+            nz = gridDim(sz, cell);
+        }
 
         kVec3 groupMin, groupMax;
         lightingGroupBoxWorld(group, groupMin, groupMax);
-        const float proximity = spacing * 0.75f;
+        // The near-geometry search radius must cover at least the actual grid
+        // cell, otherwise a capped grid can step right over thin geometry and
+        // find no probes at all.
+        const float actualCell = std::max({sx / (float)nx, sy / (float)ny,
+                                           sz / (float)nz});
+        const float proximity = std::max(spacing * 0.75f, actualCell * 0.75f);
 
         std::vector<kMesh *> meshes;
         lightingCollectMeshes(s->getRootNode(), meshes);
@@ -14811,18 +15166,19 @@ namespace
             ++existingCount;
             existingWorld.push_back(child->getGlobalPosition());
         }
-        const int maxProbes = reflection ? 32 : 128;
-        if (existingCount >= maxProbes)
+        // Smaller probe sizes may legitimately place many more probes.
+        const int maxProbes = reflection ? 64 : 512;
+        const int remaining = maxProbes - existingCount;
+        if (remaining <= 0)
             return;
 
         const float minSpacing = spacing * 0.5f;
-        int added = 0;
-        bool full = false;
-        for (int iy = 0; iy < ny && !full; ++iy)
+        std::vector<kVec3> candidates;
+        for (int iy = 0; iy < ny; ++iy)
         {
-            for (int iz = 0; iz < nz && !full; ++iz)
+            for (int iz = 0; iz < nz; ++iz)
             {
-                for (int ix = 0; ix < nx && !full; ++ix)
+                for (int ix = 0; ix < nx; ++ix)
                 {
                     const kVec3 local(-0.5f + ((float)ix + 0.5f) / (float)nx,
                                       -0.5f + ((float)iy + 0.5f) / (float)ny,
@@ -14857,23 +15213,33 @@ namespace
                     if (tooClose)
                         continue;
 
-                    kObject *probe = reflection ? (kObject *)new kReflectionProbe()
-                                                : (kObject *)new kLightProbe();
-                    probe->setName((reflection ? "Reflection Probe " : "Light Probe ") +
-                                   std::to_string(existingCount + added + 1));
-                    probe->setUuid(generateUuid());
-                    probe->setParent(group);
-                    probe->setPositionForced(local);
-                    lightingPushChildCommand(mgr, probe, s);
-                    existingWorld.push_back(wp);
-                    ++added;
-                    if (existingCount + added >= maxProbes)
-                    {
-                        full = true;
-                        break;
-                    }
+                    candidates.push_back(local);
                 }
             }
+        }
+
+        // Pick an evenly distributed subset of the valid grid cells so a dense
+        // grid does not fill only the first corner up to the probe budget.
+        int added = 0;
+        const int target = std::min((int)candidates.size(), remaining);
+        for (int i = 0; i < target; ++i)
+        {
+            const size_t idx = ((size_t)i * candidates.size()) / (size_t)target;
+            const kVec3 local = candidates[idx];
+
+            kObject *probe = reflection ? (kObject *)new kReflectionProbe()
+                                        : (kObject *)new kLightProbe();
+            if (kReflectionProbe *rp = dynamic_cast<kReflectionProbe *>(probe))
+                rp->setInfluenceRadius(spacing);
+            else if (kLightProbe *lp = dynamic_cast<kLightProbe *>(probe))
+                lp->setInfluenceRadius(spacing);
+            probe->setName((reflection ? "Reflection Probe " : "Light Probe ") +
+                           std::to_string(existingCount + added + 1));
+            probe->setUuid(generateUuid());
+            probe->setParent(group);
+            probe->setPositionForced(local);
+            lightingPushChildCommand(mgr, probe, s);
+            ++added;
         }
 
         if (added > 0)
@@ -14892,7 +15258,7 @@ namespace
             else
                 mgr->panelConsole->addLog(LogLevel::Warning,
                     "[Lighting] No probe positions found near meshes inside '%s'. "
-                    "Scale the group box over geometry or increase probe spacing.",
+                    "Scale the group box over geometry or increase the probe size.",
                     group->getName().c_str());
         }
     }
@@ -14916,13 +15282,128 @@ void Manager::autoAddReflectionProbesToSelectedGroup()
     lightingAutoAddProbes(this, group, true, lightingSettings);
 }
 
-void Manager::generateLighting()
+void Manager::clearLightProbesInSelectedGroup()
 {
-    auto logInfo = [this](const char *message)
+    kLightProbeGroup *group = getSelectedLightProbeGroup();
+    if (!group)
+        return;
+    if (lightingBakeActive)
+        cancelLightingBakeAndWait();
+
+    std::set<kString> removedUuids;
+    const std::vector<kObject *> children = group->getChildren();
+    for (kObject *child : children)
     {
-        if (panelConsole)
-            panelConsole->addLog(LogLevel::Info, "[Lighting] %s", message);
-    };
+        kLightProbe *probe = dynamic_cast<kLightProbe *>(child);
+        if (!probe)
+            continue;
+        const kString uuid = probe->getUuid();
+        removedUuids.insert(uuid);
+        probe->detachFromParent();
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe)
+            selectedObject = nullptr;
+        deleteObjectRecursive(probe);
+    }
+    if (removedUuids.empty())
+        return;
+
+    if (projectOpened && !projectPath.empty())
+    {
+        if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+            loadLightingCache();
+        lightingLightProbeCache.erase(
+            std::remove_if(lightingLightProbeCache.begin(), lightingLightProbeCache.end(),
+                           [&removedUuids](const LightingLightProbeCacheEntry &e)
+                           { return removedUuids.count(e.uuid) > 0; }),
+            lightingLightProbeCache.end());
+        saveLightingCache();
+        refreshLightingCacheInfo();
+    }
+
+    lightingStatus = "Cleared " + std::to_string(removedUuids.size()) +
+                     " light probe(s) from '" + group->getName() + "'.";
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelConsole)
+        panelConsole->addLog(LogLevel::Info,
+                             "[Lighting] Cleared %d light probe(s) from '%s'.",
+                             (int)removedUuids.size(), group->getName().c_str());
+}
+
+void Manager::clearReflectionProbesInSelectedGroup()
+{
+    kReflectionProbeGroup *group = getSelectedReflectionProbeGroup();
+    if (!group)
+        return;
+    if (lightingBakeActive)
+        cancelLightingBakeAndWait();
+
+    std::set<kString> removedUuids;
+    const std::vector<kObject *> children = group->getChildren();
+    for (kObject *child : children)
+    {
+        kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(child);
+        if (!probe)
+            continue;
+        const kString uuid = probe->getUuid();
+        removedUuids.insert(uuid);
+        probe->detachFromParent();
+        selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
+                              selectedObjects.end());
+        if (selectedObject == probe)
+            selectedObject = nullptr;
+        deleteObjectRecursive(probe);
+    }
+    if (removedUuids.empty())
+        return;
+
+    if (projectOpened && !projectPath.empty())
+    {
+        if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
+            loadLightingCache();
+        std::vector<kString> fileBases;
+        for (const LightingReflectionProbeCacheEntry &e : lightingReflectionProbeCache)
+        {
+            if (removedUuids.count(e.uuid) > 0 && !e.fileBase.empty())
+                fileBases.push_back(e.fileBase);
+        }
+        lightingReflectionProbeCache.erase(
+            std::remove_if(lightingReflectionProbeCache.begin(),
+                           lightingReflectionProbeCache.end(),
+                           [&removedUuids](const LightingReflectionProbeCacheEntry &e)
+                           { return removedUuids.count(e.uuid) > 0; }),
+            lightingReflectionProbeCache.end());
+        static const char *faceSuffixes[] = {"_px.png", "_nx.png", "_py.png",
+                                             "_ny.png", "_pz.png", "_nz.png"};
+        std::error_code ec;
+        for (const kString &fileBase : fileBases)
+        {
+            const fs::path base = projectPath / fileBase;
+            for (const char *suffix : faceSuffixes)
+                fs::remove(base.string() + suffix, ec);
+        }
+        saveLightingCache();
+        refreshLightingCacheInfo();
+    }
+
+    lightingStatus = "Cleared " + std::to_string(removedUuids.size()) +
+                     " reflection probe(s) from '" + group->getName() + "'.";
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+    projectSaved = false;
+    refreshWindowTitle();
+    if (panelConsole)
+        panelConsole->addLog(LogLevel::Info,
+                             "[Lighting] Cleared %d reflection probe(s) from '%s'.",
+                             (int)removedUuids.size(), group->getName().c_str());
+}
+
+void Manager::generateLighting(bool blocking)
+{
     auto logWarning = [this](const std::string &message)
     {
         if (panelConsole)
@@ -14947,6 +15428,11 @@ void Manager::generateLighting()
     if (scene == nullptr)
     {
         logWarning("No active scene to bake.");
+        return;
+    }
+    if (lightingBakeActive)
+    {
+        logWarning("A lighting bake is already running.");
         return;
     }
 
@@ -15003,7 +15489,216 @@ void Manager::generateLighting()
     }
 
     const auto startTime = std::chrono::steady_clock::now();
-    LightingBakeResult result = bakeStaticLighting(scene, projectPath, lightingSettings);
+
+    // Capture a self-contained snapshot on the main thread so the heavy ray
+    // tracing can run on a worker without touching live scene objects.
+    auto albedoResolver = [this](kMaterial *mat) { return resolveMaterialAlbedo(mat); };
+    auto emissiveResolver = [this](kMaterial *mat) { return resolveMaterialEmissive(mat); };
+    std::unique_ptr<LightingBakeJob> job = prepareLightingBakeJob(scene, projectPath,
+                                                                  lightingSettings,
+                                                                  albedoResolver, emissiveResolver);
+    if (!job)
+    {
+        lightingStatus = "Lighting bake failed.";
+        logWarning("Lighting bake failed.");
+        return;
+    }
+
+    if (blocking)
+    {
+        LightingBakeResult result = runLightingBakeJob(*job, nullptr, nullptr);
+        if (result.success)
+            applyLightingBakeResult(*job, result);
+        finishLightingBake(result, startTime);
+        return;
+    }
+
+    lightingBakeJob = std::move(job);
+    lightingBakeWorkerResult = LightingBakeResult{};
+    {
+        std::lock_guard<std::mutex> lock(lightingBakeMutex);
+        lightingBakeSharedProgress = 0.0f;
+        lightingBakeSharedStatus = "Preparing lighting bake...";
+    }
+    lightingBakeDisplayProgress = 0.0f;
+    lightingBakeDisplayStatus = "Preparing lighting bake...";
+    lightingBakeStartTime = startTime;
+    lightingBakeCancel.store(false);
+    lightingBakeDone.store(false);
+    lightingBakeActive = true;
+    lightingBakePopupOpened = false;
+    lightingStatus = "Baking lighting...";
+
+    if (lightingBakeThread.joinable())
+        lightingBakeThread.join();
+    lightingBakeThread = std::thread([this]()
+    {
+        auto progressFn = [this](float fraction, const std::string &status)
+        {
+            std::lock_guard<std::mutex> lock(lightingBakeMutex);
+            lightingBakeSharedProgress = fraction;
+            lightingBakeSharedStatus = status;
+        };
+        LightingBakeResult result = runLightingBakeJob(*lightingBakeJob, progressFn,
+                                                       &lightingBakeCancel);
+        {
+            std::lock_guard<std::mutex> lock(lightingBakeMutex);
+            lightingBakeWorkerResult = std::move(result);
+        }
+        lightingBakeDone.store(true);
+    });
+}
+
+void Manager::updateLightingBake()
+{
+    if (!lightingBakeActive)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(lightingBakeMutex);
+        lightingBakeDisplayProgress = lightingBakeSharedProgress;
+        lightingBakeDisplayStatus = lightingBakeSharedStatus;
+    }
+    if (lightingBakeCancel.load())
+        lightingBakeDisplayStatus = "Cancelling...";
+
+    if (!lightingBakeDone.load())
+        return;
+
+    if (lightingBakeThread.joinable())
+        lightingBakeThread.join();
+
+    LightingBakeResult result;
+    {
+        std::lock_guard<std::mutex> lock(lightingBakeMutex);
+        result = std::move(lightingBakeWorkerResult);
+        lightingBakeWorkerResult = LightingBakeResult{};
+        lightingBakeDisplayProgress = lightingBakeSharedProgress;
+        lightingBakeDisplayStatus = lightingBakeSharedStatus;
+    }
+
+    const bool wasCancelled = lightingBakeCancel.load();
+    lightingBakeActive = false;
+    lightingBakeDisplayProgress = 1.0f;
+
+    if (result.success && !wasCancelled && lightingBakeJob)
+        applyLightingBakeResult(*lightingBakeJob, result);
+    lightingBakeJob.reset();
+
+    if (!result.success || wasCancelled)
+    {
+        if (panelConsole)
+        {
+            if (wasCancelled)
+                panelConsole->addLog(LogLevel::Warning, "[Lighting] Lighting bake cancelled.");
+            else
+                panelConsole->addLog(LogLevel::Warning, "[Lighting] Lighting bake failed.");
+            for (const std::string &warning : result.warnings)
+                panelConsole->addLog(LogLevel::Warning, "[Lighting] %s", warning.c_str());
+        }
+        lightingStatus = wasCancelled ? "Lighting bake cancelled." : "Lighting bake failed.";
+        return;
+    }
+
+    finishLightingBake(result, lightingBakeStartTime);
+}
+
+void Manager::cancelLightingBake()
+{
+    if (!lightingBakeActive)
+        return;
+    lightingBakeCancel.store(true);
+    {
+        std::lock_guard<std::mutex> lock(lightingBakeMutex);
+        lightingBakeSharedStatus = "Cancelling...";
+    }
+    lightingBakeDisplayStatus = "Cancelling...";
+}
+
+void Manager::cancelLightingBakeAndWait()
+{
+    if (!lightingBakeActive)
+        return;
+    lightingBakeCancel.store(true);
+    if (lightingBakeThread.joinable())
+        lightingBakeThread.join();
+    lightingBakeActive = false;
+    lightingBakeJob.reset();
+    {
+        std::lock_guard<std::mutex> lock(lightingBakeMutex);
+        lightingBakeWorkerResult = LightingBakeResult{};
+        lightingBakeSharedProgress = 0.0f;
+        lightingBakeSharedStatus.clear();
+    }
+    lightingBakeCancel.store(false);
+    lightingBakeDone.store(false);
+    lightingBakePopupOpened = false;
+}
+
+void Manager::drawLightingBakeOverlay()
+{
+    if (lightingBakeActive && !lightingBakePopupOpened)
+    {
+        ImGui::OpenPopup("Baking Lighting##kemena_lightbake");
+        lightingBakePopupOpened = true;
+    }
+    if (!lightingBakePopupOpened)
+        return;
+
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
+                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_Appearing);
+
+    if (ImGui::BeginPopupModal("Baking Lighting##kemena_lightbake", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+    {
+        if (lightingBakeActive)
+        {
+            const char *status = lightingBakeDisplayStatus.empty()
+                                     ? "Baking lighting..."
+                                     : lightingBakeDisplayStatus.c_str();
+            ImGui::TextUnformatted(status);
+
+            float p = lightingBakeDisplayProgress;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            ImGui::ProgressBar(p, ImVec2(420.0f, 0.0f));
+
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - lightingBakeStartTime).count();
+            ImGui::Spacing();
+            ImGui::TextDisabled("Elapsed %.1fs", elapsed);
+
+            ImGui::Spacing();
+            if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f)))
+                cancelLightingBake();
+        }
+        else
+        {
+            ImGui::CloseCurrentPopup();
+            lightingBakePopupOpened = false;
+        }
+        ImGui::EndPopup();
+    }
+    else
+    {
+        lightingBakePopupOpened = false;
+    }
+}
+
+void Manager::finishLightingBake(LightingBakeResult &result,
+                                 std::chrono::steady_clock::time_point startTime)
+{
+    auto logInfo = [this](const char *message)
+    {
+        if (panelConsole)
+            panelConsole->addLog(LogLevel::Info, "[Lighting] %s", message);
+    };
+    auto logWarning = [this](const std::string &message)
+    {
+        if (panelConsole)
+            panelConsole->addLog(LogLevel::Warning, "[Lighting] %s", message.c_str());
+    };
 
     for (const std::string &warning : result.warnings)
         logWarning(warning);
@@ -15012,6 +15707,14 @@ void Manager::generateLighting()
     {
         lightingStatus = "Lighting bake failed.";
         logWarning("Lighting bake failed.");
+        return;
+    }
+
+    kAssetManager *am = getAssetManager();
+    if (am == nullptr)
+    {
+        lightingStatus = "Lighting bake failed.";
+        logWarning("Asset manager is unavailable.");
         return;
     }
 
@@ -15036,9 +15739,9 @@ void Manager::generateLighting()
         entry.width = info.width;
         entry.height = info.height;
         entry.scale = info.scale;
-        entry.uvScale = info.mesh->getLightmapUVScale();
-        entry.uvOffset = info.mesh->getLightmapUVOffset();
-        entry.usePrimaryUV = info.mesh->getLightmapUsePrimaryUV();
+        entry.uvScale = info.uvScale;
+        entry.uvOffset = info.uvOffset;
+        entry.usePrimaryUV = info.usePrimaryUV;
         entry.meshUuid = info.mesh->getUuid();
         entry.meshName = info.mesh->getName();
         lightingLightmapCache.push_back(std::move(entry));
@@ -15110,6 +15813,8 @@ void Manager::clearLightmaps()
         return;
     if (!scene)
         return;
+    if (lightingBakeActive)
+        cancelLightingBakeAndWait();
 
     if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
         loadLightingCache();
@@ -15136,6 +15841,8 @@ void Manager::clearLightProbes()
 {
     if (!projectOpened || projectPath.empty() || !scene)
         return;
+    if (lightingBakeActive)
+        cancelLightingBakeAndWait();
 
     if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
         loadLightingCache();
@@ -15177,6 +15884,8 @@ void Manager::clearReflectionProbes()
 {
     if (!projectOpened || projectPath.empty() || !scene)
         return;
+    if (lightingBakeActive)
+        cancelLightingBakeAndWait();
 
     if (!lightingCacheLoaded || lightingCacheProject != projectPath.string())
         loadLightingCache();

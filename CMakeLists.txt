@@ -36,7 +36,6 @@ set(SOURCES
     src/panel_gui.cpp
     src/panel_mcp.cpp
     src/mcp_server.cpp
-    src/lighting_baker.cpp
     src/panel_lighting.cpp
     src/splash_screen.cpp
     src/crashhandler.cpp

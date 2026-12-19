@@ -110,6 +110,8 @@ struct Material {
     float shininess;
     float metallic;
     float roughness;
+    vec3  emissive;
+    float emissivePower;
 };
 
 struct SunLight {
@@ -145,6 +147,8 @@ struct SpotLight {
 // Material parameters exposed to the editor's material inspector.
 // @var vec3      material.diffuse     Base Color
 // @var vec3      material.ambient     Ambient
+// @var vec3      material.emissive    Emissive Color
+// @var float     material.emissivePower Emissive Power
 // @var float     material.metallic    Metallic
 // @var float     material.roughness   Roughness
 // @var vec2      material.tiling      UV Tiling
@@ -204,6 +208,22 @@ uniform float shadowBias;
 uniform float shadowNormalBias;
 uniform float shadowNormalOffset; // normal-offset distance in shadow-map texels
 uniform float shadowSoftness;     // PCF tap spacing in texels (default 1.0)
+
+// Dynamic-caster-only shadow map used by baked/lightmapped static receivers.
+uniform sampler2DArray dynamicShadowMapArray;
+uniform bool  dynamicShadowEnabled;
+uniform float dynamicShadowResolution;
+
+// Nearby light probes for non-lightmapped (dynamic) meshes.
+#define K_MAX_LIGHT_PROBES 32
+uniform int   lightProbeCount;
+uniform float lightProbePosX[K_MAX_LIGHT_PROBES];
+uniform float lightProbePosY[K_MAX_LIGHT_PROBES];
+uniform float lightProbePosZ[K_MAX_LIGHT_PROBES];
+uniform float lightProbeColorR[K_MAX_LIGHT_PROBES];
+uniform float lightProbeColorG[K_MAX_LIGHT_PROBES];
+uniform float lightProbeColorB[K_MAX_LIGHT_PROBES];
+uniform float lightProbeRadius[K_MAX_LIGHT_PROBES];
 
 in vec3 v_worldPos;
 in vec3 v_color;
@@ -305,6 +325,112 @@ float calcShadow(vec3 worldPos, vec3 norm, vec3 sunDir)
         }
     }
     return shadow;
+}
+
+float csmTexelWorldDynamic(int cascade)
+{
+    float res = max(dynamicShadowResolution, 1.0);
+    float mx = abs(lightSpaceMatrices[cascade][0][0]);
+    float my = abs(lightSpaceMatrices[cascade][1][1]);
+    float tx = (mx > 0.0) ? 2.0 / (mx * res) : 0.0;
+    float ty = (my > 0.0) ? 2.0 / (my * res) : 0.0;
+    return max(tx, ty);
+}
+
+float csmPCFDynamic(int cascade, vec3 proj, float bias, vec2 texel)
+{
+    float shadow = 0.0;
+    for (int x = -2; x <= 2; ++x)
+    for (int y = -2; y <= 2; ++y)
+    {
+        float d = texture(dynamicShadowMapArray,
+                          vec3(proj.xy + vec2(x, y) * texel, float(cascade))).r;
+        shadow += (proj.z - bias > d) ? 1.0 : 0.0;
+    }
+    return shadow / 25.0;
+}
+
+// Shadow factor (0 = lit, 1 = shadowed) cast by non-static objects only.
+float calcDynamicShadow(vec3 worldPos, vec3 norm, vec3 sunDir)
+{
+    if (!dynamicShadowEnabled || !enableShadow || !receiveShadow || cascadeCount <= 0)
+        return 0.0;
+
+    float viewDepth = abs((viewMatrix * vec4(worldPos, 1.0)).z);
+    int cascade = cascadeCount - 1;
+    for (int i = 0; i < cascadeCount; ++i)
+    {
+        if (viewDepth < cascadeSplits[i]) { cascade = i; break; }
+    }
+
+    vec3 samplePos = worldPos + normalize(norm) * (csmTexelWorldDynamic(cascade) * shadowNormalOffset);
+    float bias = csmBias(norm, sunDir);
+
+    vec3 proj;
+    if (!csmProject(cascade, samplePos, proj))
+        return 0.0;
+
+    vec2 texel = vec2(1.0 / max(dynamicShadowResolution, 1.0)) * max(shadowSoftness, 0.5);
+    float shadow = csmPCFDynamic(cascade, proj, bias, texel);
+
+    float split = cascadeSplits[cascade];
+    float band  = split * 0.1;
+    if (cascade + 1 < cascadeCount && viewDepth > split - band)
+    {
+        vec3 proj2;
+        if (csmProject(cascade + 1, samplePos, proj2))
+        {
+            float s2 = csmPCFDynamic(cascade + 1, proj2, bias, texel);
+            float t  = clamp((viewDepth - (split - band)) / max(band, 1e-4), 0.0, 1.0);
+            shadow   = mix(shadow, s2, t);
+        }
+    }
+    return shadow;
+}
+
+// Per-fragment light-probe interpolation. Each nearby probe contributes only
+// to surfaces facing it, weighted with a broad smooth kernel so neighbouring
+// probes interpolate into continuous ambient lighting instead of creating a
+// point-light hotspot around each probe.
+vec3 evaluateLightProbes(vec3 worldPos, vec3 norm)
+{
+    if (lightProbeCount <= 0)
+        return vec3(0.0);
+
+    vec3 accum = vec3(0.0);
+    float weightSum = 0.0;
+    vec3 n = normalize(norm);
+    for (int i = 0; i < K_MAX_LIGHT_PROBES; ++i)
+    {
+        if (i >= lightProbeCount)
+            break;
+        vec3 probePos = vec3(lightProbePosX[i], lightProbePosY[i], lightProbePosZ[i]);
+        vec3 toProbe = probePos - worldPos;
+        float dist = length(toProbe);
+        float radius = lightProbeRadius[i];
+        // Smooth rational kernel with a broad support so several probes always
+        // blend and the field has no creases or Voronoi lines between probes.
+        float smoothing = (radius > 0.0) ? radius * 0.85 : 1.0;
+        float s = dist / smoothing;
+        float w = 1.0 / (1.0 + s * s);
+
+        vec3 L = (dist > 1e-4) ? (toProbe / dist) : vec3(0.0, 1.0, 0.0);
+        // Smooth directional response (never a hard terminator): surfaces
+        // facing the probe receive full contribution, back sides a soft
+        // ambient minimum.
+        float facing = 0.25 + 0.75 * smoothstep(-0.25, 0.75, dot(n, L));
+
+        vec3 intensity = vec3(lightProbeColorR[i], lightProbeColorG[i],
+                              lightProbeColorB[i]);
+        accum += intensity * facing * w;
+        weightSum += facing * w;
+    }
+
+    if (weightSum <= 0.0)
+        return vec3(0.0);
+    // Normalize by the weight sum so the interpolated field keeps the probe's
+    // intensity across the whole mesh instead of dimming between probes.
+    return accum / weightSum;
 }
 
 const float PI = 3.14159265359;
@@ -452,8 +578,13 @@ void main()
 
     float ao      = has_aoMap      ? texture(aoMap,      uv).r : 1.0;
     vec4  emissive = has_emissiveMap ? texture(emissiveMap, uv) : vec4(0.0);
+    vec3  totalEmissive = (emissive.rgb + material.emissive) * max(material.emissivePower, 0.0);
 
-    vec3 ambient = sceneAmbient * material.ambient * albedo;
+    bool useLightProbes = !hasLightmap && lightProbeCount > 0;
+    vec3 ambient = useLightProbes
+        ? evaluateLightProbes(v_worldPos, norm) * material.ambient * albedo
+        : sceneAmbient * material.ambient * albedo;
+    vec3 envSpec = vec3(0.0);
     if (skyboxAmbientEnabled)
     {
         // Physically-based skybox ambient (split-sum IBL approximation).
@@ -473,14 +604,39 @@ void main()
         vec3  F_amb = fresnelSchlickRoughness(NdotV, F0, roughness);
         vec3  kD    = (1.0 - F_amb) * (1.0 - metallic);
 
-        ambient += (kD * albedo * irradiance +
-                    prefiltered * envBRDFApprox(F0, roughness, NdotV)) *
-                   skyboxAmbientStrength * material.ambient;
+        // When light probes cover this mesh they already carry the diffuse
+        // sky/ambient field, so only keep the live specular IBL term.
+        if (!useLightProbes)
+            ambient += kD * albedo * irradiance * skyboxAmbientStrength * material.ambient;
+        envSpec = prefiltered * envBRDFApprox(F0, roughness, NdotV) *
+                  skyboxAmbientStrength * material.ambient;
     }
 
     vec3 bakedLight = vec3(0.0);
     if (hasLightmap)
+    {
+        // Baked lightmaps carry the full diffuse irradiance: direct lights,
+        // sky/environment with visibility (baked ambient occlusion) and
+        // multi-bounce global illumination. Replace the flat diffuse ambient
+        // with the baked result so it is not double counted, but keep the
+        // live specular environment reflection from the skybox.
         bakedLight = texture(lightmap, lmUV).rgb * lightmapScale;
-    result = ambient * ao + result + bakedLight * albedo + emissive.rgb;
+        // Non-static objects still cast drop shadows onto lightmapped static
+        // surfaces. Subtract the live direct sun irradiance where the
+        // dynamic-only shadow map is occluded, leaving the baked GI intact.
+        if (sunLightNum > 0)
+        {
+            vec3 sunDir = normalize(sunLights[0].direction);
+            float ndl = max(dot(norm, -sunDir), 0.0);
+            float dynShadow = calcDynamicShadow(v_worldPos, norm, sunDir);
+            vec3 directIrr = sunLights[0].diffuse * sunLights[0].power * ndl / PI;
+            bakedLight = max(bakedLight - directIrr * dynShadow, vec3(0.0));
+        }
+        result = envSpec * ao + bakedLight * albedo + totalEmissive;
+    }
+    else
+    {
+        result = ambient * ao + result + totalEmissive;
+    }
     fragColor = vec4(result, albedoSample.a);
 }

@@ -263,6 +263,7 @@ void PanelPrefab::draw(bool &isOpened)
             auto after = manager->captureSelectedTransforms();
             manager->undoRedo.push(std::make_unique<TransformCommand>(
                 manager, gizmoStartStates, std::move(after)));
+            manager->dirtySceneOctrees();
         }
 
         wasGizmoUsing = isUsingNow;

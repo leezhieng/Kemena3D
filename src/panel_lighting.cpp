@@ -1,15 +1,21 @@
 #include "panel_lighting.h"
+#include <kemena/lighting_opencl.h>
 
 #include <kemena/ktexture2d.h>
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <functional>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
+#include <string>
 
 using namespace kemena;
 namespace fs = std::filesystem;
@@ -61,6 +67,12 @@ void PanelLighting::draw(bool &opened)
     if (noProject)
         gui->beginDisabled(true);
 
+    // The Lighting window is usually opened as a floating panel with no saved
+    // geometry; give it enough height that all bake controls (including the
+    // denoiser selector) are visible without manual scrolling.
+    ImGui::SetNextWindowSizeConstraints(ImVec2(340.0f, 460.0f),
+                                        ImVec2(4096.0f, 4096.0f));
+    ImGui::SetNextWindowSize(ImVec2(380.0f, 560.0f), ImGuiCond_FirstUseEver);
     gui->windowStart("Lighting", &opened);
 
     if (ImGui::IsWindowAppearing())
@@ -71,12 +83,15 @@ void PanelLighting::draw(bool &opened)
 
     const bool prefabMode = m->hierarchyShowsPrefab;
     const bool worldBusy = m->worldLoading;
-    const bool bakeBlocked = worldBusy || prefabMode;
+    const bool baking = m->isLightingBakeActive();
+    const bool bakeBlocked = worldBusy || prefabMode || baking;
 
     if (prefabMode)
         ImGui::TextWrapped("Lighting is baked for the main world. Exit prefab editing to generate lighting.");
     if (worldBusy)
         ImGui::TextWrapped("The world is still loading. Baking will be available when it finishes.");
+    if (baking)
+        ImGui::TextWrapped("Baking lighting in the background...");
 
     // ------------------------------------------------------------------
     // Bake settings
@@ -91,14 +106,149 @@ void PanelLighting::draw(bool &opened)
     settingsChanged |= ImGui::Checkbox("Bake Reflection Probes", &m->lightingSettings.bakeReflectionProbes);
     gui->endDisabled();
 
+    // Probe OpenCL devices once so the panel can show which runtime will be
+    // used and whether the OpenCL-only denoisers are available.
+    static bool clProbed = false;
+    static bool clHasGpu = false;
+    static bool clHasCpu = false;
+    static std::string clGpuName;
+    static std::string clCpuName;
+    if (!clProbed)
+    {
+        clProbed = true;
+        std::string error;
+        clHasGpu = lightingcl::probeOpenClDevice(1, clGpuName, error);
+        clHasCpu = lightingcl::probeOpenClDevice(0, clCpuName, error);
+    }
+    const bool clAvailable = clHasGpu || clHasCpu;
+
+    // OpenCL bake device selector: both options run the baker and denoiser on
+    // OpenCL, picking a CPU or GPU OpenCL device. Falls back gracefully when
+    // the requested device is unavailable.
+    {
+        gui->beginDisabled(bakeBlocked);
+        ImGui::PushItemWidth(140.0f);
+        static const char *kDeviceNames[] = {"CPU (OpenCL)", "GPU (OpenCL)"};
+        const int current = std::clamp(m->lightingSettings.bakeDevice, 0, 1);
+        if (ImGui::BeginCombo("Bake device", kDeviceNames[current]))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                const bool selected = (i == current);
+                if (ImGui::Selectable(kDeviceNames[i], selected))
+                {
+                    if (m->lightingSettings.bakeDevice != i)
+                    {
+                        m->lightingSettings.bakeDevice = i;
+                        settingsChanged = true;
+                    }
+                }
+                if (selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+
+        if (current == 1)
+        {
+            if (clHasGpu)
+                ImGui::TextDisabled("OpenCL GPU: %s", clGpuName.c_str());
+            else if (clHasCpu)
+                ImGui::TextDisabled("No OpenCL GPU found; using OpenCL CPU: %s", clCpuName.c_str());
+            else
+                ImGui::TextDisabled("OpenCL unavailable; using legacy CPU baker.");
+        }
+        else
+        {
+            if (clHasCpu)
+                ImGui::TextDisabled("OpenCL CPU: %s", clCpuName.c_str());
+            else if (clHasGpu)
+                ImGui::TextDisabled("No OpenCL CPU device; using OpenCL GPU: %s", clGpuName.c_str());
+            else
+                ImGui::TextDisabled("OpenCL unavailable; using legacy CPU baker.");
+        }
+        gui->endDisabled();
+    }
+
     gui->beginDisabled(bakeBlocked || !m->lightingSettings.bakeLightmaps);
     ImGui::PushItemWidth(140.0f);
-    settingsChanged |= ImGui::SliderInt("Lightmap resolution", &m->lightingSettings.lightmapResolution,
-                                        32, 1024, "%d px");
+    {
+        static const char *kDenoiserNames[] = {
+            "None",
+            "Gaussian Blur",
+            "Bilateral (edge-aware)",
+            "A-Trous Wavelet",
+            "Median (firefly)",
+            "BM3D (collaborative)",
+            "LFBM5D (5D guided)",
+            "Non-Local Means"};
+        constexpr int kDenoiserCount = (int)(sizeof(kDenoiserNames) / sizeof(kDenoiserNames[0]));
+        const int current = std::clamp(m->lightingSettings.lightmapDenoiser, 0, kDenoiserCount - 1);
+        if (ImGui::BeginCombo("Indirect denoiser", kDenoiserNames[current]))
+        {
+            for (int i = 0; i < kDenoiserCount; ++i)
+            {
+                const bool selected = (i == current);
+                if (ImGui::Selectable(kDenoiserNames[i], selected))
+                {
+                    if (m->lightingSettings.lightmapDenoiser != i)
+                    {
+                        m->lightingSettings.lightmapDenoiser = i;
+                        settingsChanged = true;
+                    }
+                }
+                if (selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::TextDisabled(clAvailable
+            ? "Denoisers run on the selected OpenCL device."
+            : "OpenCL unavailable - CPU denoiser fallback will be used.");
+    }
+    {
+        // Lightmap resolution steps in powers of two (texture-friendly mip sizes).
+        static const int kResolutions[] = {32, 64, 128, 256, 512, 1024, 2048, 4096};
+        constexpr int kResolutionCount = (int)(sizeof(kResolutions) / sizeof(kResolutions[0]));
+        int currentIndex = 0;
+        int bestDiff = 1 << 30;
+        for (int i = 0; i < kResolutionCount; ++i)
+        {
+            const int diff = std::abs(m->lightingSettings.lightmapResolution - kResolutions[i]);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                currentIndex = i;
+            }
+        }
+        char preview[32];
+        std::snprintf(preview, sizeof(preview), "%d px", kResolutions[currentIndex]);
+        if (ImGui::BeginCombo("Lightmap resolution", preview))
+        {
+            for (int i = 0; i < kResolutionCount; ++i)
+            {
+                char item[32];
+                std::snprintf(item, sizeof(item), "%d px", kResolutions[i]);
+                const bool selected = (i == currentIndex);
+                if (ImGui::Selectable(item, selected))
+                {
+                    if (m->lightingSettings.lightmapResolution != kResolutions[i])
+                    {
+                        m->lightingSettings.lightmapResolution = kResolutions[i];
+                        settingsChanged = true;
+                    }
+                }
+                if (selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    }
     settingsChanged |= ImGui::SliderInt("Lightmap samples", &m->lightingSettings.lightmapSamples,
-                                        1, 32, "%d");
+                                        1, 64, "%d");
     settingsChanged |= ImGui::SliderInt("Light bounces", &m->lightingSettings.lightBounces,
-                                        1, 4, "%d");
+                                        1, 64, "%d");
     ImGui::PopItemWidth();
     gui->endDisabled();
 
@@ -106,6 +256,10 @@ void PanelLighting::draw(bool &opened)
     ImGui::PushItemWidth(140.0f);
     settingsChanged |= ImGui::SliderFloat("Light probe spacing", &m->lightingSettings.lightProbeSpacing,
                                           0.25f, 10.0f, "%.2f m");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Default probe size for newly created Light Probe Groups. "
+                          "Each group can override this in the Inspector; Auto Add Probes "
+                          "spaces probes by the group's probe size.");
     settingsChanged |= ImGui::SliderInt("Light probe samples", &m->lightingSettings.lightProbeSamples,
                                         1, 64, "%d");
     ImGui::PopItemWidth();
@@ -115,6 +269,10 @@ void PanelLighting::draw(bool &opened)
     ImGui::PushItemWidth(140.0f);
     settingsChanged |= ImGui::SliderFloat("Reflection probe spacing", &m->lightingSettings.reflectionProbeSpacing,
                                           0.25f, 20.0f, "%.2f m");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Default probe size for newly created Reflection Probe Groups. "
+                          "Each group can override this in the Inspector; Auto Add Probes "
+                          "spaces probes by the group's probe size.");
     settingsChanged |= ImGui::SliderInt("Reflection probe samples", &m->lightingSettings.reflectionProbeSamples,
                                         1, 16, "%d");
     settingsChanged |= ImGui::SliderInt("Reflection probe resolution", &m->lightingSettings.reflectionProbeResolution,
@@ -164,21 +322,45 @@ void PanelLighting::draw(bool &opened)
     {
         ImGui::Text("Selected: %s", lightGroup->getName().c_str());
         ImGui::TextDisabled("Scale the group box over the area to cover.");
+        bool showProbes = lightGroup->getProbesVisible();
+        if (ImGui::Checkbox("Show Probes##LightProbeGroup", &showProbes))
+        {
+            lightGroup->setProbesVisible(showProbes);
+            m->projectSaved = false;
+            m->refreshWindowTitle();
+        }
         if (ImGui::Button("Add Probe"))
             m->addLightProbeToSelectedGroup();
         ImGui::SameLine();
         if (ImGui::Button("Auto Add Probes"))
             m->autoAddLightProbesToSelectedGroup();
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Probes"))
+            m->clearLightProbesInSelectedGroup();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Removes every light probe from this group.");
     }
     else if (reflectionGroup)
     {
         ImGui::Text("Selected: %s", reflectionGroup->getName().c_str());
         ImGui::TextDisabled("Scale the group box over the area to cover.");
+        bool showProbes = reflectionGroup->getProbesVisible();
+        if (ImGui::Checkbox("Show Probes##ReflectionProbeGroup", &showProbes))
+        {
+            reflectionGroup->setProbesVisible(showProbes);
+            m->projectSaved = false;
+            m->refreshWindowTitle();
+        }
         if (ImGui::Button("Add Probe"))
             m->addReflectionProbeToSelectedGroup();
         ImGui::SameLine();
         if (ImGui::Button("Auto Add Probes"))
             m->autoAddReflectionProbesToSelectedGroup();
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Probes"))
+            m->clearReflectionProbesInSelectedGroup();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Removes every reflection probe from this group.");
     }
     else
     {

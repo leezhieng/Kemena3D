@@ -54,6 +54,8 @@ private:
 	kString renameNodeUuid;      ///< UUID of the node currently being renamed (empty if none).
 	char    renameBuffer[256] = ""; ///< Backing buffer for the rename text field.
 
+	kString selectionAnchorUuid; ///< UUID of the selection anchor used for Shift range-selection.
+
 	// Guard against refreshList() being called while drawNode() is iterating the
 	// tree (e.g. from a right-click context-menu action like Duplicate/Delete).
 	// When set, refreshList() defers the actual rebuild until the next frame.

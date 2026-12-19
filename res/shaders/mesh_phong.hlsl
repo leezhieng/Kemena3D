@@ -141,6 +141,8 @@ VSOutput VSMain(VSInput input)
 // @var vec3      material.diffuse    Diffuse
 // @var vec3      material.ambient    Ambient
 // @var vec3      material.specular   Specular
+// @var vec3      material.emissive   Emissive Color
+// @var float     material.emissivePower Emissive Power
 // @var float     material.shininess  Shininess
 // @var float     material.metallic   Metallic
 // @var float     material.glossiness Glossiness
@@ -165,6 +167,8 @@ struct Material
     float  roughness;
     float  glossiness;
     float  _pad3;
+    float3 emissive;
+    float  emissivePower;
 };
 
 struct SunLight
@@ -372,5 +376,7 @@ float4 PSMain(VSOutput input) : SV_Target
     for (int i = 0; i < pointLightNum; i++) result += calcPointLight(pointLights[i], norm, input.worldPos, vdir, specularTex.xyz, shininess);
     for (int i = 0; i < spotLightNum;  i++) result += calcSpotLight (spotLights[i],  norm, input.worldPos, vdir, specularTex.xyz, shininess);
 
-    return float4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex + emissiveTex + float4(iblSpec, 0.0);
+    return float4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex +
+           (emissiveTex + float4(material.emissive, 0.0)) * max(material.emissivePower, 0.0) +
+           float4(iblSpec, 0.0);
 }

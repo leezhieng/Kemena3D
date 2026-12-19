@@ -140,6 +140,8 @@ VSOutput VSMain(VSInput input)
 // -----------------------------------------------------------------------------
 // @var vec3      material.diffuse     Base Color
 // @var vec3      material.ambient     Ambient
+// @var vec3      material.emissive    Emissive Color
+// @var float     material.emissivePower Emissive Power
 // @var float     material.metallic    Metallic
 // @var float     material.roughness   Roughness
 // @var vec2      material.tiling      UV Tiling
@@ -162,6 +164,8 @@ struct Material
     float  metallic;
     float  roughness;
     float2 _pad3;
+    float3 emissive;
+    float  emissivePower;
 };
 
 struct SunLight
@@ -404,6 +408,6 @@ float4 PSMain(VSOutput input) : SV_Target
                    skyboxAmbientStrength * material.ambient;
     }
 
-    result = ambient * ao + result + emissive.rgb;
+    result = ambient * ao + result + (emissive.rgb + material.emissive) * max(material.emissivePower, 0.0);
     return float4(result, albedoSample.a);
 }

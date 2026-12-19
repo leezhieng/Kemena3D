@@ -142,6 +142,7 @@ void PanelGame::renderGame(int viewportW, int viewportH, float dt)
 
     // Keep the node gizmo icon size in sync with the editor setting.
     renderer->setIconGizmoSize(manager->iconGizmoSize);
+    renderer->setProbeGizmoSize(manager->probeGizmoSize);
 
     // Keep the camera aspect ratio in sync with the viewport.
     gameCamera->setAspectRatio((float)viewportW / (float)viewportH);

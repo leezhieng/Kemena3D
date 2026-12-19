@@ -959,11 +959,6 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 					manager->createLightProbeGroup();
 				if (gui->menuItem("Reflection Probe Group", "", false, manager->projectOpened))
 					manager->createReflectionProbeGroup();
-				gui->separator();
-				if (gui->menuItem("Light Probe", "", false, manager->projectOpened))
-					manager->createLightProbe();
-				if (gui->menuItem("Reflection Probe", "", false, manager->projectOpened))
-					manager->createReflectionProbe();
 				gui->menuEnd();
 			}
 
@@ -1007,6 +1002,12 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 		{
 			if (ImGui::BeginMenu("General", manager->projectOpened))
 			{
+				if (gui->menuItem("World", "", showPanel.world))
+				{
+					showPanel.world = !showPanel.world;
+					if (showPanel.world)
+						pendingFocusWindow = "World";
+				}
 				if (gui->menuItem("Inspector", "", showPanel.inspector))
 					showPanel.inspector = !showPanel.inspector;
 				if (gui->menuItem("Hierarchy", "", showPanel.hierarchy))

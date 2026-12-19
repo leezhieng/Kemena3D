@@ -114,6 +114,9 @@ static void applyTransformStates(const std::vector<TransformState> &states, Mana
         obj->setRotationForced(s.rot);
         obj->setScaleForced(s.scale);
     }
+    // Static meshes live in the renderer's cached octree; moving one needs a
+    // rebuild or it can be culled at its old bounds.
+    if (mgr) mgr->dirtySceneOctrees();
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +167,7 @@ void DeleteCommand::undo()
 
     if (manager->panelHierarchy)
         manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 void DeleteCommand::redo()
@@ -186,6 +190,7 @@ void DeleteCommand::redo()
 
     if (manager->panelHierarchy)
         manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +224,7 @@ void ReparentCommand::undo()
     obj->setRotation(oldLocalRot);
     obj->setScale(oldLocalScale);
     if (manager->panelHierarchy) manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 void ReparentCommand::redo()
@@ -230,6 +236,7 @@ void ReparentCommand::redo()
     obj->setRotation(newLocalRot);
     obj->setScale(newLocalScale);
     if (manager->panelHierarchy) manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +277,7 @@ void InstantiateCommand::undo()
     attached    = false;
     ownsSubtree = true;
     if (manager->panelHierarchy) manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 void InstantiateCommand::redo()
@@ -279,6 +287,7 @@ void InstantiateCommand::redo()
     attached    = true;
     ownsSubtree = false;
     if (manager->panelHierarchy) manager->panelHierarchy->refreshList();
+    manager->dirtySceneOctrees();
 }
 
 // ---------------------------------------------------------------------------
@@ -515,7 +524,7 @@ void TerrainEditCommand::undo()
         applyTileDiff(d, false, manager);
     if (manager)
     {
-        if (manager->getRenderer()) manager->getRenderer()->setOctreeDirty();
+        manager->dirtySceneOctrees();
         manager->projectSaved = false;
     }
 }
@@ -526,7 +535,7 @@ void TerrainEditCommand::redo()
         applyTileDiff(d, true, manager);
     if (manager)
     {
-        if (manager->getRenderer()) manager->getRenderer()->setOctreeDirty();
+        manager->dirtySceneOctrees();
         manager->projectSaved = false;
     }
 }
@@ -591,8 +600,7 @@ void FoliagePaintCommand::undo()
 
     if (manager->panelHierarchy)
         manager->panelHierarchy->refreshList();
-    if (manager->getRenderer())
-        manager->getRenderer()->setOctreeDirty();
+    manager->dirtySceneOctrees();
     manager->projectSaved = false;
 }
 
@@ -621,7 +629,6 @@ void FoliagePaintCommand::redo()
 
     if (manager->panelHierarchy)
         manager->panelHierarchy->refreshList();
-    if (manager->getRenderer())
-        manager->getRenderer()->setOctreeDirty();
+    manager->dirtySceneOctrees();
     manager->projectSaved = false;
 }

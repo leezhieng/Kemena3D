@@ -1016,6 +1016,12 @@ int main()
 		if (manager->isWorldLoading())
 			manager->updateWorldLoading();
 
+		// Drive a pending background lighting bake. Finalizing the bake loads
+		// the baked textures into the asset manager, so it must run here with
+		// the world driver current.
+		if (manager->isLightingBakeActive())
+			manager->updateLightingBake();
+
 		renderer->clear();
 
 		// PrefabPreview mode is now handled by its OWN renderer + world
@@ -1573,6 +1579,9 @@ int main()
 
 		// Progress overlay shown while a world load is streamed in.
 		manager->drawWorldLoadingOverlay();
+
+		// Modal progress overlay shown while static lighting is baked.
+		manager->drawLightingBakeOverlay();
 
 		gui->canvasEnd();
 
