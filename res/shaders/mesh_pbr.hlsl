@@ -144,6 +144,8 @@ VSOutput VSMain(VSInput input)
 // @var float     material.emissivePower Emissive Power
 // @var float     material.metallic    Metallic
 // @var float     material.roughness   Roughness
+// @var vec3      material.metallicColor Metallic Color
+// @var vec3      material.roughnessColor Roughness Color
 // @var vec2      material.tiling      UV Tiling
 // @var sampler2D albedoMap            Albedo
 // @var sampler2D normalMap            Normal
@@ -166,6 +168,10 @@ struct Material
     float2 _pad3;
     float3 emissive;
     float  emissivePower;
+    float3 metallicColor;
+    float  _pad4;
+    float3 roughnessColor;
+    float  _pad5;
 };
 
 struct SunLight
@@ -323,6 +329,13 @@ float4 PSMain(VSOutput input) : SV_Target
         metallic  *= mr.x;
         roughness *= mr.y;
     }
+    else
+    {
+        const float3 luma = float3(0.2126, 0.7152, 0.0722);
+        metallic  = dot(material.metallicColor, luma);
+        roughness = dot(material.roughnessColor, luma);
+    }
+    metallic  = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.04, 1.0);
 
     float3 Nn   = normalize(input.N);

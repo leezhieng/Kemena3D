@@ -2470,6 +2470,50 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
             cam->setSceneUuid(curIdx == 0 ? "" : gameScenes[curIdx - 1]->getUuid());
     }
 
+    // Planar reflection — real-time mirror view captured by a hidden camera.
+    {
+        propLabel(gui, "Planar Reflection");
+        bool planar = cam->getPlanarReflection();
+        if (propFieldBool("##CamPlanarReflection", &planar))
+            cam->setPlanarReflection(planar);
+        if (cam->getPlanarReflection())
+        {
+            propLabel(gui, "Reflect Static Objects");
+            bool reflectStatic = cam->getPlanarReflectStatic();
+            if (propFieldBool("##CamPlanarStatic", &reflectStatic))
+                cam->setPlanarReflectStatic(reflectStatic);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Include static meshes in the mirror view. Leave checked to see the static scene reflected.");
+
+            propLabel(gui, "Reflect Dynamic Objects");
+            bool reflectDynamic = cam->getPlanarReflectDynamic();
+            if (propFieldBool("##CamPlanarDynamic", &reflectDynamic))
+                cam->setPlanarReflectDynamic(reflectDynamic);
+
+            const kVec3 dirV = cam->getPlanarReflectorDirection();
+            float dir[3] = {dirV.x, dirV.y, dirV.z};
+            propLabel(gui, "Reflector Direction");
+            if (propFieldVec3("##CamPlanarDir", dir, 0.05f, -1.0f, 1.0f, "%.2f"))
+                cam->setPlanarReflectorDirection(kVec3(dir[0], dir[1], dir[2]));
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Reflective plane normal pointing toward the camera (world space). Floor below: (0,1,0). Wall in front: (0,0,1) when looking along -Z. The plane sits 'Distance' units from the camera opposite the normal.");
+
+            float dist = cam->getPlanarReflectorDistance();
+            propLabel(gui, "Reflector Distance");
+            if (propFieldFloat("##CamPlanarDistance", &dist, 0.05f, -10000.0f, 10000.0f, "%.3f"))
+                cam->setPlanarReflectorDistance(dist);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Signed distance from the camera to the reflective plane along the reflector direction.");
+
+            float clip = cam->getPlanarClip();
+            propLabel(gui, "Plane Clip");
+            if (propFieldFloat("##CamPlanarClip", &clip, 0.005f, 0.0f, 100.0f, "%.3f"))
+                cam->setPlanarClip(clip);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Geometry within this distance of the plane is clipped out of the mirror view, and marks the surface band that receives the planar reflection.");
+        }
+    }
+
     // Screen-space effects — applied only when this camera renders the Game view.
     {
         kCamera::kScreenEffects fx = cam->getScreenEffects();
@@ -2559,6 +2603,10 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
             changed |= propFieldSliderFloat("##CamSSREdgeFade", &fx.ssrEdgeFade, 0.0f, 0.25f, "%.3f");
             if (gui->isItemHovered())
                 gui->setItemTooltip("Fade SSR out near the screen border to hide rays that leave the view. 0 = off.");
+            propLabel(gui, "SSR Planar Reflection");
+            changed |= propFieldBool("##CamSSRPlanar", &fx.ssrPlanarReflection);
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Use the camera's reflector direction/distance to produce a pseudo planar reflection in the SSR pass.");
         }
 
         propLabel(gui, "SSGI");
@@ -3990,6 +4038,18 @@ static void drawReflectionProbeGroupSection(kGuiManager *gui, kReflectionProbeGr
             if (gui->isItemHovered())
                 gui->setItemTooltip("Toggle the viewport display of every probe in this group. "
                                     "Hidden probes still contribute to baked lighting.");
+            propLabel(gui, "Static mesh only");
+            bool staticMeshOnly = group->getStaticMeshOnly();
+            if (propFieldBool("##ReflectionProbeGroupStaticMeshOnly", &staticMeshOnly))
+            {
+                group->setStaticMeshOnly(staticMeshOnly);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip("When checked, only static meshes are rendered into this "
+                                    "group's reflection cubemaps during baking. Uncheck to also "
+                                    "capture dynamic meshes.");
         }
         propLabel(gui, "Volume");
         ImGui::TextWrapped("Scale and move this group's transform to define where probes are placed.");
@@ -6403,6 +6463,20 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                 float c[4] = {1, 1, 1, 1};
                 if (v.name == "material.emissive")
                     c[0] = c[1] = c[2] = 0.0f;
+                // Metallic/Roughness colour fallbacks default from the authored
+                // scalar factors instead of white.
+                if (!(params.contains(v.name) && params[v.name].is_array()) &&
+                    (v.name == "material.metallicColor" || v.name == "material.roughnessColor"))
+                {
+                    float fallback = (v.name == "material.roughnessColor") ? 0.5f : 0.0f;
+                    const char *scalarName = (v.name == "material.metallicColor")
+                                                 ? "material.metallic"
+                                                 : "material.roughness";
+                    if (params.contains(scalarName) && params[scalarName].is_number())
+                        fallback = params[scalarName].get<float>();
+                    fallback = std::clamp(fallback, 0.0f, 1.0f);
+                    c[0] = c[1] = c[2] = fallback;
+                }
                 if (params.contains(v.name) && params[v.name].is_array())
                     for (int i = 0; i < n && i < (int)params[v.name].size(); ++i)
                         c[i] = params[v.name][i];

@@ -226,6 +226,35 @@ uniform float lightProbeColorG[K_MAX_LIGHT_PROBES];
 uniform float lightProbeColorB[K_MAX_LIGHT_PROBES];
 uniform float lightProbeRadius[K_MAX_LIGHT_PROBES];
 
+// Nearest baked reflection probes (distance-weighted blend, roughness mip).
+#define K_MAX_REFLECTION_PROBES 4
+uniform int   reflectionProbeCount;
+uniform float reflectionProbePosX[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbePosY[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbePosZ[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeRadius[K_MAX_REFLECTION_PROBES];
+// Optional world-space AABB volume per probe for box-projected parallax
+// correction (group volume, or influence-radius cube).
+uniform float reflectionProbeBoxMinX[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxMinY[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxMinZ[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxMaxX[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxMaxY[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxMaxZ[K_MAX_REFLECTION_PROBES];
+uniform float reflectionProbeBoxValid[K_MAX_REFLECTION_PROBES];
+uniform samplerCube reflectionProbe0;
+uniform samplerCube reflectionProbe1;
+uniform samplerCube reflectionProbe2;
+uniform samplerCube reflectionProbe3;
+
+// Real-time planar reflection rendered by a hidden mirror camera.
+uniform bool      planarReflectionEnabled;
+uniform sampler2D planarReflectionMap;
+uniform mat4      planarReflectionViewProjection;
+uniform vec3      planarReflectionPlanePoint;
+uniform vec3      planarReflectionPlaneNormal;
+uniform float     planarReflectionClip;
+
 in vec3 v_worldPos;
 in vec3 v_color;
 in vec2 v_texCoord;
@@ -389,10 +418,147 @@ float calcDynamicShadow(vec3 worldPos, vec3 norm, vec3 sunDir)
     return shadow;
 }
 
-// Per-fragment light-probe interpolation. Each nearby probe contributes only
-// to surfaces facing it, weighted with a broad smooth kernel so neighbouring
-// probes interpolate into continuous ambient lighting instead of creating a
-// point-light hotspot around each probe.
+// Sample one of the four reflection probe cubemaps (uniforms cannot be indexed
+// dynamically, hence the if/else chain).
+vec3 sampleProbeCube(int i, vec3 dir, float lod)
+{
+    if (i == 0)      return textureLod(reflectionProbe0, dir, lod).rgb;
+    else if (i == 1) return textureLod(reflectionProbe1, dir, lod).rgb;
+    else if (i == 2) return textureLod(reflectionProbe2, dir, lod).rgb;
+    return textureLod(reflectionProbe3, dir, lod).rgb;
+}
+
+// Distance-based blend weight for a reflection probe.
+float reflectionProbeWeight(vec3 worldPos, vec3 probePos, float radius)
+{
+    vec3  toProbe = probePos - worldPos;
+    float distSq  = dot(toProbe, toProbe);
+    float smoothing = (radius > 0.0) ? radius * 0.85 : 1.0;
+    return 1.0 / (1.0 + distSq / max(smoothing * smoothing, 1e-4));
+}
+
+// Box-projected parallax direction (see mesh_pbr.glsl): intersects the
+// reflected ray with the probe's surrounding box so flat surfaces and straight
+// edges stay straight.
+vec3 boxCorrectedDir(vec3 worldPos, vec3 probePos, vec3 bmin, vec3 bmax, vec3 dir)
+{
+    vec3 d = vec3(
+        abs(dir.x) < 1e-6 ? (dir.x >= 0.0 ? 1e-6 : -1e-6) : dir.x,
+        abs(dir.y) < 1e-6 ? (dir.y >= 0.0 ? 1e-6 : -1e-6) : dir.y,
+        abs(dir.z) < 1e-6 ? (dir.z >= 0.0 ? 1e-6 : -1e-6) : dir.z);
+    vec3 invD = 1.0 / d;
+    vec3 t0 = (bmin - worldPos) * invD;
+    vec3 t1 = (bmax - worldPos) * invD;
+    vec3 tsm = min(t0, t1);
+    vec3 tbg = max(t0, t1);
+    float tEnter = max(max(tsm.x, tsm.y), tsm.z);
+    float tExit  = min(min(tbg.x, tbg.y), tbg.z);
+
+    bool inside = worldPos.x >= bmin.x && worldPos.x <= bmax.x &&
+                  worldPos.y >= bmin.y && worldPos.y <= bmax.y &&
+                  worldPos.z >= bmin.z && worldPos.z <= bmax.z;
+    if (inside)
+    {
+        if (tExit <= 1e-5)
+            return dir;
+    }
+    else if (tExit < max(tEnter, 0.0) || tExit <= 1e-5)
+    {
+        return dir;
+    }
+
+    vec3 hit = worldPos + dir * tExit;
+    vec3 outDir = hit - probePos;
+    if (dot(outDir, outDir) <= 1e-8)
+        return dir;
+    return normalize(outDir);
+}
+
+// Parallax-corrected cubemap direction for one probe (see mesh_pbr.glsl).
+vec3 parallaxCorrectedDir(vec3 worldPos, vec3 probePos, float radius,
+                          vec3 bmin, vec3 bmax, float hasBox, vec3 dir)
+{
+    if (hasBox > 0.5)
+        return boxCorrectedDir(worldPos, probePos, bmin, bmax, dir);
+
+    vec3  oc = worldPos - probePos;
+    float d  = length(oc);
+    float rEff = (radius > 0.0) ? max(radius, d * 1.05) : d * 1.05;
+    if (rEff <= 1e-4)
+        return dir;
+    float b    = dot(oc, dir);
+    float c    = dot(oc, oc) - rEff * rEff;
+    float disc = max(b * b - c, 0.0);
+    float t    = max(-b + sqrt(disc), 0.0);
+    vec3  hit  = oc + dir * t;
+    if (dot(hit, hit) <= 1e-8)
+        return dir;
+    return normalize(hit);
+}
+
+// Distance-weighted blend of the nearest reflection probe cubemaps. Falls back
+// to the scene skybox cubemap when no probe covers this mesh.
+vec3 sampleReflectionProbes(vec3 worldPos, vec3 dir, float lod, bool parallax)
+{
+    if (reflectionProbeCount <= 0)
+        return textureLod(skyboxMap, dir, lod).rgb;
+
+    vec3 dirN = normalize(dir);
+
+    // Single coherent sample direction for all probes (see mesh_pbr.glsl):
+    // per-probe parallax correction + per-probe colour sampling would project
+    // the environment onto several differently-sized spheres and show a second
+    // wrong-scale reflection for every blended probe.
+    vec3  dirAccum  = vec3(0.0);
+    float weightSum = 0.0;
+    for (int i = 0; i < K_MAX_REFLECTION_PROBES; ++i)
+    {
+        if (i >= reflectionProbeCount)
+            break;
+        vec3 probePos = vec3(reflectionProbePosX[i], reflectionProbePosY[i],
+                             reflectionProbePosZ[i]);
+        float radius = reflectionProbeRadius[i];
+        vec3 bmin = vec3(reflectionProbeBoxMinX[i], reflectionProbeBoxMinY[i],
+                         reflectionProbeBoxMinZ[i]);
+        vec3 bmax = vec3(reflectionProbeBoxMaxX[i], reflectionProbeBoxMaxY[i],
+                         reflectionProbeBoxMaxZ[i]);
+        float hasBox = reflectionProbeBoxValid[i];
+        float w = reflectionProbeWeight(worldPos, probePos, radius);
+        vec3 probeDir = parallax
+            ? parallaxCorrectedDir(worldPos, probePos, radius, bmin, bmax, hasBox, dirN)
+            : dirN;
+        dirAccum += probeDir * w;
+        weightSum += w;
+    }
+    if (weightSum <= 0.0)
+        return textureLod(skyboxMap, dir, lod).rgb;
+
+    vec3 sampleDir = dirAccum / weightSum;
+    if (dot(sampleDir, sampleDir) <= 1e-8)
+        sampleDir = dirN;
+    sampleDir = normalize(sampleDir);
+
+    vec3  accum = vec3(0.0);
+    float wsum  = 0.0;
+    for (int i = 0; i < K_MAX_REFLECTION_PROBES; ++i)
+    {
+        if (i >= reflectionProbeCount)
+            break;
+        vec3 probePos = vec3(reflectionProbePosX[i], reflectionProbePosY[i],
+                             reflectionProbePosZ[i]);
+        float radius = reflectionProbeRadius[i];
+        float w = reflectionProbeWeight(worldPos, probePos, radius);
+        accum += sampleProbeCube(i, sampleDir, lod) * w;
+        wsum  += w;
+    }
+    if (wsum <= 0.0)
+        return textureLod(skyboxMap, dir, lod).rgb;
+    return accum / wsum;
+}
+
+// Per-fragment light-probe interpolation. Purely spatial, smooth rational
+// inverse-distance kernel: every bound probe contributes and the normalized
+// weighted sum is continuous across probe cells.
 vec3 evaluateLightProbes(vec3 worldPos, vec3 norm)
 {
     if (lightProbeCount <= 0)
@@ -400,31 +566,21 @@ vec3 evaluateLightProbes(vec3 worldPos, vec3 norm)
 
     vec3 accum = vec3(0.0);
     float weightSum = 0.0;
-    vec3 n = normalize(norm);
     for (int i = 0; i < K_MAX_LIGHT_PROBES; ++i)
     {
         if (i >= lightProbeCount)
             break;
         vec3 probePos = vec3(lightProbePosX[i], lightProbePosY[i], lightProbePosZ[i]);
-        vec3 toProbe = probePos - worldPos;
-        float dist = length(toProbe);
+        float dist = length(probePos - worldPos);
         float radius = lightProbeRadius[i];
-        // Smooth rational kernel with a broad support so several probes always
-        // blend and the field has no creases or Voronoi lines between probes.
         float smoothing = (radius > 0.0) ? radius * 0.85 : 1.0;
         float s = dist / smoothing;
         float w = 1.0 / (1.0 + s * s);
 
-        vec3 L = (dist > 1e-4) ? (toProbe / dist) : vec3(0.0, 1.0, 0.0);
-        // Smooth directional response (never a hard terminator): surfaces
-        // facing the probe receive full contribution, back sides a soft
-        // ambient minimum.
-        float facing = 0.25 + 0.75 * smoothstep(-0.25, 0.75, dot(n, L));
-
         vec3 intensity = vec3(lightProbeColorR[i], lightProbeColorG[i],
                               lightProbeColorB[i]);
-        accum += intensity * facing * w;
-        weightSum += facing * w;
+        accum += intensity * w;
+        weightSum += w;
     }
 
     if (weightSum <= 0.0)
@@ -489,6 +645,33 @@ vec3 envBRDFApprox(vec3 specularColor, float roughness, float NoV)
     return specularColor * AB.x + AB.y;
 }
 
+// Planar reflection sampling (see mesh_pbr.glsl): raw reflected scene colour
+// + metallic/roughness reflectivity mask shared with the SSR material mask.
+vec4 samplePlanarReflection(vec3 worldPos, float metallic, float roughness)
+{
+    if (!planarReflectionEnabled)
+        return vec4(0.0);
+
+    float reflectivity = clamp(mix(0.04, 1.0, metallic) * (1.0 - roughness), 0.0, 1.0);
+    if (reflectivity <= 0.0001)
+        return vec4(0.0);
+
+    vec4 clipPos = planarReflectionViewProjection * vec4(worldPos, 1.0);
+    if (clipPos.w <= 0.0001)
+        return vec4(0.0);
+    vec2 uv = clamp(clipPos.xy / clipPos.w * 0.5 + 0.5,
+                    vec2(0.001), vec2(0.999));
+
+    vec2 blur = vec2(0.006) * roughness;
+    vec3 col = texture(planarReflectionMap, uv).rgb * 0.4;
+    col += texture(planarReflectionMap, clamp(uv + vec2(blur.x, 0.0), vec2(0.0), vec2(1.0))).rgb * 0.15;
+    col += texture(planarReflectionMap, clamp(uv - vec2(blur.x, 0.0), vec2(0.0), vec2(1.0))).rgb * 0.15;
+    col += texture(planarReflectionMap, clamp(uv + vec2(0.0, blur.y), vec2(0.0), vec2(1.0))).rgb * 0.15;
+    col += texture(planarReflectionMap, clamp(uv - vec2(0.0, blur.y), vec2(0.0), vec2(1.0))).rgb * 0.15;
+
+    return vec4(col, reflectivity);
+}
+
 void main()
 {
     vec2 uv = v_texCoord * material.tiling;
@@ -549,8 +732,8 @@ void main()
         float roughness = clamp(1.0 - shininess / (shininess + 1.0), 0.04, 1.0);
         float NdotV     = max(dot(norm, vdir), 0.0);
         vec3  R         = reflect(-vdir, norm);
-        vec3  irradiance  = textureLod(skyboxMap, norm, 8.0).rgb;
-        vec3  prefiltered = textureLod(skyboxMap, R, roughness * 6.0).rgb;
+        vec3  irradiance  = sampleReflectionProbes(v_worldPos, norm, 8.0, false);
+        vec3  prefiltered = sampleReflectionProbes(v_worldPos, R, roughness * 6.0, true);
 
         // Fresnel F0: 4% dielectric, blended toward the base colour for metals.
         vec3 F0    = mix(vec3(0.04), material.diffuse, material.metallic);
@@ -566,6 +749,20 @@ void main()
             result += kD * material.diffuse * irradiance * skyboxAmbientStrength * material.ambient;
         iblSpec = prefiltered * specTint * envBRDFApprox(vec3(1.0), roughness, NdotV)
                   * skyboxAmbientStrength;
+    }
+
+    // Planar reflection (mirror-camera target) layered over the probe/skybox
+    // reflection; independent of the skybox ambient toggle.
+    {
+        float planarRoughness = clamp(1.0 - shininess / (shininess + 1.0), 0.04, 1.0);
+        float planarStrength = skyboxAmbientStrength;
+        if (planarStrength <= 0.001)
+            planarStrength = 1.0;
+        vec4 planar = samplePlanarReflection(v_worldPos, material.metallic, planarRoughness);
+        if (planar.a > 0.0)
+            // Add on top of the existing probe/skybox reflection so the planar
+            // target never darkens the material.
+            iblSpec += planar.rgb * planarStrength * planar.a;
     }
 
     if (!hasLightmap)

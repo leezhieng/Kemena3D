@@ -488,7 +488,6 @@ namespace
             {"lightProbeSpacing", s.lightProbeSpacing},
             {"lightProbeSamples", s.lightProbeSamples},
             {"reflectionProbeSpacing", s.reflectionProbeSpacing},
-            {"reflectionProbeSamples", s.reflectionProbeSamples},
             {"reflectionProbeResolution", s.reflectionProbeResolution}};
         j["counts"] = {
             {"lightmaps", manager->lightingLightmapCount},
@@ -543,6 +542,7 @@ namespace
                                   {"type", "reflection_probe_group"},
                                   {"probeSize", group->getProbeSize()},
                                   {"probesVisible", group->getProbesVisible()},
+                                  {"staticMeshOnly", group->getStaticMeshOnly()},
                                   {"probeCount", count}};
         }
         return j;
@@ -2101,6 +2101,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             {"material.emissivePower", 1.0},
             {"material.metallic", metallic},
             {"material.roughness", roughness},
+            {"material.metallicColor", {metallic, metallic, metallic}},
+            {"material.roughnessColor", {roughness, roughness, roughness}},
             {"material.tiling", {tiling, tiling}}};
         material["shader"] = "PBR";
 
@@ -2381,6 +2383,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         kCamera::kScreenEffects fx = camera->getScreenEffects();
         if (command.arguments.contains("ssao")) fx.ssao = command.arguments.value("ssao", false);
         if (command.arguments.contains("ssr")) fx.ssr = command.arguments.value("ssr", false);
+        if (command.arguments.contains("ssrPlanarReflection"))
+            fx.ssrPlanarReflection = command.arguments.value("ssrPlanarReflection", fx.ssrPlanarReflection);
         if (command.arguments.contains("ssgi")) fx.ssgi = command.arguments.value("ssgi", false);
         if (command.arguments.contains("hdr")) fx.hdr = command.arguments.value("hdr", false);
         if (command.arguments.contains("exposure"))
@@ -2610,7 +2614,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
 
         result = {{"camera", camera->getName()},
                   {"cameraUuid", camera->getUuid()},
-                  {"ssao", fx.ssao}, {"ssr", fx.ssr}, {"ssgi", fx.ssgi},
+                  {"ssao", fx.ssao}, {"ssr", fx.ssr},
+                  {"ssrPlanarReflection", fx.ssrPlanarReflection}, {"ssgi", fx.ssgi},
                   {"hdr", fx.hdr}, {"exposure", fx.exposure},
                   {"ssaoRadius", fx.ssaoRadius},
                   {"ssaoIntensity", fx.ssaoIntensity},
@@ -4488,14 +4493,16 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             s.reflectionProbeSpacing = std::clamp(command.arguments.value("reflectionProbeSpacing", 4.0f), 0.1f, 100.0f);
             changed = true;
         }
-        if (command.arguments.contains("reflectionProbeSamples"))
-        {
-            s.reflectionProbeSamples = std::clamp(command.arguments.value("reflectionProbeSamples", 4), 1, 32);
-            changed = true;
-        }
         if (command.arguments.contains("reflectionProbeResolution"))
         {
-            s.reflectionProbeResolution = std::clamp(command.arguments.value("reflectionProbeResolution", 32), 8, 256);
+            const int requested = std::clamp(
+                command.arguments.value("reflectionProbeResolution", 32), 32, 4096);
+            int snapped = 32;
+            while (snapped < requested && snapped < 4096)
+                snapped <<= 1;
+            if (requested > 32 && (snapped - requested) > (requested - (snapped >> 1)))
+                snapped >>= 1;
+            s.reflectionProbeResolution = snapped;
             changed = true;
         }
         if (!changed)
@@ -4717,9 +4724,10 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         const bool setLayerMask = command.arguments.contains("layerMask") ||
                                   command.arguments.contains("layers");
         const bool setProbeSize = command.arguments.contains("probeSize");
-        if (!setRadius && !setLayerMask && !setProbeSize)
+        const bool setStaticMeshOnly = command.arguments.contains("staticMeshOnly");
+        if (!setRadius && !setLayerMask && !setProbeSize && !setStaticMeshOnly)
         {
-            error = "Provide at least one of radius, probeSize, layerMask or layers.";
+            error = "Provide at least one of radius, probeSize, staticMeshOnly, layerMask or layers.";
             return false;
         }
         float newProbeSize = 0.0f;
@@ -4736,6 +4744,19 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                 group->setProbeSize(newProbeSize);
             else if (kReflectionProbeGroup *group = dynamic_cast<kReflectionProbeGroup *>(target))
                 group->setProbeSize(newProbeSize);
+        }
+        bool newStaticMeshOnly = true;
+        if (setStaticMeshOnly)
+        {
+            kReflectionProbeGroup *reflectionTarget =
+                dynamic_cast<kReflectionProbeGroup *>(target);
+            if (!reflectionTarget)
+            {
+                error = "'staticMeshOnly' applies to a reflection probe group UUID.";
+                return false;
+            }
+            newStaticMeshOnly = command.arguments.value("staticMeshOnly", true);
+            reflectionTarget->setStaticMeshOnly(newStaticMeshOnly);
         }
 
         float radius = 0.0f;
@@ -4814,6 +4835,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             result = {{"updated", 0}, {"probes", nlohmann::json::array()}};
             if (setProbeSize)
                 result["probeSize"] = newProbeSize;
+            if (setStaticMeshOnly)
+                result["staticMeshOnly"] = newStaticMeshOnly;
             return true;
         }
 
@@ -4853,6 +4876,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         result = {{"updated", updated.size()}, {"probes", updated}};
         if (setProbeSize)
             result["probeSize"] = newProbeSize;
+        if (setStaticMeshOnly)
+            result["staticMeshOnly"] = newStaticMeshOnly;
         return true;
     }
 

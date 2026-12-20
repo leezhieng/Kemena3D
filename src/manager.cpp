@@ -7346,6 +7346,15 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
 
         cam->setSceneUuid(obj.value("scene_uuid", std::string("")));
 
+        // Planar reflection settings (camera-owned hidden mirror camera).
+        cam->setPlanarReflection(obj.value("planar_reflection", false));
+        cam->setPlanarReflectStatic(obj.value("planar_reflect_static", true));
+        cam->setPlanarReflectDynamic(obj.value("planar_reflect_dynamic", true));
+        cam->setPlanarReflectorDirection(
+            readVec3xyz(obj, "planar_reflector_direction", kVec3(0.0f, 1.0f, 0.0f)));
+        cam->setPlanarReflectorDistance(obj.value("planar_reflector_distance", 1.0f));
+        cam->setPlanarClip(obj.value("planar_clip", 0.05f));
+
         if (obj.contains("screen_effects") && obj["screen_effects"].is_object())
         {
             const auto &fx = obj["screen_effects"];
@@ -7356,6 +7365,7 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
             effects.ssaoRadius = fx.value("ssao_radius", 0.6f);
             effects.ssaoIntensity = fx.value("ssao_intensity", 1.2f);
             effects.ssr = fx.value("ssr", false);
+            effects.ssrPlanarReflection = fx.value("ssr_planar_reflection", false);
             effects.ssrMaxDistance = fx.value("ssr_max_distance", 25.0f);
             effects.ssrSteps = fx.value("ssr_steps", 32);
             effects.ssgi = fx.value("ssgi", false);
@@ -7613,6 +7623,7 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         group->setStatic(obj.value("static", false));
         group->setProbeSize(obj.value("probe_size", group->getProbeSize()));
         group->setProbesVisible(obj.value("probes_visible", true));
+        group->setStaticMeshOnly(obj.value("static_mesh_only", true));
         if (topLevel)
             scene->addObject(group, uuid);
         else
@@ -12756,7 +12767,17 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
                         : (v.name == "material.glossiness")   ? 1.0f
                         : (v.name == "material.emissivePower") ? 1.0f
                                                               : 0.0f;
-            mat->setParamFloat(v.name, (j && j->is_number()) ? j->get<float>() : def);
+            const float fval = (j && j->is_number()) ? j->get<float>() : def;
+            mat->setParamFloat(v.name, fval);
+            // Keep the legacy kMaterial fields in sync so code paths that read
+            // them directly (previews, thumbnails, default colour fallbacks)
+            // see the authored values.
+            if (v.name == "material.shininess")
+                mat->setShininess(fval);
+            else if (v.name == "material.metallic")
+                mat->setMetallic(fval);
+            else if (v.name == "material.roughness")
+                mat->setRoughness(fval);
         }
         else if (v.type == "int")
             mat->setParamInt(v.name, (j && j->is_number()) ? j->get<int>() : 0);
@@ -12774,9 +12795,32 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
             const kVec4 def = (v.name == "material.emissive") ? kVec4(0, 0, 0, 0)
                                                               : kVec4(1, 1, 1, 0);
             kVec4 c = readVecN(j, 3, def);
+            // Metallic/Roughness colours fall back to the authored scalar
+            // factors so older materials keep their look when no explicit
+            // colour is stored.
+            if (!(j && j->is_array()) &&
+                (v.name == "material.metallicColor" || v.name == "material.roughnessColor"))
+            {
+                float fallback = (v.name == "material.roughnessColor") ? 0.5f : 0.0f;
+                const kString scalarName = (v.name == "material.metallicColor")
+                                               ? "material.metallic"
+                                               : "material.roughness";
+                auto sit = mat->getParams().find(scalarName);
+                if (sit != mat->getParams().end() &&
+                    sit->second.type == kMaterialParamType::FLOAT)
+                    fallback = sit->second.value.x;
+                fallback = std::clamp(fallback, 0.0f, 1.0f);
+                c = kVec4(fallback, fallback, fallback, 0.0f);
+            }
             mat->setParamVec3(v.name, kVec3(c.x, c.y, c.z));
             if (v.name == "material.emissive")
                 mat->setEmissiveColor(kVec3(c.x, c.y, c.z));
+            else if (v.name == "material.diffuse")
+                mat->setDiffuseColor(kVec3(c.x, c.y, c.z));
+            else if (v.name == "material.ambient")
+                mat->setAmbientColor(kVec3(c.x, c.y, c.z));
+            else if (v.name == "material.specular")
+                mat->setSpecularColor(kVec3(c.x, c.y, c.z));
         }
         else if (v.type == "vec4")
             mat->setParamVec4(v.name, readVecN(j, 4, kVec4(1, 1, 1, 1)));
@@ -14356,7 +14400,8 @@ void Manager::saveScreenEffectsSettings(const kRenderer::kScreenPostSettings &se
     fs::create_directories(dir, ec);
 
     nlohmann::json j = {
-        {"ssao", settings.ssao}, {"ssr", settings.ssr}, {"ssgi", settings.ssgi},
+        {"ssao", settings.ssao}, {"ssr", settings.ssr},
+        {"ssrPlanarReflection", settings.ssrPlanarReflection}, {"ssgi", settings.ssgi},
         {"hdr", settings.hdr}, {"exposure", settings.exposure},
         {"ssaoRadius", settings.ssaoRadius}, {"ssaoIntensity", settings.ssaoIntensity},
         {"ssrMaxDistance", settings.ssrMaxDistance}, {"ssrSteps", settings.ssrSteps},
@@ -14383,6 +14428,7 @@ bool Manager::loadScreenEffectsSettings(kRenderer::kScreenPostSettings &settings
 
     settings.ssao = j.value("ssao", settings.ssao);
     settings.ssr = j.value("ssr", settings.ssr);
+    settings.ssrPlanarReflection = j.value("ssrPlanarReflection", settings.ssrPlanarReflection);
     settings.ssgi = j.value("ssgi", settings.ssgi);
     settings.hdr = j.value("hdr", settings.hdr);
     settings.exposure = j.value("exposure", settings.exposure);
@@ -14434,6 +14480,18 @@ namespace
             reflection.push_back(probe);
         for (kObject *child : node->getChildren())
             lightingCollectProbes(child, light, reflection);
+    }
+
+    kReflectionProbeGroup *lightingReflectionProbeGroupFor(kReflectionProbe *probe)
+    {
+        if (!probe)
+            return nullptr;
+        for (kObject *node = probe->getParent(); node != nullptr; node = node->getParent())
+        {
+            if (kReflectionProbeGroup *group = dynamic_cast<kReflectionProbeGroup *>(node))
+                return group;
+        }
+        return nullptr;
     }
 
     void lightingCollectMeshesAll(kObject *node, std::vector<kMesh *> &out)
@@ -14577,8 +14635,17 @@ void Manager::ensureLightingSettingsLoaded()
                 lightingSettings.lightProbeSpacing = j.value("light_probe_spacing", lightingSettings.lightProbeSpacing);
                 lightingSettings.lightProbeSamples = j.value("light_probe_samples", lightingSettings.lightProbeSamples);
                 lightingSettings.reflectionProbeSpacing = j.value("reflection_probe_spacing", lightingSettings.reflectionProbeSpacing);
-                lightingSettings.reflectionProbeSamples = j.value("reflection_probe_samples", lightingSettings.reflectionProbeSamples);
-                lightingSettings.reflectionProbeResolution = j.value("reflection_probe_resolution", lightingSettings.reflectionProbeResolution);
+                {
+                    int res = std::clamp(j.value("reflection_probe_resolution",
+                                                 lightingSettings.reflectionProbeResolution),
+                                         32, 4096);
+                    int snapped = 32;
+                    while (snapped < res && snapped < 4096)
+                        snapped <<= 1;
+                    if (res > 32 && (snapped - res) > (res - (snapped >> 1)))
+                        snapped >>= 1;
+                    lightingSettings.reflectionProbeResolution = snapped;
+                }
             }
         }
     }
@@ -14609,7 +14676,6 @@ void Manager::saveLightingSettings()
     j["light_probe_spacing"] = lightingSettings.lightProbeSpacing;
     j["light_probe_samples"] = lightingSettings.lightProbeSamples;
     j["reflection_probe_spacing"] = lightingSettings.reflectionProbeSpacing;
-    j["reflection_probe_samples"] = lightingSettings.reflectionProbeSamples;
     j["reflection_probe_resolution"] = lightingSettings.reflectionProbeResolution;
     std::ofstream out(settingsPath);
     if (out.is_open())
@@ -15763,6 +15829,48 @@ void Manager::finishLightingBake(LightingBakeResult &result,
 
     if (lightingSettings.bakeReflectionProbes)
     {
+        // Reflection probes are captured by rendering six 90-degree camera
+        // views per probe into the cube-face PNGs (no ray tracing). This runs
+        // here on the main thread after the baked lightmap textures have been
+        // loaded so the captured views match the lit scene.
+        result.reflectionProbes.clear();
+        std::vector<kLightProbe *> ignoredLightProbes;
+        std::vector<kReflectionProbe *> reflections;
+        if (scene != nullptr && scene->getRootNode() != nullptr)
+            lightingCollectProbes(scene->getRootNode(), ignoredLightProbes, reflections);
+        const int probeResolution =
+            std::clamp(lightingSettings.reflectionProbeResolution, 32, 4096);
+        for (size_t i = 0; i < reflections.size(); ++i)
+        {
+            kReflectionProbe *probe = reflections[i];
+            if (probe == nullptr)
+                continue;
+            probe->calculateModelMatrix();
+            const kString base = "Library/Lighting/Probes/" +
+                                 (probe->getUuid().empty()
+                                      ? ("probe_" + std::to_string(i))
+                                      : probe->getUuid());
+            bool staticMeshesOnly = true;
+            if (kReflectionProbeGroup *group = lightingReflectionProbeGroupFor(probe))
+                staticMeshesOnly = group->getStaticMeshOnly();
+            std::vector<std::string> warnings;
+            const bool captured =
+                renderCubemapFaces(world, scene, probe->getGlobalPosition(), probeResolution,
+                                   base, projectPath, nullptr, &warnings, staticMeshesOnly);
+            for (const std::string &warning : warnings)
+                logWarning(warning);
+            if (!captured)
+            {
+                probe->clearBakedData();
+                logWarning("Reflection probe capture failed for '" + base + "'.");
+                continue;
+            }
+            result.reflectionProbes.push_back({probe, base, probeResolution});
+        }
+    }
+
+    if (lightingSettings.bakeReflectionProbes)
+    {
         for (const BakedReflectionProbeInfo &info : result.reflectionProbes)
         {
             if (info.probe == nullptr)
@@ -15773,11 +15881,14 @@ void Manager::finishLightingBake(LightingBakeResult &result,
                 base.string() + "_py.png", base.string() + "_ny.png",
                 base.string() + "_pz.png", base.string() + "_nz.png",
                 "reflection_probe");
-            if (cube)
-                info.probe->setBakedCubemap(cube, info.relativeBase);
-            else
+            if (!cube)
+            {
+                info.probe->clearBakedData();
                 logWarning("Could not load baked reflection probe '" +
                            info.relativeBase + "'.");
+                continue;
+            }
+            info.probe->setBakedCubemap(cube, info.relativeBase);
 
             LightingReflectionProbeCacheEntry entry;
             entry.uuid = info.probe->getUuid();

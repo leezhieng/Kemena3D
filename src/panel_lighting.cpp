@@ -273,10 +273,46 @@ void PanelLighting::draw(bool &opened)
         ImGui::SetTooltip("Default probe size for newly created Reflection Probe Groups. "
                           "Each group can override this in the Inspector; Auto Add Probes "
                           "spaces probes by the group's probe size.");
-    settingsChanged |= ImGui::SliderInt("Reflection probe samples", &m->lightingSettings.reflectionProbeSamples,
-                                        1, 16, "%d");
-    settingsChanged |= ImGui::SliderInt("Reflection probe resolution", &m->lightingSettings.reflectionProbeResolution,
-                                        8, 128, "%d px");
+    {
+        // Same power-of-two resolution steps as the lightmap setting.
+        static const int kProbeResolutions[] = {32, 64, 128, 256, 512, 1024, 2048, 4096};
+        constexpr int kProbeResolutionCount =
+            (int)(sizeof(kProbeResolutions) / sizeof(kProbeResolutions[0]));
+        int currentIndex = 0;
+        int bestDiff = 1 << 30;
+        for (int i = 0; i < kProbeResolutionCount; ++i)
+        {
+            const int diff = std::abs(m->lightingSettings.reflectionProbeResolution -
+                                      kProbeResolutions[i]);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                currentIndex = i;
+            }
+        }
+        char preview[32];
+        std::snprintf(preview, sizeof(preview), "%d px", kProbeResolutions[currentIndex]);
+        if (ImGui::BeginCombo("Reflection probe resolution", preview))
+        {
+            for (int i = 0; i < kProbeResolutionCount; ++i)
+            {
+                char item[32];
+                std::snprintf(item, sizeof(item), "%d px", kProbeResolutions[i]);
+                const bool selected = (i == currentIndex);
+                if (ImGui::Selectable(item, selected))
+                {
+                    if (m->lightingSettings.reflectionProbeResolution != kProbeResolutions[i])
+                    {
+                        m->lightingSettings.reflectionProbeResolution = kProbeResolutions[i];
+                        settingsChanged = true;
+                    }
+                }
+                if (selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    }
     ImGui::PopItemWidth();
     gui->endDisabled();
 
@@ -351,6 +387,16 @@ void PanelLighting::draw(bool &opened)
             m->projectSaved = false;
             m->refreshWindowTitle();
         }
+        bool staticMeshOnly = reflectionGroup->getStaticMeshOnly();
+        if (ImGui::Checkbox("Static mesh only##ReflectionProbeGroup", &staticMeshOnly))
+        {
+            reflectionGroup->setStaticMeshOnly(staticMeshOnly);
+            m->projectSaved = false;
+            m->refreshWindowTitle();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Only render static meshes into this group's reflection cubemaps "
+                              "when baking. Uncheck to include dynamic meshes.");
         if (ImGui::Button("Add Probe"))
             m->addReflectionProbeToSelectedGroup();
         ImGui::SameLine();

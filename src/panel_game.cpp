@@ -170,6 +170,7 @@ void PanelGame::renderGame(int viewportW, int viewportH, float dt)
         post.ssaoRadius = fx.ssaoRadius;
         post.ssaoIntensity = fx.ssaoIntensity;
         post.ssr = fx.ssr;
+        post.ssrPlanarReflection = fx.ssrPlanarReflection;
         post.ssrMaxDistance = fx.ssrMaxDistance;
         post.ssrSteps = fx.ssrSteps;
         post.ssgi = fx.ssgi;

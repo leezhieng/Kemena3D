@@ -1,4 +1,8 @@
 #include "model_preview.h"
+#include <kemena/kassetmanager.h>
+#include <kemena/kmaterial.h>
+#include <kemena/kshader.h>
+#include <kemena/ktexturecube.h>
 
 #include <algorithm>
 #include <cmath>
@@ -97,6 +101,27 @@ void ModelPreview::ensureScene()
     // mesh and the depth pass can darken lit Phong/PBR materials.
     scene->setShadowsEnabled(false);
     scene->setAmbientLightColor(kVec3(0.08f, 0.08f, 0.08f));
+
+    // Provide the bundled skybox cubemap for image-based lighting so PBR
+    // previews show environment reflections driven by metallic/roughness.
+    // No skybox mesh is assigned, so the preview keeps its flat background.
+    if (assetManager)
+    {
+        kShader *skyShader = assetManager->loadGlslFromResource("SHADER_SKYBOX");
+        kMaterial *skyMat = assetManager->createMaterial(skyShader);
+        kTextureCube *skyTex = assetManager->loadTextureCubeFromResource(
+            "TEXTURE_SKYBOX_RIGHT", "TEXTURE_SKYBOX_LEFT",
+            "TEXTURE_SKYBOX_TOP", "TEXTURE_SKYBOX_BOTTOM",
+            "TEXTURE_SKYBOX_FRONT", "TEXTURE_SKYBOX_BACK",
+            "cubeMap");
+        if (skyShader && skyMat && skyTex)
+        {
+            skyMat->addTexture(skyTex);
+            scene->setSkybox(skyMat, nullptr);
+            scene->setSkyboxAmbientEnabled(true);
+            scene->setSkyboxAmbientStrength(1.0f);
+        }
+    }
 
     light = scene->addSunLight(
         kVec3(0.0f, 3.0f, 0.0f),

@@ -51,6 +51,11 @@ uniform sampler2D ssrTexture;         // SSR result   (unit 3)
 uniform vec2  ssrBufferResolution;    // SSR target dimensions
 uniform sampler2D aoTexture;          // SSAO result  (unit 4)
 uniform vec2  aoBufferResolution;     // SSAO target dimensions
+// Per-pixel material reflectivity mask (unit 8). R: reflectivity derived from
+// the material's metallic/roughness settings; SSR is multiplied by it so only
+// reflective materials receive screen-space reflections.
+uniform sampler2D materialMaskTexture;
+uniform int       enableMaterialMask;
 
 // Filtering: box-blur radius in target texels (0 = off, 1 = 3x3, 2 = 5x5, 3 = 7x7).
 uniform int   ssaoBlur;
@@ -173,6 +178,15 @@ uniform sampler2D godRayTexture;    // god-ray buffer (unit 7)
 // ---- SSR quality ----
 uniform float ssrThickness;
 uniform float ssrEdgeFade;
+
+// ---- SSR pseudo planar reflection ----
+// When enabled, fragments lying on the camera's reflector plane use a
+// plane-reflected ray instead of the surface-normal ray, giving a planar-mirror
+// style reflection in screen space.
+uniform int   enableSSRPlanar;
+uniform vec3  ssrPlanarPoint;
+uniform vec3  ssrPlanarNormal;
+uniform float ssrPlanarClip;
 
 // ---------------------------------------------------------------------------
 // Reconstruction helpers (all math in view space; camera at the origin)
@@ -304,13 +318,12 @@ float computeSSAO(vec3 p, vec3 n)
 // ---------------------------------------------------------------------------
 // Screen-space reflections (view-space ray march against depth)
 // ---------------------------------------------------------------------------
-vec3 computeSSR(vec3 p, vec3 n)
+// Returns (hit colour, hit weight). The weight is 0 when the ray misses so the
+// composite pass never darkens a surface where no reflection was found.
+vec4 computeSSRRay(vec3 p, vec3 reflectDir, vec3 offsetDir)
 {
-    vec3 viewDir = normalize(p);
-    vec3 reflectDir = normalize(reflect(viewDir, n));
-
     float stepSize = ssrMaxDistance / float(max(ssrSteps, 1));
-    vec3 rayPos = p + n * 0.08;
+    vec3 rayPos = p + normalize(offsetDir) * 0.08;
     vec3 hitColor = vec3(0.0);
     float hitWeight = 0.0;
 
@@ -370,7 +383,15 @@ vec3 computeSSR(vec3 p, vec3 n)
         }
     }
 
-    return hitColor * hitWeight;
+    return vec4(hitColor, hitWeight);
+}
+
+vec3 computeSSR(vec3 p, vec3 n)
+{
+    vec3 viewDir = normalize(p);
+    vec3 reflectDir = normalize(reflect(viewDir, n));
+    vec4 ray = computeSSRRay(p, reflectDir, n);
+    return ray.rgb * ray.a;
 }
 
 // ---------------------------------------------------------------------------
@@ -841,12 +862,47 @@ void main()
         }
         vec3 p = viewPosition(uv, depth);
         vec3 n = viewNormal(p);
-        vec3 reflection = computeSSR(p, n);
+        vec3 viewDir = normalize(p);
+        vec3 reflectDir = normalize(reflect(viewDir, n));
+
+        vec4 normalRay = computeSSRRay(p, reflectDir, n);
+        // Premultiply colour by hit weight; a miss (weight 0) contributes
+        // nothing and must not darken the surface.
+        vec3 reflection = normalRay.rgb * normalRay.a;
+        float hitWeight = normalRay.a;
+
         float fresnel = pow(1.0 - clamp(dot(n, normalize(-p)), 0.0, 1.0), 4.0);
-        // No roughness buffer exists, so keep the grazing-angle blend
-        // conservative; ssrIntensity scales it (default 0.15 ≈ previous look).
-        float blend = clamp(fresnel * ssrIntensity, 0.0, ssrIntensity * 0.5);
-        FragColor = vec4(reflection * blend, blend);
+        // The composite pass multiplies SSR by the per-pixel material
+        // reflectivity mask (metallic/roughness), so keep a visible base +
+        // grazing boost here.
+        float blendScale = clamp(ssrIntensity * (0.75 + 1.5 * fresnel), 0.0, 1.0);
+
+        if (enableSSRPlanar == 1)
+        {
+            // Pseudo planar reflection: surfaces whose normal follows the
+            // camera's reflector plane reflect their view ray about the plane
+            // normal and march that ray through the screen-space depth buffer.
+            vec3 worldPos = (inverseView * vec4(p, 1.0)).xyz;
+            vec3 planeN = normalize(ssrPlanarNormal);
+            vec3 worldN = normalize(mat3(inverseView) * n);
+            float planarMask = smoothstep(0.0, 0.35, dot(worldN, planeN));
+            if (planarMask > 0.001)
+            {
+                vec3 toFrag = normalize(worldPos - cameraPosition);
+                vec3 planeReflWorld = reflect(toFrag, planeN);
+                vec3 planeReflView = normalize((viewMatrix * vec4(planeReflWorld, 0.0)).xyz);
+                vec3 planeOffsetView = normalize((viewMatrix * vec4(planeN, 0.0)).xyz);
+                vec4 planeRay = computeSSRRay(p, planeReflView, planeOffsetView);
+                reflection = mix(reflection, planeRay.rgb * planeRay.a, planarMask);
+                hitWeight = mix(hitWeight, planeRay.a, planarMask);
+                // Material reflectivity (metallic/roughness) is applied by the
+                // composite's material mask; use full weight here.
+                blendScale = mix(blendScale, 1.0, planarMask);
+            }
+        }
+
+        float blend = clamp(blendScale * hitWeight, 0.0, 1.0);
+        FragColor = vec4(reflection * blendScale, blend);
         return;
     }
 
@@ -1129,8 +1185,13 @@ void main()
             vec4 ssr = sampleBlurredBilateral(
                 ssrTexture, uv, 1.0 / max(ssrBufferResolution, vec2(1.0)),
                 ssrBlur, viewPos);
-            float blend = clamp(ssr.a, 0.0, 1.0);
-            vec3 ssrColor = ssr.rgb;
+            // Mask SSR by the material's metallic/roughness reflectivity:
+            // matte dielectrics and non-reflective materials must not reflect.
+            float materialMask = 1.0;
+            if (enableMaterialMask == 1)
+                materialMask = clamp(texture(materialMaskTexture, uv).r, 0.0, 1.0);
+            float blend = clamp(ssr.a, 0.0, 1.0) * materialMask;
+            vec3 ssrColor = ssr.rgb * materialMask;
             if (ssrEdgeFade > 0.0001)
             {
                 float edgeDist = min(min(uv.x, 1.0 - uv.x),

@@ -1608,7 +1608,7 @@ nlohmann::json McpServer::buildToolList()
         {"title", "Set Lighting Settings"},
         {"description",
          "Update and persist the static-lighting bake settings (lightmap resolution/"
-         "samples/bounces, probe spacing/samples, reflection resolution and bake "
+         "samples/bounces, probe spacing, reflection resolution and bake "
          "stage toggles). Only supplied fields are changed."},
         {"inputSchema", {
             {"type", "object"},
@@ -1633,10 +1633,8 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Rays per light probe (1-128)."}}},
                 {"reflectionProbeSpacing", {{"type", "number"},
                     {"description", "Auto-placement spacing for reflection probes."}}},
-                {"reflectionProbeSamples", {{"type", "integer"},
-                    {"description", "Samples per reflection cubemap texel (1-32)."}}},
                 {"reflectionProbeResolution", {{"type", "integer"},
-                    {"description", "Reflection cubemap face size in pixels (8-256)."}}}}},
+                    {"description", "Reflection cubemap face size in pixels (power of two, 32-4096). Captured by rendering six camera views, not ray traced."}}}}},
             {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false},
                          {"openWorldHint", false}}}});
@@ -1730,11 +1728,11 @@ nlohmann::json McpServer::buildToolList()
         {"name", "kemena_set_probe_influence"},
         {"title", "Set Probe Influence"},
         {"description",
-         "Set the influence radius, group probe size and/or affected mesh-layer "
-         "mask of a light or reflection probe. Passing a probe-group UUID updates "
-         "every probe under that group; probeSize sets the group's probe size "
-         "(auto-placement spacing and default influence radius for new probes). "
-         "A radius of 0 means unlimited."},
+         "Set the influence radius, group probe size, static-mesh-only baking "
+         "flag and/or affected mesh-layer mask of a light or reflection probe. "
+         "Passing a probe-group UUID updates every probe under that group; "
+         "probeSize sets the group's probe size (auto-placement spacing and "
+         "default influence radius for new probes). A radius of 0 means unlimited."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
@@ -1744,6 +1742,8 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Influence radius in world units; 0 = unlimited."}}},
                 {"probeSize", {{"type", "number"},
                     {"description", "Probe size for a probe group (>= 0.05 world units)."}}},
+                {"staticMeshOnly", {{"type", "boolean"},
+                    {"description", "Reflection probe group: only render static meshes into the baked cubemaps (default true)."}}},
                 {"layerMask", {{"type", "integer"},
                     {"description", "Bitmask of mesh layers this probe affects."}}},
                 {"layers", {{"type", "array"},
@@ -1820,6 +1820,8 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Max view-space depth gap accepted as an SSR hit (default 1.5)."}}},
                 {"ssrEdgeFade", {{"type", "number"},
                     {"description", "Fade SSR out over this screen-border width in UV units (default 0.05)."}}},
+                {"ssrPlanarReflection", {{"type", "boolean"},
+                    {"description", "Use the camera's reflector plane to produce a pseudo planar reflection inside the SSR pass."}}},
                 {"contactShadows", {{"type", "boolean"},
                     {"description", "Screen-space contact shadows (depth march toward the sun)."}}},
                 {"contactShadowDistance", {{"type", "number"},
