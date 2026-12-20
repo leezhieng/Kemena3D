@@ -1798,6 +1798,32 @@ static void drawDecalSection(kGuiManager *gui, kDecal *decal, Manager *mgr, bool
         }
     }
 
+    // --- Fade by distance ----------------------------------------------------
+    // Optionally fades the decal across its projection volume depth: fully
+    // opaque at the projector and progressively transparent toward the far
+    // face of the volume. Disabled by default.
+    {
+        propLabel(gui, "Fade By Distance");
+        bool fade = decal->getFadeByDistance();
+        bool prevFade = fade;
+        if (propFieldBool("##DecalFadeByDistance", &fade))
+        {
+            decal->setFadeByDistance(fade);
+            kDecal *cap = decal;
+            bool before = prevFade;
+            bool after = fade;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, before]()
+                { cap->setFadeByDistance(before); },
+                [cap, after]()
+                { cap->setFadeByDistance(after); }));
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Fade the decal out across the projection volume depth (fully transparent at the far face).");
+    }
+
     // --- Material picker -----------------------------------------------------
     // The decal's appearance comes from its material. Pick a .mat whose albedo
     // map carries the decal artwork; an "Unlit" material with alpha blending is

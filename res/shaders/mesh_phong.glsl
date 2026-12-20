@@ -161,6 +161,10 @@ struct SpotLight {
 uniform Material  material;
 uniform vec3      viewPos;
 
+// Decal projection-depth fade (set per decal by the renderer; off by default).
+// The generated decal geometry stores the fade factor in the vertex colour.
+uniform bool      decalFadeEnabled;
+
 uniform sampler2D albedoMap;
 uniform sampler2D normalMap;
 uniform sampler2D specularMap;
@@ -802,4 +806,6 @@ void main()
     fragColor = vec4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex +
                 (emissiveTex + vec4(material.emissive, 0.0)) * max(material.emissivePower, 0.0) +
                 vec4(iblSpec, 0.0);
+    if (decalFadeEnabled)
+        fragColor.a *= clamp(v_color.r, 0.0, 1.0);
 }

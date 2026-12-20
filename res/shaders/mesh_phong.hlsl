@@ -238,6 +238,8 @@ cbuffer PerScene : register(b2)
     SunLight   sunLights[32];
     PointLight pointLights[32];
     SpotLight  spotLights[32];
+    uint   decalFadeEnabled;
+    float3 _decalPad;
 };
 
 Texture2D    albedoMap      : register(t0);
@@ -376,7 +378,10 @@ float4 PSMain(VSOutput input) : SV_Target
     for (int i = 0; i < pointLightNum; i++) result += calcPointLight(pointLights[i], norm, input.worldPos, vdir, specularTex.xyz, shininess);
     for (int i = 0; i < spotLightNum;  i++) result += calcSpotLight (spotLights[i],  norm, input.worldPos, vdir, specularTex.xyz, shininess);
 
-    return float4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex +
-           (emissiveTex + float4(material.emissive, 0.0)) * max(material.emissivePower, 0.0) +
-           float4(iblSpec, 0.0);
+    float4 outColor = float4(clamp(result, 0.0, 1.0), 1.0) * diffuseTex +
+                      (emissiveTex + float4(material.emissive, 0.0)) * max(material.emissivePower, 0.0) +
+                      float4(iblSpec, 0.0);
+    if (decalFadeEnabled != 0)
+        outColor.a *= saturate(input.color.r);
+    return outColor;
 }

@@ -7547,6 +7547,9 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         decal->setStatic(obj.value("static", false));
         decal->setShaderType(obj.value("decal_shader", std::string("flat")));
         decal->setSurfaceOffset(obj.value("decal_offset", 0.01f));
+        // Projection-depth fade is opt-in; older files omit it and stay
+        // fully opaque across the whole projection volume.
+        decal->setFadeByDistance(obj.value("decal_fade", false));
         // The projection volume is derived from the object's transform, so the
         // legacy decal_dir / decal_distance / decal_size keys are ignored.
         // Projection layer mask — which object layers this decal projects onto.

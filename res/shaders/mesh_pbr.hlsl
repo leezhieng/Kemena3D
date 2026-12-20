@@ -241,6 +241,8 @@ cbuffer PerScene : register(b2)
     SunLight   sunLights[32];
     PointLight pointLights[32];
     SpotLight  spotLights[32];
+    uint   decalFadeEnabled;
+    float3 _decalPad;
 };
 
 Texture2D    albedoMap            : register(t0);
@@ -422,5 +424,6 @@ float4 PSMain(VSOutput input) : SV_Target
     }
 
     result = ambient * ao + result + (emissive.rgb + material.emissive) * max(material.emissivePower, 0.0);
-    return float4(result, albedoSample.a);
+    float fade = (decalFadeEnabled != 0) ? saturate(input.color.r) : 1.0;
+    return float4(result, albedoSample.a * fade);
 }

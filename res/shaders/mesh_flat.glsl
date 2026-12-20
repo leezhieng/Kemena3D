@@ -26,6 +26,7 @@ layout(location = 7) in vec4  weights;
 layout(location = 8) in mat4 instanceModelMatrix;
 
 out vec2 v_texCoord;
+out vec3 v_color;
 
 void main()
 {
@@ -45,6 +46,7 @@ void main()
 
     mat4 model  = (useInstancing != 0) ? instanceModelMatrix : modelMatrix;
     v_texCoord  = vertexTexCoord;
+    v_color     = vertexColor;
     gl_Position = projectionMatrix * viewMatrix * model * totalPos;
 }
 
@@ -69,7 +71,12 @@ uniform Material  material;
 uniform sampler2D albedoMap;
 uniform bool      has_albedoMap;
 
+// Decal projection-depth fade (set per decal by the renderer; off by default).
+// The generated decal geometry stores the fade factor in the vertex colour.
+uniform bool decalFadeEnabled;
+
 in  vec2 v_texCoord;
+in  vec3 v_color;
 out vec4 fragColor;
 
 void main()
@@ -78,4 +85,6 @@ void main()
         ? texture(albedoMap, v_texCoord * material.tiling)
         : vec4(1.0);
     fragColor = vec4(material.diffuse, 1.0) * albedo;
+    if (decalFadeEnabled)
+        fragColor.a *= clamp(v_color.r, 0.0, 1.0);
 }

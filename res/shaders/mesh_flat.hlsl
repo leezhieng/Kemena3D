@@ -37,6 +37,7 @@ struct VSOutput
 {
     float4 position : SV_Position;
     float2 texCoord : TEXCOORD0;
+    float3 color    : TEXCOORD1;
 };
 
 VSOutput VSMain(VSInput input)
@@ -64,6 +65,7 @@ VSOutput VSMain(VSInput input)
 
     VSOutput o;
     o.texCoord = input.texCoord;
+    o.color    = input.color;
     o.position = mul(projectionMatrix, mul(viewMatrix, mul(model, totalPos)));
     return o;
 }
@@ -94,6 +96,12 @@ cbuffer PerMaterial : register(b1)
     float3   _matPad;
 };
 
+cbuffer PerScene : register(b2)
+{
+    uint   decalFadeEnabled;
+    float3 _decalPad;
+};
+
 Texture2D    albedoMap      : register(t0);
 SamplerState defaultSampler : register(s0);
 
@@ -102,5 +110,8 @@ float4 PSMain(VSOutput input) : SV_Target
     float4 albedo = has_albedoMap
         ? albedoMap.Sample(defaultSampler, input.texCoord * material.tiling)
         : float4(1, 1, 1, 1);
-    return float4(material.diffuse, 1.0) * albedo;
+    float4 color = float4(material.diffuse, 1.0) * albedo;
+    if (decalFadeEnabled != 0)
+        color.a *= saturate(input.color.r);
+    return color;
 }
