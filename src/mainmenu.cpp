@@ -3,8 +3,10 @@
 #include <kemena/klight.h>
 
 #include "portable-file-dialogs.h"
+#include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using namespace kemena;
 
@@ -69,7 +71,13 @@ static bool browseFolder(const char *label, std::string &path)
 {
 	inputStr(label, path);
 	ImGui::SameLine();
-	if (ImGui::SmallButton("..."))
+	// Scope the "..." button ID by the field label so multiple browse
+	// buttons in the same window cannot collide (e.g. "Publish Directory"
+	// and "Icon (.ico)" in the Publish Game dialog).
+	ImGui::PushID(label);
+	bool clicked = ImGui::SmallButton("...");
+	ImGui::PopID();
+	if (clicked)
 	{
 		auto sel = pfd::select_folder("Choose folder").result();
 		if (!sel.empty()) { path = sel; return true; }
@@ -82,7 +90,11 @@ static bool browseFile(const char *label, std::string &path, const std::string &
 {
 	inputStr(label, path);
 	ImGui::SameLine();
-	if (ImGui::SmallButton("..."))
+	// Scope the "..." button ID by the field label (see browseFolder).
+	ImGui::PushID(label);
+	bool clicked = ImGui::SmallButton("...");
+	ImGui::PopID();
+	if (clicked)
 	{
 		auto sel = pfd::open_file("Choose file", "", {filter}).result();
 		if (!sel.empty()) { path = sel[0]; return true; }
@@ -206,8 +218,10 @@ static void drawPublishDialog(Manager *manager)
 		}
 	}
 
+	int worldIdx = 0;
 	for (const auto &wf : worldFiles)
 	{
+		ImGui::PushID(worldIdx++); // per-row ID scope for the loop
 		std::string relPath = fs::relative(wf, manager->projectPath / "Assets").generic_string();
 		bool checked = false;
 		for (const auto &iw : ps.includeWorlds)
@@ -222,6 +236,7 @@ static void drawPublishDialog(Manager *manager)
 					std::remove(ps.includeWorlds.begin(), ps.includeWorlds.end(), relPath),
 					ps.includeWorlds.end());
 		}
+		ImGui::PopID();
 	}
 
 	if (worldFiles.empty())
@@ -516,7 +531,7 @@ static void drawProjectSettingsDialog(Manager *manager)
 	ImGui::OpenPopup("Project Settings");
 	ImVec2 center = ImGui::GetMainViewport()->GetCenter();
 	ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(560, 400), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(660, 560), ImGuiCond_FirstUseEver);
 
 	if (!ImGui::BeginPopupModal("Project Settings", &manager->showProjectSettings))
 		return;
@@ -665,6 +680,97 @@ static void drawProjectSettingsDialog(Manager *manager)
 			ImGui::EndTabItem();
 		}
 
+		// ---- Native OS Cursors ------------------------------------------
+		if (ImGui::BeginTabItem("Cursors"))
+		{
+			ImGui::TextUnformatted("Native OS cursors (rendered by the operating system, not the engine).");
+			ImGui::TextDisabled("Select one at runtime from script or logic graph: setCursor(\"name\").");
+			ImGui::Spacing();
+
+			int removeCursorIdx = -1;
+			for (int i = 0; i < (int)manager->cursorSettings.cursors.size(); ++i)
+			{
+				Manager::CursorDef &cd = manager->cursorSettings.cursors[i];
+				ImGui::PushID(i);
+				ImGui::Separator();
+
+				char nameBuf[64];
+				strncpy_s(nameBuf, sizeof(nameBuf), cd.name.c_str(), _TRUNCATE);
+				nameBuf[sizeof(nameBuf) - 1] = '\0';
+				ImGui::SetNextItemWidth(200.0f);
+				if (ImGui::InputTextWithHint("##cursorname", "Cursor name...", nameBuf, sizeof(nameBuf)))
+					cd.name = nameBuf;
+				ImGui::SameLine();
+				if (ImGui::SmallButton("Remove##remove"))
+					removeCursorIdx = i;
+
+				auto platformRow = [&](const char *label, std::string &file, const char *pattern)
+				{
+					char buf[1024];
+					strncpy_s(buf, sizeof(buf), file.c_str(), _TRUNCATE);
+					buf[sizeof(buf) - 1] = '\0';
+					ImGui::PushID(label);
+					ImGui::AlignTextToFramePadding();
+					ImGui::TextUnformatted(label);
+					ImGui::SameLine(90.0f);
+					ImGui::SetNextItemWidth(380.0f);
+					if (ImGui::InputTextWithHint("##cursorfile", "(none)", buf, sizeof(buf)))
+						file = buf;
+					ImGui::SameLine();
+					if (ImGui::SmallButton("...##browse"))
+					{
+						std::string startDir = manager->projectOpened
+							? (manager->projectPath / "Assets").string()
+							: fs::current_path().string();
+						auto sel = pfd::open_file(
+							std::string("Choose ") + label + " cursor",
+							startDir,
+							{ "Cursor files", pattern, "All files", "*" }).result();
+						if (!sel.empty() && !sel[0].empty())
+						{
+							// Store files inside Assets relative to the Assets folder so
+							// they are packaged with exported games; keep other paths as-is.
+							fs::path picked(sel[0]);
+							std::string stored = picked.generic_string();
+							if (manager->projectOpened)
+							{
+								std::error_code relEc;
+								fs::path assetsDir = manager->projectPath / "Assets";
+								fs::path rel = fs::relative(picked, assetsDir, relEc);
+								const std::string relStr = rel.generic_string();
+								if (!relEc && !relStr.empty() && relStr.rfind("..", 0) != 0)
+									stored = relStr;
+							}
+							file = stored;
+						}
+					}
+					ImGui::PopID();
+				};
+
+				platformRow("Windows", cd.windows, "*.ico *.png *.bmp");
+				platformRow("macOS",   cd.mac,     "*.png *.bmp");
+				platformRow("Linux",   cd.linux,   "*.png *.bmp");
+				platformRow("Android", cd.android, "*.png *.bmp");
+				platformRow("iOS",     cd.ios,     "*.png *.bmp");
+
+				ImGui::PopID();
+			}
+			if (removeCursorIdx >= 0)
+				manager->cursorSettings.cursors.erase(manager->cursorSettings.cursors.begin() + removeCursorIdx);
+
+			ImGui::Separator();
+			if (ImGui::Button("Add Cursor"))
+			{
+				Manager::CursorDef def;
+				def.name = "cursor" + std::to_string(manager->cursorSettings.cursors.size() + 1);
+				manager->cursorSettings.cursors.push_back(def);
+			}
+			ImGui::SameLine();
+			ImGui::TextDisabled("Files inside Assets/ are packaged automatically.");
+
+			ImGui::EndTabItem();
+		}
+
 		ImGui::EndTabBar();
 	}
 
@@ -676,6 +782,8 @@ static void drawProjectSettingsDialog(Manager *manager)
 		manager->saveInputSettings();
 		manager->saveTagSettings();
 		manager->saveLayerSettings();
+		manager->saveCursorSettings();
+		manager->applyCursorSettings();
 		ImGui::CloseCurrentPopup();
 		manager->showProjectSettings = false;
 	}
@@ -826,6 +934,7 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 			{
 				manager->loadPublishSettings();
 				manager->loadInputSettings();
+				manager->loadCursorSettings();
 				manager->showProjectSettings = true;
 			}
 			if (gui->menuItem("Preferences", ""))
@@ -854,6 +963,8 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 					manager->createNewRawShader();
 				if (ImGui::MenuItem("Material"))
 					manager->createNewMaterial();
+				if (ImGui::MenuItem("Volume Material"))
+					manager->createNewVolumeMaterial();
 				if (ImGui::MenuItem("Script"))
 					manager->createNewScript();
 				if (ImGui::MenuItem("Logic Graph"))
@@ -973,13 +1084,68 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 			if (gui->menuItem("Video", "", false, manager->projectOpened))
 			{
 			}
-			if (gui->menuItem("UI", "", false, manager->projectOpened))
+			// Ingame UI: picking a .ui asset here creates a scene object that
+			// displays that layout over the Game panel (same as dropping the
+			// .ui asset into the scene). Authoring new .ui documents stays in
+			// the Project panel / File > Create menus.
+			if (gui->menu("UI"))
 			{
-				// In-game UI has no scene object yet — author the .ui document
-				// and open the Ingame UI editor for it.
-				manager->createNewGui();
-				showPanel.guiEditor = true;
-				pendingFocusWindow = "IngameUI";
+				struct UiAssetEntry { kString label; kString uuid; };
+				std::vector<UiAssetEntry> uiAssets;
+
+				// The .ui asset currently selected in the Project panel is
+				// listed first so the "select a UI, then create its object"
+				// flow is a single click.
+				kString selectedUiUuid;
+				if (manager->panelProject)
+				{
+					PanelProject::SelectedProjectAsset selection =
+						manager->panelProject->getProjectSelection();
+					if (selection.count == 1 && !selection.isFolder &&
+						selection.fileType == "ui" && !selection.uuid.empty())
+						selectedUiUuid = selection.uuid;
+				}
+
+				bool selectedPushed = false;
+				if (!selectedUiUuid.empty())
+				{
+					auto it = manager->fileMap.find(selectedUiUuid);
+					if (it != manager->fileMap.end() && it->second.type == "ui")
+					{
+						uiAssets.push_back({
+							fs::path(it->second.path).replace_extension().generic_string() + "  (selected)",
+							selectedUiUuid });
+						selectedPushed = true;
+					}
+				}
+
+				for (const auto &entry : manager->fileMap)
+				{
+					if (entry.second.type != "ui" || entry.first == selectedUiUuid)
+						continue;
+					uiAssets.push_back({
+						fs::path(entry.second.path).replace_extension().generic_string(),
+						entry.first });
+				}
+
+				std::sort(uiAssets.begin() + (selectedPushed ? 1 : 0), uiAssets.end(),
+					[](const UiAssetEntry &a, const UiAssetEntry &b) { return a.label < b.label; });
+
+				if (uiAssets.empty())
+				{
+					gui->menuItem("No UI Assets in Project", "", false, false);
+				}
+				else
+				{
+					for (const auto &entry : uiAssets)
+					{
+						ImGui::PushID(entry.uuid.c_str());
+						if (gui->menuItem(entry.label, "", false, manager->projectOpened))
+							manager->createUiObject(entry.uuid);
+						ImGui::PopID();
+					}
+				}
+				gui->menuEnd();
 			}
 			if (gui->menuItem("Camera", "", false, manager->projectOpened))
 				manager->createCamera();

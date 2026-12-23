@@ -127,6 +127,40 @@ uniform float fogIntensity;
 uniform float fogAnisotropy;
 uniform float fogSunStrength;
 uniform vec3  fogColor;
+uniform int   fogVolumetric;
+uniform int   fogSteps;
+uniform float fogNoiseScale;
+uniform float fogNoiseStrength;
+uniform float fogNoiseSpeed;
+uniform float fogHeightFalloff;
+uniform float fogMaxDistance;
+uniform float fogLightStrength;
+uniform sampler3D fogNoiseTexture;
+uniform sampler2DArray localShadowMapArray;
+uniform mat4  spotShadowMatrix;
+uniform float pointShadowFar;
+uniform float localShadowResolution;
+uniform int   fogSpotEnabled;
+uniform int   fogSpotShadow;
+uniform vec3  fogSpotPosition;
+uniform vec3  fogSpotDirection;
+uniform vec3  fogSpotDiffuse;
+uniform float fogSpotPower;
+uniform float fogSpotConstant;
+uniform float fogSpotLinear;
+uniform float fogSpotQuadratic;
+uniform float fogSpotCutOff;
+uniform float fogSpotOuterCutOff;
+uniform float fogSpotDistance;
+uniform int   fogPointEnabled;
+uniform int   fogPointShadow;
+uniform vec3  fogPointPosition;
+uniform vec3  fogPointDiffuse;
+uniform float fogPointPower;
+uniform float fogPointConstant;
+uniform float fogPointLinear;
+uniform float fogPointQuadratic;
+uniform float fogPointDistance;
 
 uniform float motionBlurStrength;
 uniform int   motionBlurSamples;
@@ -718,6 +752,69 @@ float henyeyGreenstein(float cosTheta, float g)
     return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
 }
 
+// Volumetric light-shaft shadow lookups (single tap: this runs per march step).
+float fogSpotShadowFactor(vec3 worldPos)
+{
+    vec4 lp = spotShadowMatrix * vec4(worldPos, 1.0);
+    vec3 p = lp.xyz / max(lp.w, 1e-6);
+    p = p * 0.5 + 0.5;
+    if (p.z <= 0.0 || p.z >= 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0)
+        return 1.0;
+    float depth = texture(localShadowMapArray, vec3(p.xy, 0.0)).r;
+    return (p.z - 0.0015 > depth) ? 0.0 : 1.0;
+}
+
+float fogPointShadowFactor(vec3 worldPos)
+{
+    vec3 toFrag = worldPos - fogPointPosition;
+    float dist = length(toFrag);
+    if (dist <= 0.0001)
+        return 1.0;
+    vec3 d = toFrag / dist;
+    float ax = abs(d.x), ay = abs(d.y), az = abs(d.z);
+    int face; vec2 uv; float major;
+    if (ax >= ay && ax >= az)
+    {
+        major = ax;
+        if (d.x > 0.0) { face = 0; uv = vec2(0.5 + 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 1; uv = vec2(0.5 - 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+    }
+    else if (ay >= az)
+    {
+        major = ay;
+        if (d.y > 0.0) { face = 2; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.z / major); }
+        else           { face = 3; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 - 0.5 * d.z / major); }
+    }
+    else
+    {
+        major = az;
+        if (d.z > 0.0) { face = 4; uv = vec2(0.5 - 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 5; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+    }
+    float axisDist = major * dist;
+    if (axisDist >= pointShadowFar)
+        return 1.0;
+    const float nearZ = 0.05;
+    float z = (pointShadowFar + nearZ) / (pointShadowFar - nearZ)
+            - (2.0 * pointShadowFar * nearZ) / ((pointShadowFar - nearZ) * axisDist);
+    float current = z * 0.5 + 0.5;
+    float depth = texture(localShadowMapArray, vec3(uv, float(1 + face))).r;
+    return (current - 0.002 > depth) ? 0.0 : 1.0;
+}
+
+float fogDensityAt(vec3 p)
+{
+    float height = exp(-max(fogHeightFalloff, 0.0) * max(p.y, 0.0));
+    float noise = 1.0;
+    if (fogNoiseStrength > 0.001)
+    {
+        vec3 np = p * max(fogNoiseScale, 1e-5) + vec3(0.0, -screenTime * max(fogNoiseSpeed, 0.0), 0.0);
+        float n = texture(fogNoiseTexture, np).r;
+        noise = mix(1.0, 0.25 + 1.5 * n, clamp(fogNoiseStrength, 0.0, 1.0));
+    }
+    return max(fogDensity, 0.0) * height * noise;
+}
+
 // ---------------------------------------------------------------------------
 // Fisheye, refraction and subsurface helpers
 // ---------------------------------------------------------------------------
@@ -1217,15 +1314,81 @@ void main()
         if (enableFogScattering == 1)
         {
             float dist = length(viewPos);
-            float fogAmount = 1.0 - exp(-max(fogDensity, 0.0) * max(dist - fogStart, 0.0));
-            fogAmount = clamp(fogAmount * fogIntensity, 0.0, 1.0);
-
             vec3 viewDirWorld = normalize(worldPos - cameraPosition);
-            vec3 toSun = normalize(-sunDirection);
-            float cosTheta = dot(viewDirWorld, toSun);
-            float phase = henyeyGreenstein(cosTheta, clamp(fogAnisotropy, -0.9, 0.9));
-            vec3 scatter = fogColor + sunColor * phase * fogSunStrength;
-            result = mix(result, scatter, fogAmount);
+            if (fogVolumetric == 1)
+            {
+                // Ray-marched fog: 3D noise density, height falloff and
+                // in-scattering from the sun plus the first shadowed spot and
+                // point light. Scene depth bounds the ray.
+                float maxT = min(dist, fogStart + fogMaxDistance);
+                float start = min(fogStart, maxT);
+                int n = clamp(fogSteps, 8, 128);
+                float dt = (maxT - start) / float(n);
+                if (dt > 0.0)
+                {
+                    float trans = 1.0;
+                    vec3 scatter = vec3(0.0);
+                    float g = clamp(fogAnisotropy, -0.9, 0.9);
+                    vec3 sunTo = normalize(-sunDirection);
+                    float sunPhase = henyeyGreenstein(dot(viewDirWorld, sunTo), g);
+                    vec3 sunScatter = sunColor * sunPhase * fogSunStrength;
+                    for (int i = 0; i < 128; ++i)
+                    {
+                        if (i >= n || trans < 0.002)
+                            break;
+                        vec3 p = cameraPosition + viewDirWorld * (start + (float(i) + 0.5) * dt);
+                        float sigma = fogDensityAt(p);
+                        if (sigma <= 0.0)
+                            continue;
+                        vec3 lighting = sunScatter;
+                        if (fogSpotEnabled == 1)
+                        {
+                            vec3 toL = fogSpotPosition - p;
+                            float d = length(toL);
+                            vec3 ldir = toL / max(d, 1e-4);
+                            vec3 sdir = normalize(fogSpotDirection);
+                            float theta = dot(-ldir, sdir);
+                            float cone = clamp((theta - fogSpotOuterCutOff) /
+                                               max(fogSpotCutOff - fogSpotOuterCutOff, 1e-4),
+                                               0.0, 1.0);
+                            float range = (fogSpotDistance > 0.0 && d > fogSpotDistance) ? 0.0 : 1.0;
+                            float att = max(fogSpotPower, 0.0) * cone * range /
+                                        max(fogSpotConstant + fogSpotLinear * d +
+                                            fogSpotQuadratic * d * d, 1e-4);
+                            float sh = (fogSpotShadow == 1) ? fogSpotShadowFactor(p) : 1.0;
+                            float phase = henyeyGreenstein(dot(viewDirWorld, ldir), g);
+                            lighting += fogSpotDiffuse * att * sh * phase * fogLightStrength;
+                        }
+                        if (fogPointEnabled == 1)
+                        {
+                            vec3 toL = fogPointPosition - p;
+                            float d = length(toL);
+                            vec3 ldir = toL / max(d, 1e-4);
+                            float range = (fogPointDistance > 0.0 && d > fogPointDistance) ? 0.0 : 1.0;
+                            float att = max(fogPointPower, 0.0) * range /
+                                        max(fogPointConstant + fogPointLinear * d +
+                                            fogPointQuadratic * d * d, 1e-4);
+                            float sh = (fogPointShadow == 1) ? fogPointShadowFactor(p) : 1.0;
+                            float phase = henyeyGreenstein(dot(viewDirWorld, ldir), g);
+                            lighting += fogPointDiffuse * att * sh * phase * fogLightStrength;
+                        }
+                        float a = 1.0 - exp(-sigma * dt * max(fogIntensity, 0.0));
+                        scatter += trans * a * (fogColor + lighting);
+                        trans *= (1.0 - a);
+                    }
+                    result = result * trans + scatter;
+                }
+            }
+            else
+            {
+                float fogAmount = 1.0 - exp(-max(fogDensity, 0.0) * max(dist - fogStart, 0.0));
+                fogAmount = clamp(fogAmount * fogIntensity, 0.0, 1.0);
+                vec3 toSun = normalize(-sunDirection);
+                float cosTheta = dot(viewDirWorld, toSun);
+                float phase = henyeyGreenstein(cosTheta, clamp(fogAnisotropy, -0.9, 0.9));
+                vec3 scatter = fogColor + sunColor * phase * fogSunStrength;
+                result = mix(result, scatter, fogAmount);
+            }
         }
     }
 

@@ -1127,7 +1127,8 @@ bool convertImageToDxt5(const fs::path &inputPath, const fs::path &outputPath)
     return convertImageToDDS(inputPath, outputPath, ImageImportOptions{});
 }
 
-bool convertAudioToWav(const fs::path &inputPath, const fs::path &outputPath)
+bool convertAudioToWav(const fs::path &inputPath, const fs::path &outputPath,
+                       const AudioImportOptions &options)
 {
     // Decode the source file using miniaudio's ma_decoder, then write
     // a 16-bit PCM WAV.  This guarantees the library copy is in a format
@@ -1201,6 +1202,122 @@ bool convertAudioToWav(const fs::path &inputPath, const fs::path &outputPath)
         return false;
     }
 
+    // ---- Crop ------------------------------------------------------------
+    // Crop bounds are authored in seconds of the source timeline. A cropEnd of
+    // 0 (or less) means "to the end of the clip".
+    const ma_uint64 srcFrames = totalFrames;
+    ma_uint64 startFrame = 0;
+    if (options.cropStart > 0.0f)
+    {
+        const double startSec = static_cast<double>(options.cropStart);
+        startFrame = static_cast<ma_uint64>(startSec * static_cast<double>(sampleRate) + 0.5);
+    }
+    if (startFrame > srcFrames)
+        startFrame = srcFrames;
+
+    ma_uint64 endFrame = srcFrames;
+    if (options.cropEnd > 0.0f)
+    {
+        const double endSec = static_cast<double>(options.cropEnd);
+        const ma_uint64 endByTime =
+            static_cast<ma_uint64>(endSec * static_cast<double>(sampleRate) + 0.5);
+        if (endByTime < endFrame)
+            endFrame = endByTime;
+    }
+    if (endFrame <= startFrame)
+    {
+        std::cerr << "[Audio Import] Crop range is empty for '" << inputPath
+                  << " (start " << options.cropStart << "s, end "
+                  << options.cropEnd << "s)." << std::endl;
+        return false;
+    }
+
+    if (startFrame > 0 || endFrame < srcFrames)
+    {
+        const size_t offsetSamples = static_cast<size_t>(startFrame) * channels;
+        const size_t keptSamples   = static_cast<size_t>(endFrame - startFrame) * channels;
+        std::vector<float> cropped(keptSamples);
+        std::copy(floatSamples.begin() + offsetSamples,
+                  floatSamples.begin() + offsetSamples + keptSamples,
+                  cropped.begin());
+        floatSamples.swap(cropped);
+    }
+
+    const ma_uint64 frameCount = endFrame - startFrame;
+
+    // ---- Gain, fades and normalisation ----------------------------------
+    const float gain = std::max(0.0f, options.volume);
+    const ma_uint64 fadeInFrames = (options.fadeIn > 0.0f)
+        ? std::min<ma_uint64>(frameCount,
+                              static_cast<ma_uint64>(static_cast<double>(options.fadeIn) *
+                                                     static_cast<double>(sampleRate) + 0.5))
+        : 0;
+    const ma_uint64 fadeOutFrames = (options.fadeOut > 0.0f)
+        ? std::min<ma_uint64>(frameCount,
+                              static_cast<ma_uint64>(static_cast<double>(options.fadeOut) *
+                                                     static_cast<double>(sampleRate) + 0.5))
+        : 0;
+
+    for (ma_uint64 f = 0; f < frameCount; ++f)
+    {
+        float g = gain;
+        if (fadeInFrames > 0 && f < fadeInFrames)
+            g *= static_cast<float>(static_cast<double>(f) / static_cast<double>(fadeInFrames));
+        if (fadeOutFrames > 0 && f >= frameCount - fadeOutFrames)
+            g *= static_cast<float>(static_cast<double>(frameCount - f) /
+                                    static_cast<double>(fadeOutFrames));
+        if (g == 1.0f)
+            continue;
+        float *frame = &floatSamples[static_cast<size_t>(f) * channels];
+        for (ma_uint32 c = 0; c < channels; ++c)
+            frame[c] *= g;
+    }
+
+    if (options.normalize)
+    {
+        float peak = 0.0f;
+        for (float s : floatSamples)
+            peak = std::max(peak, std::fabs(s));
+        if (peak > 1e-6f)
+        {
+            const float norm = 1.0f / peak;
+            for (float &s : floatSamples)
+                s *= norm;
+        }
+    }
+
+    // ---- Pitch (resample) -----------------------------------------------
+    // Pitch is a resampling multiplier: the source is read `pitch` frames at a
+    // time, so >1 raises pitch and shortens the clip, <1 lowers pitch and
+    // lengthens it. Linear interpolation avoids hard aliasing steps.
+    ma_uint64 outputFrames = frameCount;
+    const float pitch = std::max(0.01f, options.pitch);
+    if (std::fabs(pitch - 1.0f) > 1e-4f)
+    {
+        outputFrames = static_cast<ma_uint64>(
+            static_cast<double>(frameCount) / static_cast<double>(pitch));
+        if (outputFrames < 1)
+            outputFrames = 1;
+
+        std::vector<float> resampled(static_cast<size_t>(outputFrames) * channels, 0.0f);
+        for (ma_uint64 i = 0; i < outputFrames; ++i)
+        {
+            const double srcPos = static_cast<double>(i) * static_cast<double>(pitch);
+            ma_uint64 i0 = static_cast<ma_uint64>(srcPos);
+            if (i0 >= frameCount)
+                i0 = frameCount - 1;
+            const ma_uint64 i1 = std::min<ma_uint64>(i0 + 1, frameCount - 1);
+            const float frac = static_cast<float>(srcPos - static_cast<double>(i0));
+            const float *a = &floatSamples[static_cast<size_t>(i0) * channels];
+            const float *b = &floatSamples[static_cast<size_t>(i1) * channels];
+            float *dst = &resampled[static_cast<size_t>(i) * channels];
+            for (ma_uint32 c = 0; c < channels; ++c)
+                dst[c] = a[c] + (b[c] - a[c]) * frac;
+        }
+        floatSamples.swap(resampled);
+        totalFrames = outputFrames;
+    }
+
     // Convert float → int16
     const size_t totalSamples = floatSamples.size();
     std::vector<ma_int16> pcmData(totalSamples);
@@ -1262,6 +1379,11 @@ bool convertAudioToWav(const fs::path &inputPath, const fs::path &outputPath)
               << " (" << sampleRate << " Hz, " << channels << " ch, "
               << totalFrames << " frames)" << std::endl;
     return true;
+}
+
+bool convertAudioToWav(const fs::path &inputPath, const fs::path &outputPath)
+{
+    return convertAudioToWav(inputPath, outputPath, AudioImportOptions{});
 }
 // ---------------------------------------------------------------------------
 // Shader reflection
@@ -1357,5 +1479,7 @@ kString builtinShaderResource(const kString &shaderName)
         return "SHADER_MESH_PBR";
     if (shaderName == "Terrain PBR")
         return "SHADER_TERRAIN_PBR";
+    if (shaderName == "Volume")
+        return "SHADER_VOLUME";
     return "";
 }

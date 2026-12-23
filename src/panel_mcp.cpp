@@ -885,11 +885,17 @@ static const char *cinematicPropertyName(AnimTrackProperty p)
 {
     switch (p)
     {
-        case AnimTrackProperty::Position: return "Position";
-        case AnimTrackProperty::Rotation: return "Rotation";
-        case AnimTrackProperty::Scale:    return "Scale";
-        case AnimTrackProperty::LookAt:   return "LookAt";
-        case AnimTrackProperty::Event:    return "Event";
+        case AnimTrackProperty::Position:   return "Position";
+        case AnimTrackProperty::Rotation:   return "Rotation";
+        case AnimTrackProperty::Scale:      return "Scale";
+        case AnimTrackProperty::LookAt:     return "LookAt";
+        case AnimTrackProperty::Event:      return "Event";
+        case AnimTrackProperty::UiX:        return "UiX";
+        case AnimTrackProperty::UiY:        return "UiY";
+        case AnimTrackProperty::UiScale:    return "UiScale";
+        case AnimTrackProperty::UiRotation: return "UiRotation";
+        case AnimTrackProperty::UiOpacity:  return "UiOpacity";
+        case AnimTrackProperty::UiFrame:    return "UiFrame";
     }
     return "Position";
 }
@@ -901,6 +907,12 @@ static bool cinematicPropertyFromName(const std::string &name, AnimTrackProperty
     if (n == "rotation" || n == "rot") { out = AnimTrackProperty::Rotation; return true; }
     if (n == "scale" || n == "scl")    { out = AnimTrackProperty::Scale; return true; }
     if (n == "lookat" || n == "look_at" || n == "la") { out = AnimTrackProperty::LookAt; return true; }
+    if (n == "uix" || n == "ui_x" || n == "ui x") { out = AnimTrackProperty::UiX; return true; }
+    if (n == "uiy" || n == "ui_y" || n == "ui y") { out = AnimTrackProperty::UiY; return true; }
+    if (n == "uiscale" || n == "ui_scale" || n == "ui scale") { out = AnimTrackProperty::UiScale; return true; }
+    if (n == "uirotation" || n == "ui_rotation" || n == "ui rotation") { out = AnimTrackProperty::UiRotation; return true; }
+    if (n == "uiopacity" || n == "ui_opacity" || n == "ui opacity") { out = AnimTrackProperty::UiOpacity; return true; }
+    if (n == "uiframe" || n == "ui_frame" || n == "ui frame") { out = AnimTrackProperty::UiFrame; return true; }
     return false;
 }
 
@@ -959,6 +971,21 @@ static nlohmann::json cinematicRuntimeJson()
     j["cameraUuid"] = s.cameraUuid;
     j["fadeAlpha"] = s.fadeAlpha;
     j["fadeColor"] = nlohmann::json::array({s.fadeColor.x, s.fadeColor.y, s.fadeColor.z});
+
+    // Sampled UI widget values (empty when no cinematic is active).
+    std::vector<kCinematicUiValue> uiVals;
+    getCinematicUiOverrides(uiVals);
+    nlohmann::json uiArr = nlohmann::json::array();
+    for (const auto &v : uiVals)
+    {
+        uiArr.push_back({
+            {"objectUuid", v.objectUuid},
+            {"widgetId", v.widgetId},
+            {"channel", v.channel},
+            {"value", v.value}
+        });
+    }
+    j["uiOverrides"] = uiArr;
     return j;
 }
 
@@ -987,6 +1014,11 @@ static nlohmann::json cinematicDocJson(const AnimationDoc &doc)
         tj["objectUuid"] = t.objectUuid;
         tj["objectName"] = t.objectName;
         tj["property"] = cinematicPropertyName(t.property);
+        if (animTrackPropertyIsUi(t.property))
+        {
+            tj["widgetId"] = t.widgetId;
+            tj["widgetName"] = t.widgetName;
+        }
         nlohmann::json kfs = nlohmann::json::array();
         for (const auto &k : t.keyframes)
         {
@@ -1013,6 +1045,25 @@ static nlohmann::json cinematicDocJson(const AnimationDoc &doc)
         events.push_back(ej);
     }
     j["events"] = events;
+
+    nlohmann::json audio = nlohmann::json::array();
+    for (const auto &a : doc.audioCues)
+    {
+        nlohmann::json aj;
+        aj["time"] = a.time;
+        aj["audioUuid"] = a.audioUuid;
+        aj["audioName"] = a.audioName;
+        aj["audioFile"] = a.audioFile;
+        aj["volume"] = a.volume;
+        aj["loop"] = a.loop;
+        aj["fadeIn"] = a.fadeIn;
+        aj["fadeOut"] = a.fadeOut;
+        aj["crossFadeTargetUuid"] = a.crossFadeTargetUuid;
+        aj["crossFadeTargetFile"] = a.crossFadeTargetFile;
+        aj["crossFadeDuration"] = a.crossFadeDuration;
+        audio.push_back(aj);
+    }
+    j["audio"] = audio;
     j["dirty"] = doc.dirty;
     return j;
 }
@@ -1149,7 +1200,7 @@ static nlohmann::json particleDocSummary(PanelParticle *panel, Manager *manager)
     j["dirty"] = panel->isDirty();
     j["revision"] = panel->getRevision();
     j["document"] = panel->getDocument().toJson();
-    const bool previewMode = manager && manager->activeMode == Manager::EditorMode::ParticlePreview;
+    const bool previewMode = manager && manager->particlePreviewActive;
     j["previewMode"] = previewMode;
     j["previewPlaying"] = panel->isPreviewPlaying();
     j["previewTime"] = panel->getPreviewTime();
@@ -2091,8 +2142,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         material["params"] = {
             {"albedoMap", textureUuid},
             {"normalMap", ""},
-            {"metallicRoughnessMap", ""},
-            {"aoMap", ""},
+            {"metalRoughAOMap", ""},
             {"emissiveMap", ""},
             {"specularMap", ""},
             {"glossinessMap", ""},
@@ -2505,6 +2555,22 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                 fx.fogColorB = color[2].get<float>();
             }
         }
+        if (command.arguments.contains("fogVolumetric"))
+            fx.fogVolumetric = command.arguments.value("fogVolumetric", fx.fogVolumetric);
+        if (command.arguments.contains("fogNoiseScale"))
+            fx.fogNoiseScale = command.arguments.value("fogNoiseScale", fx.fogNoiseScale);
+        if (command.arguments.contains("fogNoiseStrength"))
+            fx.fogNoiseStrength = command.arguments.value("fogNoiseStrength", fx.fogNoiseStrength);
+        if (command.arguments.contains("fogNoiseSpeed"))
+            fx.fogNoiseSpeed = command.arguments.value("fogNoiseSpeed", fx.fogNoiseSpeed);
+        if (command.arguments.contains("fogHeightFalloff"))
+            fx.fogHeightFalloff = command.arguments.value("fogHeightFalloff", fx.fogHeightFalloff);
+        if (command.arguments.contains("fogMaxDistance"))
+            fx.fogMaxDistance = command.arguments.value("fogMaxDistance", fx.fogMaxDistance);
+        if (command.arguments.contains("fogSteps"))
+            fx.fogSteps = command.arguments.value("fogSteps", fx.fogSteps);
+        if (command.arguments.contains("fogLightStrength"))
+            fx.fogLightStrength = command.arguments.value("fogLightStrength", fx.fogLightStrength);
         if (command.arguments.contains("refraction"))
             fx.refraction = command.arguments.value("refraction", fx.refraction);
         if (command.arguments.contains("refractionStrength"))
@@ -2671,6 +2737,14 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                   {"fogAnisotropy", fx.fogAnisotropy},
                   {"fogSunStrength", fx.fogSunStrength},
                   {"fogColor", {fx.fogColorR, fx.fogColorG, fx.fogColorB}},
+                  {"fogVolumetric", fx.fogVolumetric},
+                  {"fogNoiseScale", fx.fogNoiseScale},
+                  {"fogNoiseStrength", fx.fogNoiseStrength},
+                  {"fogNoiseSpeed", fx.fogNoiseSpeed},
+                  {"fogHeightFalloff", fx.fogHeightFalloff},
+                  {"fogMaxDistance", fx.fogMaxDistance},
+                  {"fogSteps", fx.fogSteps},
+                  {"fogLightStrength", fx.fogLightStrength},
                   {"refraction", fx.refraction},
                   {"refractionStrength", fx.refractionStrength},
                   {"refractionScale", fx.refractionScale},
@@ -3537,7 +3611,13 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         AnimTrackProperty prop;
         if (!cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
         {
-            error = "'property' must be position, rotation, scale or lookat.";
+            error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity or uiframe.";
+            return false;
+        }
+        const int widgetId = command.arguments.value("widgetId", -1);
+        if (animTrackPropertyIsUi(prop) && widgetId < 0)
+        {
+            error = "UI properties require 'widgetId' (the target widget id in the object's .ui layout).";
             return false;
         }
         if (!command.arguments.contains("time"))
@@ -3547,9 +3627,19 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         const float time = command.arguments.value("time", 0.0f);
         kVec3 value;
-        if (!command.arguments.contains("value") || !readVec3(command.arguments["value"], value))
+        bool valueOk = command.arguments.contains("value") &&
+                       readVec3(command.arguments["value"], value);
+        // UI channels are scalar: accept a plain number as value[0].
+        if (!valueOk && animTrackPropertyIsUi(prop) &&
+            command.arguments.contains("value") &&
+            command.arguments["value"].is_number())
         {
-            error = "Invalid 'value' (expected [x, y, z]).";
+            value = kVec3(command.arguments["value"].get<float>(), 0.0f, 0.0f);
+            valueOk = true;
+        }
+        if (!valueOk)
+        {
+            error = "Invalid 'value' (expected [x, y, z], or a number for UI channels).";
             return false;
         }
         std::string name = command.arguments.value("objectName", std::string());
@@ -3558,12 +3648,26 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         if (name.empty())
             name = uuid;
 
+        std::string widgetName = command.arguments.value("widgetName", std::string());
+        if (animTrackPropertyIsUi(prop) && widgetName.empty())
+        {
+            const kString assetUuid = manager->getObjectUiAsset(uuid);
+            if (!assetUuid.empty())
+            {
+                if (std::shared_ptr<GuiLayout> layout = manager->getGuiLayoutForAsset(assetUuid))
+                {
+                    if (const GuiWidget *w = layout->findWidget(widgetId))
+                        widgetName = w->name;
+                }
+            }
+        }
+
         AnimationDoc &doc = panel->getDocumentMutable();
-        doc.addKeyframe(uuid, name, prop, time, value);
+        doc.addKeyframe(uuid, name, prop, time, value, widgetId, widgetName);
         if (command.arguments.contains("easing"))
         {
             const AnimEasing easing = cinematicEasingFromName(command.arguments.value("easing", std::string()));
-            if (AnimTrack *track = doc.findTrack(uuid, prop))
+            if (AnimTrack *track = doc.findTrack(uuid, prop, widgetId))
             {
                 for (auto &kf : track->keyframes)
                 {
@@ -3583,6 +3687,11 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             {"time", time},
             {"value", nlohmann::json::array({value.x, value.y, value.z})}
         };
+        if (animTrackPropertyIsUi(prop))
+        {
+            result["widgetId"] = widgetId;
+            result["widgetName"] = widgetName;
+        }
         return true;
     }
 
@@ -3614,7 +3723,13 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         if (!command.arguments.contains("property") ||
             !cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
         {
-            error = "'property' must be position, rotation, scale or lookat.";
+            error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity or uiframe.";
+            return false;
+        }
+        const int widgetId = command.arguments.value("widgetId", -1);
+        if (animTrackPropertyIsUi(prop) && widgetId < 0)
+        {
+            error = "UI properties require 'widgetId'.";
             return false;
         }
         if (!command.arguments.contains("time"))
@@ -3624,7 +3739,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         const float time = command.arguments.value("time", 0.0f);
         AnimationDoc &doc = panel->getDocumentMutable();
-        AnimTrack *track = doc.findTrack(uuid, prop);
+        AnimTrack *track = doc.findTrack(uuid, prop, widgetId);
         if (track == nullptr)
         {
             error = "Track not found.";
@@ -3672,11 +3787,17 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             error = "Provide 'objectUuid' and a valid 'property'.";
             return false;
         }
+        const int widgetId = command.arguments.value("widgetId", -1);
+        if (animTrackPropertyIsUi(prop) && widgetId < 0)
+        {
+            error = "UI properties require 'widgetId'.";
+            return false;
+        }
         AnimationDoc &doc = panel->getDocumentMutable();
         bool removed = false;
         for (auto it = doc.tracks.begin(); it != doc.tracks.end(); ++it)
         {
-            if (it->objectUuid == uuid && it->property == prop)
+            if (it->objectUuid == uuid && it->property == prop && it->widgetId == widgetId)
             {
                 doc.tracks.erase(it);
                 removed = true;
@@ -4082,7 +4203,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         if (preview)
         {
             showPanel.particleEditor = true;
-            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath.string(), ".particle");
+            manager->setParticlePreviewEnabled(true);
             manager->updateParticlePreview(0.0f);
         }
         result = particleDocSummary(panel, manager);
@@ -4108,7 +4229,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             panel->getDocumentMutable().name = command.arguments.value("name", std::string());
             panel->markDirty();
         }
-        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+        if (manager->particlePreviewActive)
         {
             manager->updateParticlePreview(0.0f);
         }
@@ -4224,7 +4345,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         if (changed)
             panel->markDirty();
-        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+        if (manager->particlePreviewActive)
             manager->updateParticlePreview(0.0f);
         result = particleDocSummary(panel, manager);
         return true;
@@ -4269,7 +4390,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
                 return false;
             }
         }
-        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+        if (manager->particlePreviewActive)
             manager->updateParticlePreview(0.0f);
         result = particleDocSummary(panel, manager);
         result["index"] = index;
@@ -4295,7 +4416,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             error = "Invalid emitter index.";
             return false;
         }
-        if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+        if (manager->particlePreviewActive)
             manager->updateParticlePreview(0.0f);
         result = particleDocSummary(panel, manager);
         return true;
@@ -4318,9 +4439,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         if (action == "show" || action == "play")
         {
             showPanel.particleEditor = true;
-            if (manager->activeMode != Manager::EditorMode::ParticlePreview)
-                manager->setEditorMode(Manager::EditorMode::ParticlePreview,
-                                       panel->getFilePath(), ".particle");
+            if (!manager->particlePreviewActive)
+                manager->setParticlePreviewEnabled(true);
             manager->updateParticlePreview(0.0f);
             if (action == "play")
                 panel->setPreviewPlaying(true);
@@ -4376,11 +4496,18 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             error = "Select a scene object (or pass uuid) to attach the particle system to.";
             return false;
         }
+        const kString particleAssetUuid = manager->findAssetUuidByFilePath(panel->getFilePath());
+        if (!particleAssetUuid.empty())
+            manager->setObjectParticleAsset(object->getUuid(), particleAssetUuid);
         std::vector<kParticle> emitters = panel->buildRuntimeEmitters();
         auto &particles = object->getParticles();
         particles.clear();
         for (kParticle &p : emitters)
+        {
+            if (!particleAssetUuid.empty())
+                p.uuid = object->getUuid() + "_" + p.uuid;
             object->addParticle(p);
+        }
         manager->projectSaved = false;
         manager->refreshWindowTitle();
         if (manager->panelHierarchy)

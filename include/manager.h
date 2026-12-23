@@ -50,6 +50,7 @@
 #include "panel_animation.h"
 #include "panel_particle.h"
 #include "panel_gui.h"
+#include "gui_animation.h"
 #include <kemena/lighting_baker.h>
 
 #ifdef _WIN32
@@ -179,6 +180,7 @@ struct AnimatorGraph;
 // is included *from* panel_gui.h (before GuiLayout is defined), so the UI
 // layout cache can only refer to it through the forward declaration.
 struct GuiLayout;
+struct GuiWidget;
 
 /**
  * @brief A named bone-mask group authored on a mesh asset.
@@ -299,6 +301,8 @@ public:
 
     /** @brief Returns the shared screen-space post shader, loading it on first use. */
     kShader *getScreenPostShader();
+    /** @brief Returns the unlit textured-quad shader used by 3D GUI panels. */
+    kShader *getWorldUiShader();
 
     /** @brief Persists the screen-space post settings for the current project. */
     void saveScreenEffectsSettings(const kRenderer::kScreenPostSettings &settings);
@@ -375,6 +379,18 @@ public:
     void createAudioListener();
     void createParticle();
     void createDecal();
+
+    /**
+     * @brief Creates a scene object that displays an Ingame UI (.ui) layout.
+     *
+     * Mirrors dropping a .ui asset from the Project panel into the scene: the
+     * new object is bound to the .ui asset so the Game panel renders that
+     * layout while the object is active. No .ui asset is created on disk.
+     *
+     * @param uiAssetUuid .ui asset UUID to display. When empty, the .ui asset
+     *                    currently selected in the Project panel is used.
+     */
+    void createUiObject(const kString &uiAssetUuid = "");
 
     // --- Lighting / probes --------------------------------------------------
     void createLightProbeGroup();
@@ -509,10 +525,35 @@ public:
         std::vector<std::string> layers; ///< Ordered list of user-defined physics layers.
     };
 
+    /**
+     * @brief One named native OS cursor.
+     *
+     * Each platform slot stores a cursor image path (relative to the project
+     * Assets folder when possible, so it is packaged with the game). Windows
+     * supports .ico/.png/.bmp, the other platforms .png/.bmp. The native OS
+     * cursor is rendered by the operating system, not the engine.
+     */
+    struct CursorDef
+    {
+        std::string name;    ///< Cursor name scripts/logic graphs refer to.
+        std::string windows; ///< Windows cursor file (.ico / .png / .bmp).
+        std::string mac;     ///< macOS cursor file (.png / .bmp).
+        std::string linux;   ///< Linux cursor file (.png / .bmp).
+        std::string android; ///< Android cursor file (.png / .bmp).
+        std::string ios;     ///< iOS cursor file (.png / .bmp).
+    };
+
+    /** @brief Project native OS cursor definitions (Project Settings -> Cursors). */
+    struct CursorSettings
+    {
+        std::vector<CursorDef> cursors; ///< Ordered list of named cursors.
+    };
+
     PublishSettings publishSettings;
     InputSettings inputSettings;
     TagSettings tagSettings;
     LayerSettings layerSettings;
+    CursorSettings cursorSettings;
     kInputManager *inputManager = nullptr; ///< Named input manager for Play mode (owned by Manager).
     bool showPublishDialog = false;
     bool showProjectSettings = false;
@@ -590,6 +631,20 @@ public:
     /** @brief Saves the project's physics-layer list to config. */
     void saveLayerSettings();
 
+    // --- Native OS cursors -------------------------------------------------
+
+    /** @brief Loads the project's named cursor definitions from config. */
+    void loadCursorSettings();
+
+    /** @brief Saves the project's named cursor definitions to config. */
+    void saveCursorSettings();
+
+    /**
+     * @brief Registers the loaded cursor definitions with the SDK cursor manager
+     *        (base path = project Assets folder) so scripts can select them by name.
+     */
+    void applyCursorSettings();
+
     /**
      * @brief Adds a tag to the project's tag list (deduplicated, non-empty).
      * @param name New tag name.
@@ -629,6 +684,8 @@ public:
 
     /// Pending request to show the Cinematic Editor panel.
     bool pendingOpenAnimationEditor = false;
+    /// Pending request to show the Particle Editor panel (consumed by main.cpp).
+    bool pendingOpenParticleEditor = false;
 
     // --- Navigation baking --------------------------------------------------
     void bakeNavMesh(kObject *navObj);
@@ -640,6 +697,7 @@ public:
     // --- Asset creation -----------------------------------------------------
     void selectProjectAssetByPath(const fs::path &filePath);
     void createNewMaterial();
+    void createNewVolumeMaterial();
     void createNewFolder();
     void createNewShader();
     void createNewRawShader();
@@ -904,6 +962,30 @@ public:
     bool isAudioPreviewPlaying() const;
     bool isAudioAssetPreviewPlaying() const;
 
+    /**
+     * @brief Resolves an audio asset UUID to a playable filesystem path.
+     *
+     * Public wrapper over the private resolver so panels (particle editor,
+     * cinematic editor) can populate runtime paths when authoring audio cues.
+     */
+    fs::path resolveAudioAssetPath(const kString &audioUuid);
+
+    // --- Global audio volume settings ---------------------------------------
+    float globalVolume      = 1.0f; ///< Master output volume.
+    float globalSoundVolume = 1.0f; ///< Sound effects volume (includes UI sounds).
+    float globalMusicVolume = 1.0f; ///< Music volume (not applied to UI sounds).
+
+    /**
+     * @brief Plays a project audio asset once as a 2D UI sound.
+     *
+     * Output volume is globalVolume * globalSoundVolume; globalMusicVolume is
+     * intentionally ignored.
+     */
+    void playUiSound(const kString &audioUuid);
+
+    kAudioManager *uiSoundManager = nullptr;
+    std::unordered_map<kString, kAudio *> uiSoundClips;
+
     // --- In-game audio (runtime playback during Game panel play) ------------
     /**
      * @brief Tracks a loaded game-audio clip together with its owning object
@@ -914,10 +996,21 @@ public:
         kAudio  *clip   = nullptr;  ///< Loaded audio clip.
         kObject *object = nullptr;  ///< Owning scene object (for position updates).
         bool     spatialize = false; ///< Whether 3D spatialization is enabled.
+        float    volume     = 1.0f;  ///< Base volume (kept for cross-fade re-application).
+        float    pitch      = 1.0f;  ///< Pitch (kept for cross-fade re-application).
+        bool     loop       = false; ///< Looping flag (kept for cross-fade re-application).
+        int      attenuationModel = 2;
+        float    minDistance = 1.0f;
+        float    maxDistance = 100.0f;
+        float    fadeOut    = 0.0f;  ///< Fade-out duration used when playback stops.
+        kString  crossFadeTarget;    ///< Audio asset UUID to cross-fade to at clip end.
+        float    crossFadeDuration = 0.0f;
+        bool     crossFaded = false; ///< True once the cross-fade target was started.
     };
 
     kAudioManager          *gameAudioManager = nullptr;
     std::vector<GameAudioEntry> gameAudioEntries;    ///< All audio clips started for the current play session.
+    std::vector<kAudio *>   gameAudioRetired;        ///< Clips fading out after a stop/cross-fade (reclaimed later).
     bool                    gameAudioHasSpatial = false; ///< True if any game audio entry uses 3D spatialization.
 
     /**
@@ -986,6 +1079,104 @@ public:
     /** @brief Returns the .ui asset UUID shown by a scene object ("" when none). */
     kString getObjectUiAsset(const kString& objectUuid) const;
 
+    // --- Particle (.particle) objects ----------------------------------------
+    /**
+     * @brief Returns the scene-object UUID -> .particle asset UUID registry.
+     *
+     * Particle emitter properties are authored in the Particle Editor, not in
+     * the Inspector. A scene object only stores a link to its .particle asset;
+     * the runtime descriptors on the object are rebuilt from that file. The
+     * registry is round-tripped through the world file as an extra
+     * "particle_asset" key per object (like the .ui link).
+     */
+    const std::unordered_map<kString, kString>& getObjectParticleAssets() const;
+
+    /** @brief Records (or clears, with an empty UUID) the .particle asset an object plays. */
+    void setObjectParticleAsset(const kString& objectUuid, const kString& particleAssetUuid);
+
+    /** @brief Returns the .particle asset UUID played by a scene object ("" when none). */
+    kString getObjectParticleAsset(const kString& objectUuid) const;
+
+    /** @brief Clears the whole .particle object registry (called on world load/reset). */
+    void clearObjectParticleAssets();
+
+    /** @brief Finds the project asset UUID for an asset file path ("" when unknown). */
+    kString findAssetUuidByFilePath(const std::string& filePath) const;
+
+    /** @brief Builds the runtime emitters of a .particle asset ("" / empty on failure). */
+    std::vector<kParticle> buildParticleEmittersFromAsset(const kString& particleAssetUuid);
+
+    /**
+     * @brief Replaces an object's particle components with the asset's emitters.
+     *
+     * Used when a .particle file is saved in the Particle Editor so scene
+     * objects linked to it pick up the new emitter parameters immediately.
+     */
+    bool refreshObjectParticlesFromAsset(const kString& objectUuid);
+
+    /** @brief Re-syncs every scene object linked to @p particleAssetUuid from its file. */
+    void refreshParticleAsset(const kString& particleAssetUuid);
+
+    /** @brief Re-syncs every linked scene object's particle components from its asset. */
+    void refreshAllObjectParticlesFromAssets();
+
+    /** @brief Opens a .particle asset in the Particle Editor and shows its panel. */
+    void openParticleAssetInEditor(const kString& particleAssetUuid);
+
+    /** @brief Called after the Particle Editor writes a .particle file to disk. */
+    void onParticleAssetSaved(const std::string& filePath);
+
+    /** @brief Presentation/interaction options for an Ingame UI object. */
+    struct UiObjectSettings
+    {
+        bool  worldSpace       = false; ///< Render the layout on a 3D plane in the scene.
+        bool  interactive      = true;  ///< Project Game-view pointer events onto the plane.
+        float pixelsPerUnit    = 512.0f;///< Render-target pixels per world unit.
+        bool  canvasBackground = false; ///< Fill the panel with the layout's canvasColor.
+    };
+
+    /** @brief Returns the 3D-GUI settings for a UI object (defaults when unset). */
+    UiObjectSettings getUiObjectSettings(const kString& objectUuid) const;
+
+    /** @brief Stores the 3D-GUI settings for a UI object. */
+    void setUiObjectSettings(const kString& objectUuid, const UiObjectSettings& settings);
+
+    // --- Runtime UI text and typewriter effect ------------------------------
+    /**
+     * @brief Sets a per-instance runtime text override for one widget.
+     *
+     * The .ui asset itself is not modified. Any active typewriter effect on the
+     * widget is cancelled, so the new text is shown in full; call
+     * playUiTypewriter() afterwards to animate it.
+     */
+    bool setUiWidgetText(const kString& objectUuid, int widgetId, const std::string& text);
+
+    /** @brief Starts (or restarts) the typewriter effect for a Text widget. */
+    bool playUiTypewriter(const kString& objectUuid, int widgetId);
+
+    /** @brief Reveals the full text of a Text widget immediately. */
+    bool completeUiTypewriter(const kString& objectUuid, int widgetId);
+
+    /** @brief True while a typewriter effect is actively revealing text. */
+    bool isUiTypewriterPlaying(const kString& objectUuid, int widgetId) const;
+
+    /** @brief Advances all active typewriter effects by @p dt seconds. */
+    void updateUiRuntime(float dt);
+
+    /** @brief Clears script-set text and typewriter state for every UI object. */
+    void clearUiRuntimeState();
+
+    /**
+     * @brief Builds the per-widget text override map for runtime rendering.
+     *
+     * Includes script-set text and the currently revealed typewriter prefix.
+     */
+    void buildUiRuntimeTextMap(const kString& objectUuid,
+                               GuiWidgetRuntimeTextMap& out);
+
+    /** @brief Registers the editor's UI text/typewriter script functions. */
+    void registerUiScriptFunctions();
+
     /** @brief Clears the whole .ui object registry (called on world load/reset). */
     void clearObjectUiAssets();
 
@@ -1042,8 +1233,30 @@ public:
                                const kString &materialUuid = "");
     kMaterial *buildMaterialFromJson(const nlohmann::json &matJson);
     kTexture2D *getProjectTexture(const kString &textureUuid, const kString &uniformName);
+    kTexture3D *getProjectVolume(const kString &volumeUuid, const kString &uniformName);
     bool reimportTexture(const kString &textureUuid);
+    /**
+     * @brief Monotonic counter bumped whenever cached GPU textures are dropped.
+     *
+     * Panels that cache raw texture ids (e.g. the Ingame UI editor) watch this to
+     * invalidate their own caches after a reimport / reload.
+     */
+    uint64_t textureReloadGeneration = 0;
     bool reimportMesh(const kString &meshUuid);
+
+    /**
+     * @brief Re-converts an audio asset into Library/ImportedAssets with its
+     *        current import settings (crop, fades, volume, normalize, pitch).
+     *
+     * Reads the settings from the Library metadata, backed by the git-tracked
+     * import-settings store, regenerates the waveform thumbnail, and drops any
+     * cached preview/UI-sound clip so the next play uses the new WAV.
+     *
+     * @param audioUuid Audio asset UUID as tracked in the asset registry.
+     * @return True when the clip was converted and written successfully.
+     */
+    bool reimportAudio(const kString &audioUuid);
+
     void processPendingMeshReloads();
 
     /**
@@ -1138,6 +1351,7 @@ public:
     kString matPreviewSourceUuid;
 
     std::unordered_map<kString, kTexture2D *> textureCache;
+    std::unordered_map<kString, kTexture3D *> volumeCache;
     std::unordered_map<kString, kShader *> shaderCache;
 
     /** @brief Caches prefab root JSON by prefab UUID for efficient dirty checking. */
@@ -1185,6 +1399,25 @@ public:
     void stopScripts();
     void pollScriptChanges(float dt);
     float scriptWatchTimer = 0.0f;
+
+    /**
+     * @brief Invokes a Button widget's On Click script/logic-graph function.
+     *
+     * Resolves the target object per @ref GuiWidget::actionTarget:
+     *  - Self:       the object owning/displaying the .ui layout (@p uiObjectUuid).
+     *  - Children:   the selected descendant, or the first descendant that
+     *                defines @ref GuiWidget::actionFunctionName.
+     *  - SceneObject: the object recorded in @ref GuiWidget::actionObjectUuid.
+     *
+     * The function must be a zero-argument top-level function in a script
+     * module currently running on the target object (hand-written AngelScript
+     * or the generated script of a logic graph).
+     *
+     * @param widget       Button widget carrying the action descriptor.
+     * @param uiObjectUuid UUID of the scene object displaying the .ui layout.
+     * @return true when a matching function was found and executed successfully.
+     */
+    bool invokeGuiButtonAction(const GuiWidget &widget, const kString &uiObjectUuid);
 
     // Editor path
     fs::path exePath;
@@ -1327,8 +1560,11 @@ public:
     kObject *previewParticleObject = nullptr; ///< Preview-scene object owning the live emitters.
     uint64_t previewParticleRevision = 0;     ///< Last synced PanelParticle revision.
     bool previewParticlesReady = false;        ///< True once preview emitters were registered.
+    bool particlePreviewActive = false;        ///< True while the Particle Editor preview is live.
 
     void setEditorMode(EditorMode mode, const kString &assetPath = "", const kString &assetType = "");
+    /** @brief Enables/disables the standalone Particle Editor preview (outside the World panel). */
+    void setParticlePreviewEnabled(bool enabled);
     void initPreviewWorld();
     void destroyPreviewWorld();
     void framePreviewCamera();
@@ -1468,6 +1704,18 @@ private:
     kGuiManager *gui = nullptr;
     kScene *scene = nullptr;
     kString initialWindowTitle;
+
+    // --- Runtime UI text / typewriter state -------------------------------
+    struct UiWidgetRuntimeState
+    {
+        bool        hasTextOverride = false;
+        std::string textOverride;
+        bool        typewriterPlaying = false;
+        float       typewriterElapsed = 0.0f;
+        std::string typewriterSource;
+    };
+    // UI object UUID -> widget id -> runtime state.
+    std::unordered_map<kString, std::unordered_map<int, UiWidgetRuntimeState>> uiRuntimeWidgets;
 
     // --- Lighting cache persistence ---------------------------------------
     void loadLightingCache();

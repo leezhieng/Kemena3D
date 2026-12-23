@@ -1165,6 +1165,8 @@ void PanelProject::drawThumbnailNode(const Node& currentDir)
 					{ manager->createNewRawShader();  needRefreshList = true; }
 				if (ImGui::MenuItem("Material"))
 					{ manager->createNewMaterial();   needRefreshList = true; }
+				if (ImGui::MenuItem("Volume Material"))
+					{ manager->createNewVolumeMaterial(); needRefreshList = true; }
 				if (ImGui::MenuItem("Script"))
 					{ manager->createNewScript();     needRefreshList = true; }
 				if (ImGui::MenuItem("Logic Graph"))
@@ -1366,4 +1368,3 @@ void PanelProject::drawBreadcrumb()
 		//gui->dummy(kVec2(0.0f, 0.0f));
 	}
 }
-

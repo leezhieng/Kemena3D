@@ -2389,7 +2389,10 @@ nlohmann::json McpServer::buildToolList()
         {"description",
          "Adds or updates a keyframe on the current cinematic. Creates the track "
          "(object + property) when it does not exist. Rotation values are Euler "
-         "degrees; lookat is a world-space point."},
+         "degrees; lookat is a world-space point. The UI channels (uix, uiy, "
+         "uiscale, uirotation, uiopacity) animate a widget inside the .ui layout "
+         "displayed by the object and require 'widgetId'; their scalar value is "
+         "read from value[0]."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
@@ -2397,11 +2400,17 @@ nlohmann::json McpServer::buildToolList()
                     {"description", "Target object UUID (defaults to the selected object)."}}},
                 {"objectName", {{"type", "string"}, {"description", "Optional display name."}}},
                 {"property", {{"type", "string"},
-                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat",
+                                                    "uix", "uiy", "uiscale", "uirotation", "uiopacity",
+                                                    "uiframe"})},
                     {"description", "Animated property."}}},
+                {"widgetId", {{"type", "integer"},
+                    {"description", "Target widget id for UI channels (required when property starts with 'ui')."}}},
+                {"widgetName", {{"type", "string"},
+                    {"description", "Optional widget display name for UI channels."}}},
                 {"time", {{"type", "number"}, {"description", "Keyframe time in seconds."}}},
                 {"value", {{"type", "array"},
-                    {"items", {{"type", "number"}}}, {"description", "[x, y, z] value."}}},
+                    {"items", {{"type", "number"}}}, {"description", "[x, y, z] value (UI channels use x)."}}},
                 {"easing", {{"type", "string"},
                     {"description", "Linear, Step, Ease In, Ease Out, Ease In/Out, Cubic In, Cubic Out, Cubic In/Out, Sine In, Sine Out or Sine In/Out."}}}}},
             {"required", nlohmann::json::array({"property", "time", "value"})},
@@ -2412,13 +2421,16 @@ nlohmann::json McpServer::buildToolList()
     tools.push_back({
         {"name", "kemena_cinematic_remove_keyframe"},
         {"title", "Remove Cinematic Keyframe"},
-        {"description", "Removes the keyframe nearest 'time' from a track."},
+        {"description", "Removes the keyframe nearest 'time' from a track. UI tracks also need 'widgetId'."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
                 {"objectUuid", {{"type", "string"}, {"description", "Target object UUID (defaults to selection)."}}},
                 {"property", {{"type", "string"},
-                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})}}},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat",
+                                                    "uix", "uiy", "uiscale", "uirotation", "uiopacity",
+                                                    "uiframe"})}}},
+                {"widgetId", {{"type", "integer"}, {"description", "Target widget id for UI channels."}}},
                 {"time", {{"type", "number"}, {"description", "Keyframe time."}}}}},
             {"required", nlohmann::json::array({"property", "time"})},
             {"additionalProperties", false}}},
@@ -2428,13 +2440,16 @@ nlohmann::json McpServer::buildToolList()
     tools.push_back({
         {"name", "kemena_cinematic_remove_track"},
         {"title", "Remove Cinematic Track"},
-        {"description", "Removes a whole track from the current cinematic."},
+        {"description", "Removes a whole track from the current cinematic. UI tracks also need 'widgetId'."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
                 {"objectUuid", {{"type", "string"}}},
+                {"widgetId", {{"type", "integer"}, {"description", "Target widget id for UI channels."}}},
                 {"property", {{"type", "string"},
-                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat"})}}}}},
+                    {"enum", nlohmann::json::array({"position", "rotation", "scale", "lookat",
+                                                    "uix", "uiy", "uiscale", "uirotation", "uiopacity",
+                                                    "uiframe"})}}}}},
             {"required", nlohmann::json::array({"objectUuid", "property"})},
             {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", true},

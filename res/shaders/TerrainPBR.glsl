@@ -67,7 +67,6 @@ struct SunLight
     float power;
     vec3  direction;
     vec3  diffuse;
-    vec3  specular;
 };
 
 struct PointLight
@@ -78,7 +77,6 @@ struct PointLight
     float linear;
     float quadratic;
     vec3  diffuse;
-    vec3  specular;
 };
 
 struct SpotLight
@@ -88,11 +86,11 @@ struct SpotLight
     vec3  direction;
     float cutOff;
     float outerCutOff;
+    float distance;
     float constant;
     float linear;
     float quadratic;
     vec3  diffuse;
-    vec3  specular;
 };
 
 uniform int        sunLightNum;
@@ -101,6 +99,25 @@ uniform int        pointLightNum;
 uniform PointLight pointLights[32];
 uniform int        spotLightNum;
 uniform SpotLight  spotLights[32];
+
+// Projected light textures (cookies/gobos); same layout as mesh_pbr.glsl.
+#define K_MAX_COOKIE_LIGHTS 3
+uniform int       cookieLightCount;
+uniform vec4      cookieLightInfo[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightPos[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightRight[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightUp[K_MAX_COOKIE_LIGHTS];
+uniform float     cookieTime;
+uniform sampler2D cookieMap0;
+uniform sampler2D cookieMap1;
+uniform sampler2D cookieMap2;
+
+uniform sampler2DArray localShadowMapArray;
+uniform mat4  spotShadowMatrix;
+uniform int   spotShadowLightIndex;
+uniform int   pointShadowLightIndex;
+uniform float pointShadowFar;
+uniform float localShadowResolution;
 
 uniform vec3        sceneAmbient;
 uniform samplerCube skyboxMap;
@@ -760,6 +777,133 @@ vec4 sampleLayerAlbedoArray(int i, vec3 N, float triW, vec2 uvTop)
     return mix(top, side, clamp(triW, 0.0, 1.0));
 }
 
+vec4 sampleLightCookie(int slot, vec2 uv)
+{
+    if (slot == 0) return texture(cookieMap0, uv);
+    if (slot == 1) return texture(cookieMap1, uv);
+    return texture(cookieMap2, uv);
+}
+
+vec3 lightCookieFactor(int type, int index, vec3 worldPos, vec3 lightDir, float outerCos)
+{
+    if (cookieLightCount <= 0)
+        return vec3(1.0);
+    for (int c = 0; c < K_MAX_COOKIE_LIGHTS; ++c)
+    {
+        if (c >= cookieLightCount)
+            break;
+        vec4 info = cookieLightInfo[c];
+        if (int(info.x + 0.5) != type || int(info.y + 0.5) != index)
+            continue;
+
+        vec3 pos   = cookieLightPos[c].xyz;
+        vec3 right = cookieLightRight[c].xyz;
+        vec3 up    = cookieLightUp[c].xyz;
+        float scale = max(info.w, 0.001);
+        vec2 scroll = vec2(cookieLightRight[c].w, cookieLightUp[c].w) * cookieTime;
+        vec2 uv;
+        if (type == 0)
+        {
+            vec3 rel = worldPos - pos;
+            uv = vec2(dot(rel, right), dot(rel, up)) * (scale / 20.0);
+        }
+        else if (type == 1)
+        {
+            vec3 d = normalize(worldPos - pos);
+            uv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5,
+                      acos(clamp(d.y, -1.0, 1.0)) / PI) * scale;
+        }
+        else
+        {
+            vec3 rel = worldPos - pos;
+            float depth = max(dot(rel, normalize(lightDir)), 1e-4);
+            float tanHalf = sqrt(max(1.0 - outerCos * outerCos, 0.0)) / max(outerCos, 1e-4);
+            uv = vec2(dot(rel, right), dot(rel, up)) /
+                 (depth * 2.0 * tanHalf) * scale + 0.5;
+        }
+        uv += scroll;
+        vec4 tex = sampleLightCookie(c, uv);
+        if (info.z > 0.5)
+            return tex.rgb * tex.a;
+        float luma = dot(tex.rgb, vec3(0.2126, 0.7152, 0.0722));
+        return vec3(luma * tex.a);
+    }
+    return vec3(1.0);
+}
+
+float localSpotShadow(int lightIndex, vec3 worldPos, vec3 norm)
+{
+    if (!enableShadow || !receiveShadow || spotShadowLightIndex != lightIndex)
+        return 1.0;
+    vec3 samplePos = worldPos + normalize(norm) * 0.015;
+    vec4 lp = spotShadowMatrix * vec4(samplePos, 1.0);
+    vec3 p = lp.xyz / lp.w;
+    p = p * 0.5 + 0.5;
+    if (p.z > 1.0 || p.z < 0.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0)
+        return 1.0;
+    float bias = shadowBias + 0.0008;
+    vec2 texel = vec2(1.0 / max(localShadowResolution, 1.0));
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x)
+    for (int y = -1; y <= 1; ++y)
+    {
+        float depth = texture(localShadowMapArray,
+                              vec3(p.xy + vec2(x, y) * texel, 0.0)).r;
+        lit += (p.z - bias > depth) ? 0.0 : 1.0;
+    }
+    return lit / 9.0;
+}
+
+float localPointShadow(int lightIndex, vec3 lightPos, vec3 worldPos, vec3 norm)
+{
+    if (!enableShadow || !receiveShadow || pointShadowLightIndex != lightIndex)
+        return 1.0;
+    vec3 samplePos = worldPos + normalize(norm) * 0.015;
+    vec3 toFrag = samplePos - lightPos;
+    float dist = length(toFrag);
+    if (dist <= 0.0001)
+        return 1.0;
+    vec3 d = toFrag / dist;
+    float ax = abs(d.x), ay = abs(d.y), az = abs(d.z);
+    int face; vec2 uv; float major;
+    if (ax >= ay && ax >= az)
+    {
+        major = ax;
+        if (d.x > 0.0) { face = 0; uv = vec2(0.5 + 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 1; uv = vec2(0.5 - 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+    }
+    else if (ay >= az)
+    {
+        major = ay;
+        if (d.y > 0.0) { face = 2; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.z / major); }
+        else           { face = 3; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 - 0.5 * d.z / major); }
+    }
+    else
+    {
+        major = az;
+        if (d.z > 0.0) { face = 4; uv = vec2(0.5 - 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 5; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+    }
+    float axisDist = major * dist;
+    if (axisDist <= 0.0001 || axisDist >= pointShadowFar)
+        return 1.0;
+    const float nearZ = 0.05;
+    float z = (pointShadowFar + nearZ) / (pointShadowFar - nearZ)
+            - (2.0 * pointShadowFar * nearZ) / ((pointShadowFar - nearZ) * axisDist);
+    float current = z * 0.5 + 0.5;
+    float bias = shadowBias + 0.001;
+    vec2 texel = vec2(1.0 / max(localShadowResolution, 1.0));
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x)
+    for (int y = -1; y <= 1; ++y)
+    {
+        float depth = texture(localShadowMapArray,
+                              vec3(uv + vec2(x, y) * texel, float(1 + face))).r;
+        lit += (current - bias > depth) ? 0.0 : 1.0;
+    }
+    return lit / 9.0;
+}
+
 // ===========================================================================
 // main()
 // ===========================================================================
@@ -945,18 +1089,24 @@ void main()
         {
             vec3 l = normalize(-sunLights[i].direction);
             vec3 radiance = sunLights[i].diffuse * sunLights[i].power;
-            Lo += calcPhong(albedo, material.shininess, N, v, l, radiance) *
-                  (1.0 - shadow);
+            vec3 contrib = calcPhong(albedo, material.shininess, N, v, l, radiance) *
+                           (1.0 - shadow);
+            contrib *= lightCookieFactor(0, i, v_worldPos, sunLights[i].direction, 0.0);
+            Lo += contrib;
         }
 
         for (int i = 0; i < pointLightNum; i++)
         {
             vec3 l = normalize(pointLights[i].position - v_worldPos);
             float dist = length(pointLights[i].position - v_worldPos);
-            float att  = 1.0 / (pointLights[i].constant + pointLights[i].linear * dist +
-                                pointLights[i].quadratic * dist * dist);
-            Lo += calcPhong(albedo, material.shininess, N, v, l,
-                            pointLights[i].diffuse * att);
+            float att  = pointLights[i].power /
+                         (pointLights[i].constant + pointLights[i].linear * dist +
+                          pointLights[i].quadratic * dist * dist);
+            vec3 contrib = calcPhong(albedo, material.shininess, N, v, l,
+                                     pointLights[i].diffuse * att);
+            contrib *= lightCookieFactor(1, i, v_worldPos, vec3(0.0), 0.0);
+            contrib *= localPointShadow(i, pointLights[i].position, v_worldPos, N);
+            Lo += contrib;
         }
 
         for (int i = 0; i < spotLightNum; i++)
@@ -966,10 +1116,21 @@ void main()
             float eps   = spotLights[i].cutOff - spotLights[i].outerCutOff;
             float intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
             float dist   = length(spotLights[i].position - v_worldPos);
-            float att    = 1.0 / (spotLights[i].constant + spotLights[i].linear * dist +
-                                  spotLights[i].quadratic * dist * dist);
-            Lo += calcPhong(albedo, material.shininess, N, v, l,
-                            spotLights[i].diffuse * att * intens);
+            float rangeAtt = 1.0;
+            if (spotLights[i].distance > 0.0)
+            {
+                float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+                rangeAtt = x * x;
+            }
+            float att    = spotLights[i].power * rangeAtt /
+                           (spotLights[i].constant + spotLights[i].linear * dist +
+                            spotLights[i].quadratic * dist * dist);
+            vec3 contrib = calcPhong(albedo, material.shininess, N, v, l,
+                                     spotLights[i].diffuse * att * intens);
+            contrib *= lightCookieFactor(2, i, v_worldPos, spotLights[i].direction,
+                                         spotLights[i].outerCutOff);
+            contrib *= localSpotShadow(i, v_worldPos, N);
+            Lo += contrib;
         }
 
         color = ambient + Lo;
@@ -987,8 +1148,10 @@ void main()
         {
             vec3 l = normalize(-sunLights[i].direction);
             vec3 radiance = sunLights[i].diffuse * sunLights[i].power;
-            Lo += calcPBR(albedo, metallic, roughness, F0, N, v, l, radiance) *
-                  (1.0 - shadow);
+            vec3 contrib = calcPBR(albedo, metallic, roughness, F0, N, v, l, radiance) *
+                           (1.0 - shadow);
+            contrib *= lightCookieFactor(0, i, v_worldPos, sunLights[i].direction, 0.0);
+            Lo += contrib;
         }
 
         // Point lights
@@ -996,10 +1159,14 @@ void main()
         {
             vec3 l = normalize(pointLights[i].position - v_worldPos);
             float dist = length(pointLights[i].position - v_worldPos);
-            float att  = 1.0 / (pointLights[i].constant + pointLights[i].linear * dist +
-                                pointLights[i].quadratic * dist * dist);
-            Lo += calcPBR(albedo, metallic, roughness, F0, N, v, l,
-                          pointLights[i].diffuse * att);
+            float att  = pointLights[i].power /
+                         (pointLights[i].constant + pointLights[i].linear * dist +
+                          pointLights[i].quadratic * dist * dist);
+            vec3 contrib = calcPBR(albedo, metallic, roughness, F0, N, v, l,
+                                   pointLights[i].diffuse * att);
+            contrib *= lightCookieFactor(1, i, v_worldPos, vec3(0.0), 0.0);
+            contrib *= localPointShadow(i, pointLights[i].position, v_worldPos, N);
+            Lo += contrib;
         }
 
         // Spot lights
@@ -1010,10 +1177,21 @@ void main()
             float eps   = spotLights[i].cutOff - spotLights[i].outerCutOff;
             float intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
             float dist   = length(spotLights[i].position - v_worldPos);
-            float att    = 1.0 / (spotLights[i].constant + spotLights[i].linear * dist +
-                                  spotLights[i].quadratic * dist * dist);
-            Lo += calcPBR(albedo, metallic, roughness, F0, N, v, l,
-                          spotLights[i].diffuse * att * intens);
+            float rangeAtt = 1.0;
+            if (spotLights[i].distance > 0.0)
+            {
+                float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+                rangeAtt = x * x;
+            }
+            float att    = spotLights[i].power * rangeAtt /
+                           (spotLights[i].constant + spotLights[i].linear * dist +
+                            spotLights[i].quadratic * dist * dist);
+            vec3 contrib = calcPBR(albedo, metallic, roughness, F0, N, v, l,
+                                   spotLights[i].diffuse * att * intens);
+            contrib *= lightCookieFactor(2, i, v_worldPos, spotLights[i].direction,
+                                         spotLights[i].outerCutOff);
+            contrib *= localSpotShadow(i, v_worldPos, N);
+            Lo += contrib;
         }
 
         // ----- Ambient ------------------------------------------------------

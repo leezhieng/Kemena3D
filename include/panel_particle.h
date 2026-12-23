@@ -137,10 +137,23 @@ struct ParticleEmitterDef
     float spriteFps     = 0.0f;
     bool  spriteAnimate = true;
     bool  spriteRandomFrame = true;
+    // Optional crop rectangle selecting a sub-region of the sprite sheet
+    // texture. Normalized (u0, v0, u1, v1) in 0..1 texture space; the
+    // Columns x Rows grid is laid out inside this rectangle.
+    bool  spriteCropEnabled = false;
+    float spriteCropRect[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
     float meshScale     = 1.0f;
     float trailWidth    = 0.05f;
     float trailTime     = 0.3f;
     int   trailSegments = 8;
+
+    // Audio — sound effect played when the emitter (re)starts its cycle.
+    std::string audioUuid;          ///< Project audio asset UUID.
+    std::string audioPath;          ///< Resolved audio file path.
+    float audioVolume  = 1.0f;      ///< Playback volume (0 = silent, 1 = full).
+    bool  audioLoop    = false;     ///< Loop the sound while the emitter runs.
+    float audioFadeIn  = 0.0f;      ///< Fade-in duration in seconds.
+    float audioFadeOut = 0.0f;      ///< Fade-out duration in seconds.
 
     // Physics
     bool  physicsEnabled = false;
@@ -181,6 +194,28 @@ struct ParticleDoc
     void fromJson(const nlohmann::json& j);
 };
 
+/**
+ * @brief Parse a .particle file from disk into @p out.
+ * @return false when the file cannot be opened or parsed.
+ */
+bool loadParticleDocFromFile(const std::string& path, ParticleDoc& out);
+
+/**
+ * @brief Convert a ParticleDoc into runtime kParticle emitter descriptors.
+ *
+ * Standalone form of PanelParticle::buildRuntimeEmitters(), used by consumers
+ * that play .particle assets outside a scene (e.g. the in-game UI Particle
+ * widget).
+ *
+ * @param doc              Document to convert.
+ * @param resolveMeshPath  Optional resolver mapping mesh asset UUID -> file path.
+ * @param resolveAudioPath Optional resolver mapping audio asset UUID -> file path.
+ */
+std::vector<kParticle> buildParticleRuntimeEmitters(
+    const ParticleDoc& doc,
+    const std::function<std::string(const std::string&)>& resolveMeshPath = {},
+    const std::function<std::string(const std::string&)>& resolveAudioPath = {});
+
 // ===========================================================================
 // Particle Editor Panel
 // ===========================================================================
@@ -201,6 +236,9 @@ public:
     /** @brief Logical size of the embedded preview window (set while drawing). */
     int   previewWidth  = 0;
     int   previewHeight = 0;
+
+    /** @brief User-chosen preview viewport height in pixels (0 = automatic default). */
+    float previewViewportHeight = 0.0f;
 
     PanelParticle(kGuiManager* setGui, Manager* setManager);
 

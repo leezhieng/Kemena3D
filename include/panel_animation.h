@@ -2,10 +2,18 @@
 #include "kemena/kemena.h"
 #include "manager.h"
 #include "scene_state_snapshot.h"
+#include "gui_animation.h"
+#include <memory>
 #include <string>
 #include <vector>
 #include <filesystem>
 #include <unordered_map>
+
+// Declared here (instead of including panel_gui.h) so this header can be
+// included from manager.h without an include cycle; the .cpp sees the full
+// definitions through manager.h.
+struct GuiWidget;
+struct GuiLayout;
 
 using namespace kemena;
 namespace fs = std::filesystem;
@@ -48,6 +56,12 @@ struct AnimKeyframe
 
 /**
  * @brief Type of property being animated on a track.
+ *
+ * The first five animate a scene object's transform (or trigger script events).
+ * The Ui* channels animate a single widget inside the .ui layout displayed by a
+ * UI scene object; the track carries the widget id and the value is the
+ * widget's new field value (reference units for X/Y, degrees for Rotation,
+ * 0..1 for Opacity).
  */
 enum class AnimTrackProperty
 {
@@ -55,8 +69,22 @@ enum class AnimTrackProperty
     Rotation,
     Scale,
     LookAt, ///< Camera look-at target (world position).
-    Event   ///< Special track for script-trigger events.
+    Event,  ///< Special track for script-trigger events.
+    UiX,        ///< Widget x in reference units.
+    UiY,        ///< Widget y in reference units.
+    UiScale,    ///< Uniform widget scale.
+    UiRotation, ///< Widget rotation in degrees.
+    UiOpacity,  ///< Widget opacity (0..1), multiplies the subtree.
+    UiFrame     ///< Image flipbook spritesheet frame (0 .. columns*rows-1).
 };
+
+/** @brief True for the UI widget channels (UiX..UiOpacity). */
+bool animTrackPropertyIsUi(AnimTrackProperty p);
+
+/**
+ * @brief Channel index for a UI track property (matches GuiWidgetChannel), or -1.
+ */
+int animTrackUiChannel(AnimTrackProperty p);
 
 /**
  * @brief A single event keyframe that calls a script function.
@@ -71,14 +99,40 @@ struct AnimEventKeyframe
 };
 
 /**
- * @brief A property track belonging to one scene object.
+ * @brief A timed audio cue played by the cinematic player.
+ *
+ * Supports fade-in/out durations and an optional cross-fade to a target clip
+ * once the primary clip has finished playing.
+ */
+struct AnimAudioCue
+{
+    float       time        = 0.0f; ///< Timeline time (seconds) at which the cue fires.
+    std::string audioUuid;          ///< Project audio asset UUID.
+    std::string audioName;          ///< Display name of the clip.
+    std::string audioFile;          ///< Resolved audio path (stored relative to the project).
+    float       volume      = 1.0f; ///< Playback volume (0 = silent, 1 = full).
+    bool        loop        = false;///< Loop the clip (ignored when cross-fading).
+    float       fadeIn      = 0.0f; ///< Fade-in duration in seconds.
+    float       fadeOut     = 0.0f; ///< Fade-out duration when the cinematic ends.
+    std::string crossFadeTargetUuid;///< Audio asset UUID to cross-fade to at clip end.
+    std::string crossFadeTargetFile;///< Resolved path of the cross-fade target.
+    float       crossFadeDuration = 0.0f; ///< Cross-fade duration in seconds.
+};
+
+/**
+ * @brief A property track belonging to one scene object (or one UI widget).
  */
 struct AnimTrack
 {
     std::string          objectUuid;       ///< Scene object UUID (or "self").
     std::string          objectName;       ///< Display name.
     AnimTrackProperty    property   = AnimTrackProperty::Position;
+    int                  widgetId   = -1;  ///< UI track: target widget id in the object's .ui layout.
+    std::string          widgetName;       ///< UI track: widget display name.
     std::vector<AnimKeyframe> keyframes;   ///< Sorted by time.
+
+    /** @brief True when this track animates a UI widget rather than the scene object. */
+    bool isUi() const { return animTrackPropertyIsUi(property); }
 };
 
 // ===========================================================================
@@ -98,6 +152,7 @@ struct AnimationDoc
     float       fps      = 30.0f; ///< Timeline frames-per-second display.
     std::vector<AnimTrack> tracks; ///< Per-object per-property tracks.
     std::vector<AnimEventKeyframe> events; ///< Global event keyframes.
+    std::vector<AnimAudioCue> audioCues; ///< Timed audio cues (fades / cross-fades).
 
     // ---- Cinematic presentation ------------------------------------------
     std::string cameraUuid;                ///< Camera object to switch to (empty = keep the game camera).
@@ -122,16 +177,24 @@ struct AnimationDoc
 
     /** @brief Add a keyframe to a track (creates track if needed). */
     void addKeyframe(const std::string& objUuid, const std::string& objName,
-                     AnimTrackProperty prop, float time, kVec3 value);
+                     AnimTrackProperty prop, float time, kVec3 value,
+                     int widgetId = -1, const std::string& widgetName = {});
 
     /** @brief Remove a keyframe from a track at the given time. */
-    void removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time);
+    void removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time,
+                        int widgetId = -1);
 
-    /** @brief Get a track by object UUID and property, or nullptr. */
-    AnimTrack* findTrack(const std::string& objUuid, AnimTrackProperty prop);
+    /**
+     * @brief Get a track by object UUID and property, or nullptr.
+     *
+     * UI widget tracks are additionally keyed by @p widgetId so several widgets
+     * of the same layout can animate the same channel independently.
+     */
+    AnimTrack* findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId = -1);
 
     /** @brief Get interpolated value at a given time (for preview). */
-    kVec3 evaluate(const std::string& objUuid, AnimTrackProperty prop, float time) const;
+    kVec3 evaluate(const std::string& objUuid, AnimTrackProperty prop, float time,
+                   int widgetId = -1) const;
 
     /** @brief Get sorted unique object UUIDs used in tracks. */
     std::vector<std::string> getTrackObjects() const;
@@ -194,6 +257,18 @@ public:
     /** @brief Seeks the isolated preview to @p time (enters edit mode if needed). */
     void setPreviewTime(float time);
 
+    /**
+     * @brief Evaluate the document's UI widget tracks at the preview time.
+     *
+     * Used by the Game panel to draw the cinematic preview: while isolated
+     * cinematic editing is active, every UI track targeting @p uiObjectUuid is
+     * sampled at the current timeline cursor and written into @p out (widget id
+     * -> overridden fields). The cached .ui layout itself is never modified.
+     *
+     * @return true when at least one override was written.
+     */
+    bool collectPreviewUiOverrides(const kString& uiObjectUuid, GuiWidgetOverrideMap& out) const;
+
     /** @brief Whether the isolated (Edit Cinematic) editing mode is active. */
     bool isCinematicEditing() const { return cinematicEditing; }
 
@@ -255,7 +330,9 @@ private:
     // pushes an extra ID), so requests are queued and flushed by drawPopups()
     // at the window root scope.
     bool requestAddObjectTrack  = false;
+    bool requestAddUiTrack      = false;
     bool requestAddEventKeyframe = false;
+    bool requestAddAudioCue = false;
     bool requestCinematicSettings = false;
 
     // Track visibility
@@ -264,6 +341,8 @@ private:
     bool showScaleTracks    = true;
     bool showLookAtTracks   = true;
     bool showEventTracks    = true;
+    bool showUiTracks       = true;
+    bool showAudioTracks    = true;
 
     // -----------------------------------------------------------------------
     // Graph (curve) editor state
@@ -321,8 +400,18 @@ private:
     /** @brief Add a scene object track by picking from the scene or entering UUID. */
     void promptAddObjectTrack();
 
+    /** @brief Add a UI widget track by picking a .ui scene object and one of its widgets. */
+    void promptAddUiTrack();
+
     /** @brief Create Position/Rotation/Scale tracks for a scene object and select them. */
     void addDefaultTracksForObject(kObject* obj);
+
+    /** @brief Create X/Y/Scale/Rotation/Opacity UI tracks for a widget and select the first. */
+    void addDefaultTracksForUiWidget(const kString& uiObjectUuid, const kString& objectName,
+                                     const GuiWidget& widget, bool includeFrame = false);
+
+    /** @brief Resolve the live .ui layout a UI widget track targets (nullptr when unavailable). */
+    std::shared_ptr<GuiLayout> findUiTrackLayout(const AnimTrack& track) const;
 
     /** @brief Pose the scene objects from this document at the given time. */
     void applyCinematicPreview(float time);

@@ -45,6 +45,8 @@ private:
 	uint32_t iconPrefab = 0;	///< Icon for prefab-instance root nodes.
 	uint32_t iconPrefabEdited = 0; ///< Icon for dirty prefab-instance root nodes (cube-orange).
 	uint32_t iconTerrain = 0; ///< Icon for terrain tile objects.
+	uint32_t iconParticle = 0; ///< Icon for particle system objects.
+	uint32_t iconGui = 0;      ///< Icon for Ingame UI layout objects.
 
 	kString searchBuffer; ///< Current text in the hierarchy search box.
 

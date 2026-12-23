@@ -51,6 +51,12 @@ PanelHierarchy::PanelHierarchy(kGuiManager *setGuiManager, Manager *setManager, 
 	kTexture2D *tex_terrain = assetManager->loadTexture2DFromResource("ICON_OBJECT_TERRAIN", "icon", kTextureFormat::TEX_FORMAT_RGBA);
 	iconTerrain = tex_terrain->getTextureID();
 
+	kTexture2D *tex_particle = assetManager->loadTexture2DFromResource("ICON_OBJECT_PARTICLE", "icon", kTextureFormat::TEX_FORMAT_RGBA);
+	iconParticle = tex_particle->getTextureID();
+
+	kTexture2D *tex_gui = assetManager->loadTexture2DFromResource("ICON_OBJECT_GUI", "icon", kTextureFormat::TEX_FORMAT_RGBA);
+	iconGui = tex_gui->getTextureID();
+
 	world = setWorld;
 
 	root = Node("World", "world", iconWorld, "world");
@@ -713,6 +719,20 @@ void PanelHierarchy::refreshList()
 		{
 			outType = "prefab";
 			return iconPrefab;
+		}
+
+		// Ingame UI layout hosts and particle systems are plain kObjects whose
+		// role lives in the editor-side registries / components. Give them their
+		// own type + icon instead of showing them as empty objects.
+		if (!manager->getObjectUiAsset(obj->getUuid()).empty())
+		{
+			outType = "ui";
+			return iconGui;
+		}
+		if (!obj->getParticles().empty())
+		{
+			outType = "particle";
+			return iconParticle;
 		}
 		switch (obj->getType())
 		{

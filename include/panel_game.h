@@ -9,6 +9,8 @@
 #include <GL/glew.h>
 #include <imgui.h>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace kemena;
 
@@ -82,6 +84,23 @@ public:
      */
     void renderGame(int viewportW, int viewportH, float dt);
 
+    /**
+     * @brief Re-renders the textures for world-space Ingame UI objects and
+     *        routes projected pointer events to the 2D GUI runtime.
+     *
+     * Called once per editor frame after the ImGui panels have drawn, so the
+     * latest pointer state and the current Game-panel image rectangle are
+     * available. The rendered textures are consumed by the next frame's World
+     * and Game renders.
+     */
+    void updateWorldGui(float dt);
+
+    /**
+     * @brief Draws all active world-space UI panels into the renderer's scene
+     *        FBO. Call after render() and before renderScreenPost().
+     */
+    void drawWorldGui(kRenderer *targetRenderer, kCamera *camera);
+
     /** @brief Get the current play state (Stopped, Playing or Paused). */
     GamePlayState getPlayState() const { return playState; }
 
@@ -127,6 +146,13 @@ public:
     int width  = 0; ///< Last viewport width published by draw(); consumed by the main-loop render.
     int height = 0; ///< Last viewport height published by draw(); consumed by the main-loop render.
 
+    // Last Game-view image rectangle in ImGui screen coordinates. Used to
+    // project the pointer onto world-space GUI panels.
+    kVec2 lastImageMin{0.0f, 0.0f};
+    kVec2 lastImageSize{0.0f, 0.0f};
+    bool  lastImageHovered = false;
+    bool  lastImageDrawn = false;
+
     bool hovered = false; ///< True while the mouse is over the panel.
     bool focused = false; ///< True while the panel has keyboard focus (drives the active Hierarchy context).
 
@@ -152,6 +178,11 @@ private:
     int   fpsFrames = 0;     ///< Frames counted in the current FPS sample window.
     float currentFps = 0.0f; ///< Most recently measured frames-per-second.
 
+    // UI animation clock (Image flipbook frames, Particle widget simulation) for
+    // the Game view. Advances while not paused, including the stopped editor view.
+    float uiClockTime = 0.0f; ///< Seconds accumulated on the UI animation clock.
+    float worldGuiClockTime = 0.0f; ///< Independent clock for world-space GUI panels.
+
     /**
      * @brief Resolve the camera used to render the game view.
      *
@@ -162,6 +193,23 @@ private:
     kCamera* findGameCamera() const;
     /** @brief The game camera without the cinematic-player override. */
     kCamera* findBaseGameCamera() const;
+
+    struct WorldGuiTarget
+    {
+        kString assetUuid;
+        int width = 0;
+        int height = 0;
+        uint32_t fbo = 0;
+        uint32_t tex = 0;
+    };
+    std::unordered_map<kString, WorldGuiTarget> worldGuiTargets;
+
+    /** @brief Creates or resizes the render target for one world-space UI object. */
+    WorldGuiTarget *ensureWorldGuiTarget(const kString &objectUuid,
+                                         const kString &assetUuid,
+                                         int width, int height);
+    /** @brief Destroys render targets that are no longer referenced. */
+    void pruneWorldGuiTargets(const std::unordered_set<kString> &used);
 
     /**
      * @brief Resolve the scene a game camera should render.

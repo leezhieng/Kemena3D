@@ -86,6 +86,8 @@ PanelInspector::PanelInspector(kGuiManager *setGuiManager, Manager *setManager)
     iconObjTerrain = loadIcon("ICON_OBJECT_TERRAIN");
     iconObjPrefab = loadIcon("ICON_OBJECT_PREFAB");
     iconObjPrefabEdited = loadIcon("ICON_OBJECT_PREFAB_EDITED");
+    iconObjParticle = loadIcon("ICON_OBJECT_PARTICLE");
+    iconObjUi = loadIcon("ICON_OBJECT_GUI");
 
     iconFileModel = loadIcon("ICON_MODEL_FILE");
     iconFileImage = loadIcon("ICON_IMAGE_FILE");
@@ -2822,6 +2824,36 @@ static void drawCameraSection(kGuiManager *gui, kCamera *cam, Manager *mgr, bool
                     changed = true;
                 }
             }
+            propLabel(gui, "Volumetric Fog");
+            changed |= propFieldBool("##CamFogVolumetric", &fx.fogVolumetric);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Ray-marched fog with 3D noise, height falloff, and light "
+                    "shafts from the shadow-casting spot/point lights.");
+            if (fx.fogVolumetric)
+            {
+                propLabel(gui, "March Steps");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderInt("##CamFogSteps", &fx.fogSteps, 8, 128);
+                propLabel(gui, "Max Distance");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogMaxDist", &fx.fogMaxDistance, 5.0f, 500.0f, "%.0f");
+                propLabel(gui, "Noise Strength");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogNoiseStrength", &fx.fogNoiseStrength, 0.0f, 1.0f, "%.2f");
+                propLabel(gui, "Noise Scale");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogNoiseScale", &fx.fogNoiseScale, 0.005f, 1.0f, "%.3f");
+                propLabel(gui, "Noise Speed");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogNoiseSpeed", &fx.fogNoiseSpeed, 0.0f, 1.0f, "%.2f");
+                propLabel(gui, "Height Falloff");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogHeight", &fx.fogHeightFalloff, 0.0f, 0.5f, "%.3f");
+                propLabel(gui, "Light Shafts");
+                gui->setNextItemWidth(150.0f);
+                changed |= propFieldSliderFloat("##CamFogLight", &fx.fogLightStrength, 0.0f, 5.0f, "%.2f");
+            }
         }
 
         propLabel(gui, "Refraction");
@@ -3056,6 +3088,10 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
         propLabel(gui, "Power");
         if (propFieldFloat("##Power", &pwr, 0.1f, 0.0f, 10000.0f))
             light->setPower(pwr);
+        if (gui->isItemHovered())
+            gui->setItemTooltip(
+                "Brightness multiplier. Scales the light's intensity only, not its "
+                "size or falloff distance.");
         if (gui->isItemActivated())
             s_pwrBefore = pwrPreEdit;
         if (gui->isItemDeactivatedAfterEdit())
@@ -3129,6 +3165,11 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             propLabel(gui, "Constant");
             if (propFieldFloat("##Constant", &c, 0.01f, 0.0f, 10.0f))
                 light->setConstant(c);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Falloff constant. Brightness is divided by "
+                    "(Constant + Linear*d + Quadratic*d*d); higher values make the "
+                    "light fade faster and shrink its reach. Power controls brightness.");
             if (gui->isItemActivated())
                 s_constBefore = cPreEdit;
             if (gui->isItemDeactivatedAfterEdit())
@@ -3151,6 +3192,10 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             propLabel(gui, "Linear");
             if (propFieldFloat("##Linear", &l, 0.01f, 0.0f, 10.0f))
                 light->setLinear(l);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Falloff linear term. Higher values make brightness fade faster "
+                    "with distance.");
             if (gui->isItemActivated())
                 s_linBefore = lPreEdit;
             if (gui->isItemDeactivatedAfterEdit())
@@ -3173,6 +3218,10 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
             propLabel(gui, "Quadratic");
             if (propFieldFloat("##Quadratic", &q, 0.01f, 0.0f, 10.0f))
                 light->setQuadratic(q);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Falloff quadratic term. Higher values make the light fall off "
+                    "more sharply with distance (inverse-square-like).");
             if (gui->isItemActivated())
                 s_quadBefore = qPreEdit;
             if (gui->isItemDeactivatedAfterEdit())
@@ -3235,6 +3284,298 @@ static void drawLightSection(kGuiManager *gui, kLight *light, Manager *mgr, bool
                     { cap->setOuterCutOff(glm::cos(glm::radians(after))); }));
             }
         }
+        // Distance (maximum reach, 0 = unlimited)
+        {
+            static float s_distBefore = 0.0f;
+            float dist = light->getDistance();
+            float distPreEdit = dist;
+            propLabel(gui, "Distance");
+            if (propFieldFloat("##SpotDistance", &dist, 0.1f, 0.0f, 1000.0f, "%.2f"))
+                light->setDistance(std::max(0.0f, dist));
+            if (gui->isItemHovered())
+                gui->setItemTooltip("Maximum reach of the spotlight in world units (0 = unlimited).");
+            if (gui->isItemActivated())
+                s_distBefore = distPreEdit;
+            if (gui->isItemDeactivatedAfterEdit())
+            {
+                float after = light->getDistance();
+                float before = s_distBefore;
+                kLight *cap = light;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]()
+                    { cap->setDistance(before); },
+                    [cap, after]()
+                    { cap->setDistance(after); }));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Real-time drop shadows. Sun lights use the cascaded shadow map; the
+    // first active shadow-casting spot and point light each get their own
+    // depth map (point lights use a 6-face cube rendered into a depth array).
+    // ------------------------------------------------------------------
+    {
+        const bool shadowsBefore = light->getCastShadows();
+        bool shadowsOn = shadowsBefore;
+        propLabel(gui, "Cast Shadows");
+        if (propFieldBool("##LightCastShadows", &shadowsOn))
+        {
+            light->setCastShadows(shadowsOn);
+            kLight *cap = light;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, shadowsBefore]() { cap->setCastShadows(shadowsBefore); },
+                [cap, shadowsOn]() { cap->setCastShadows(shadowsOn); }));
+        }
+        if (gui->isItemHovered())
+            gui->setItemTooltip(
+                "Cast real-time drop shadows. Sun lights use the cascaded "
+                "shadow map; the first shadow-casting spot and point light get "
+                "local shadow maps.");
+
+        if (lt == LIGHT_TYPE_POINT || lt == LIGHT_TYPE_SPOT)
+        {
+            static float s_shadowDistBefore = 0.0f;
+            float sd = light->getShadowDistance();
+            const float sdPre = sd;
+            propLabel(gui, "Shadow Distance");
+            if (propFieldFloat("##LightShadowDistance", &sd, 0.1f, 0.0f, 10000.0f, "%.2f"))
+                light->setShadowDistance(std::max(0.0f, sd));
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Far plane of this light's shadow map in world units. "
+                    "0 = automatic: a spot uses its Distance when set (otherwise "
+                    "50), a point light uses 50.");
+            if (gui->isItemActivated())
+                s_shadowDistBefore = sdPre;
+            if (gui->isItemDeactivatedAfterEdit())
+            {
+                float after = light->getShadowDistance();
+                float before = s_shadowDistBefore;
+                kLight *cap = light;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]() { cap->setShadowDistance(before); },
+                    [cap, after]() { cap->setShadowDistance(after); }));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Projected light texture (cookie / gobo) — available for every light
+    // type. Shadow mode uses the texture luminance as a fake shadow mask;
+    // Colored mode tints the light with the texture RGB (stained glass).
+    // ------------------------------------------------------------------
+    {
+        // Image assets, sorted by name. GUI/sprite images are not useful as
+        // light cookies, so skip them like the material texture picker does.
+        struct LightTexAsset
+        {
+            std::string name;
+            std::string uuid;
+        };
+        std::vector<LightTexAsset> texAssets;
+        for (const auto &kv : mgr->fileMap)
+        {
+            if (kv.second.type != "image")
+                continue;
+            int imgType = 0;
+            fs::path mp = mgr->projectPath / "Library" / "Metadata" / (kv.first + ".json");
+            try
+            {
+                std::ifstream mf(mp);
+                if (mf)
+                {
+                    nlohmann::json mj;
+                    mf >> mj;
+                    imgType = mj.value("imageType", 0);
+                }
+            }
+            catch (...)
+            {
+            }
+            if (imgType == 1 || imgType == 2)
+                continue;
+            texAssets.push_back({fs::path(kv.second.path).stem().string(), kv.first});
+        }
+        std::sort(texAssets.begin(), texAssets.end(),
+                  [](const LightTexAsset &a, const LightTexAsset &b)
+                  {
+                      return std::lexicographical_compare(
+                          a.name.begin(), a.name.end(), b.name.begin(), b.name.end(),
+                          [](unsigned char c1, unsigned char c2)
+                          { return std::tolower(c1) < std::tolower(c2); });
+                  });
+
+        auto selectLightTexture = [&](const kString &newUuid)
+        {
+            if (newUuid == light->getLightTextureUuid())
+                return;
+            const kString oldUuid = light->getLightTextureUuid();
+            kTexture2D *newTex = newUuid.empty()
+                                     ? nullptr
+                                     : mgr->getProjectTexture(newUuid, "lightCookieMap");
+            light->setLightTextureUuid(newUuid);
+            light->setLightTexture(newTex);
+            mgr->projectSaved = false;
+            kLight *cap = light;
+            Manager *mgrCap = mgr;
+            mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                [cap, oldUuid, mgrCap]()
+                {
+                    cap->setLightTextureUuid(oldUuid);
+                    cap->setLightTexture(oldUuid.empty()
+                                             ? nullptr
+                                             : mgrCap->getProjectTexture(oldUuid, "lightCookieMap"));
+                },
+                [cap, newUuid, mgrCap]()
+                {
+                    cap->setLightTextureUuid(newUuid);
+                    cap->setLightTexture(newUuid.empty()
+                                             ? nullptr
+                                             : mgrCap->getProjectTexture(newUuid, "lightCookieMap"));
+                }));
+        };
+
+        const kString curUuid = light->getLightTextureUuid();
+        std::string curName = "(None)";
+        bool curFound = curUuid.empty();
+        for (const LightTexAsset &t : texAssets)
+        {
+            if (t.uuid == curUuid)
+            {
+                curName = t.name;
+                curFound = true;
+                break;
+            }
+        }
+        if (!curUuid.empty() && !curFound)
+            curName = "(Missing)";
+
+        propLabel(gui, "Texture");
+        gui->setNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##LightCookie", curName.c_str()))
+        {
+            if (ImGui::Selectable("(None)##LightCookieNone", curUuid.empty()))
+                selectLightTexture("");
+            for (const LightTexAsset &t : texAssets)
+            {
+                const bool selectedItem = (t.uuid == curUuid);
+                std::string item = t.name + "##lt_" + t.uuid;
+                if (ImGui::Selectable(item.c_str(), selectedItem))
+                    selectLightTexture(t.uuid);
+                if (selectedItem)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (gui->isItemHovered())
+            gui->setItemTooltip(
+                "Projected light texture (cookie/gobo). Sun lights project along "
+                "the light direction, spots project inside their cone, and point "
+                "lights wrap it around themselves. Unset = plain light.");
+
+        const bool hasCookie = !curUuid.empty();
+        ImGui::BeginDisabled(!hasCookie);
+
+        // UV scale / tiling
+        {
+            static float s_cookieScaleBefore = 1.0f;
+            float sc = light->getLightTextureScale();
+            const float scPre = sc;
+            propLabel(gui, "Texture Scale");
+            if (propFieldFloat("##LightCookieScale", &sc, 0.05f, 0.01f, 1000.0f, "%.2f"))
+                light->setLightTextureScale(sc);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "UV tiling multiplier. At 1: a sun repeats the texture every "
+                    "20 world units, a spot fills its outer cone, and a point light "
+                    "wraps once around itself. Higher = more repeats.");
+            if (gui->isItemActivated())
+                s_cookieScaleBefore = scPre;
+            if (gui->isItemDeactivatedAfterEdit())
+            {
+                float after = light->getLightTextureScale();
+                float before = s_cookieScaleBefore;
+                kLight *cap = light;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]() { cap->setLightTextureScale(before); },
+                    [cap, after]() { cap->setLightTextureScale(after); }));
+            }
+        }
+
+        // Scroll speed
+        {
+            static float s_cookieSpeedBefore = 0.0f;
+            float sp = light->getLightTextureScrollSpeed();
+            const float spPre = sp;
+            propLabel(gui, "Scroll Speed");
+            if (propFieldFloat("##LightCookieSpeed", &sp, 0.01f, -100.0f, 100.0f, "%.2f"))
+                light->setLightTextureScrollSpeed(sp);
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Texture tiles per second. 0 = static; negative scrolls the "
+                    "opposite way.");
+            if (gui->isItemActivated())
+                s_cookieSpeedBefore = spPre;
+            if (gui->isItemDeactivatedAfterEdit())
+            {
+                float after = light->getLightTextureScrollSpeed();
+                float before = s_cookieSpeedBefore;
+                kLight *cap = light;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]() { cap->setLightTextureScrollSpeed(before); },
+                    [cap, after]() { cap->setLightTextureScrollSpeed(after); }));
+            }
+        }
+
+        // Scroll direction (texture-space axis; the renderer normalises it)
+        {
+            static kVec2 s_cookieDirBefore(1.0f, 0.0f);
+            const kVec2 curDir = light->getLightTextureScrollDirection();
+            float dir[2] = {curDir.x, curDir.y};
+            const kVec2 dirPre = curDir;
+            propLabel(gui, "Scroll Direction");
+            if (propFieldVec2("##LightCookieDir", dir, 0.01f, -100.0f, 100.0f, "%.2f"))
+                light->setLightTextureScrollDirection(kVec2(dir[0], dir[1]));
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "Direction the texture scrolls in UV space. The vector is "
+                    "normalised, so only its orientation matters.");
+            if (gui->isItemActivated())
+                s_cookieDirBefore = dirPre;
+            if (gui->isItemDeactivatedAfterEdit())
+            {
+                kVec2 after = light->getLightTextureScrollDirection();
+                kVec2 before = s_cookieDirBefore;
+                kLight *cap = light;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]() { cap->setLightTextureScrollDirection(before); },
+                    [cap, after]() { cap->setLightTextureScrollDirection(after); }));
+            }
+        }
+
+        // Colored light (stained glass) vs luminance shadow mask
+        {
+            bool colored = light->getLightTextureColored();
+            const bool before = colored;
+            propLabel(gui, "Colored Light");
+            if (propFieldBool("##LightCookieColored", &colored))
+            {
+                light->setLightTextureColored(colored);
+                kLight *cap = light;
+                const bool after = colored;
+                mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+                    [cap, before]() { cap->setLightTextureColored(before); },
+                    [cap, after]() { cap->setLightTextureColored(after); }));
+            }
+            if (gui->isItemHovered())
+                gui->setItemTooltip(
+                    "On: the texture RGB tints the light (stained glass / coloured "
+                    "window). Off: the texture luminance masks it as a fake shadow "
+                    "(clouds / window frame).");
+        }
+
+        ImGui::EndDisabled();
     }
 
     propTableEnd(gui);
@@ -3253,23 +3594,24 @@ static void drawAudioSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool 
 
     auto &sources = obj->getAudioSources();
 
+    // Audio assets offered by the clip and cross-fade-target pickers.
+    std::vector<std::string> audUuids = {""};
+    std::vector<std::string> audNames = {"(None)"};
+    for (const auto &kv : mgr->fileMap)
+    {
+        if (kv.second.type == "audio")
+        {
+            audUuids.push_back(kv.first);
+            audNames.push_back(fs::path(kv.second.path).stem().string());
+        }
+    }
+    std::vector<const char *> audNamePtrs;
+    audNamePtrs.reserve(audNames.size());
+    for (auto &n : audNames)
+        audNamePtrs.push_back(n.c_str());
+
     {
         propLabel(gui, "Audio Clip");
-
-        std::vector<std::string> audUuids = {""};
-        std::vector<std::string> audNames = {"(None)"};
-        for (const auto &kv : mgr->fileMap)
-        {
-            if (kv.second.type == "audio")
-            {
-                audUuids.push_back(kv.first);
-                audNames.push_back(fs::path(kv.second.path).stem().string());
-            }
-        }
-        std::vector<const char *> audNamePtrs;
-        audNamePtrs.reserve(audNames.size());
-        for (auto &n : audNames)
-            audNamePtrs.push_back(n.c_str());
 
         std::string assignedUuid = (sources.size() > 0) ? sources[0].audioFile : std::string("");
         int current = 0;
@@ -3395,6 +3737,56 @@ static void drawAudioSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool 
                 mgr->refreshWindowTitle();
             }
         }
+
+        // --- Fades / cross-fade ---------------------------------------------
+        propLabel(gui, "Fade In (s)");
+        if (propFieldFloat("##AudFadeIn", &src.fadeIn, 0.05f, 0.0f, 60.0f, "%.2f"))
+        {
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Seconds to fade in from silence when playback starts.");
+
+        propLabel(gui, "Fade Out (s)");
+        if (propFieldFloat("##AudFadeOut", &src.fadeOut, 0.05f, 0.0f, 60.0f, "%.2f"))
+        {
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Seconds to fade out to silence when playback stops.");
+
+        propLabel(gui, "Crossfade To");
+        {
+            int cfCurrent = 0;
+            for (size_t i = 0; i < audUuids.size(); ++i)
+                if (audUuids[i] == src.crossFadeTarget)
+                {
+                    cfCurrent = (int)i;
+                    break;
+                }
+            gui->setNextItemWidth(-FLT_MIN);
+            if (ImGui::Combo("##AudCrossTo", &cfCurrent, audNamePtrs.data(),
+                             (int)audNamePtrs.size()))
+            {
+                src.crossFadeTarget = audUuids[cfCurrent];
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Clip to cross-fade into when this clip finishes "
+                                  "(non-looping clips only).");
+        }
+
+        propLabel(gui, "Crossfade (s)");
+        if (propFieldFloat("##AudCrossDur", &src.crossFadeDuration, 0.05f, 0.0f, 60.0f, "%.2f"))
+        {
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Duration of the cross-fade into the target clip.");
     }
 
     propTableEnd(gui);
@@ -3664,6 +4056,11 @@ namespace
 
 // ---------------------------------------------------------------------------
 // Particle section (shown between Transform and Scripts)
+//
+// Particle behaviour is authored in the Particle Editor (.particle asset), so
+// the Inspector does not duplicate the emitter properties: it only links to the
+// asset and offers an "Edit Particle" button that opens it in the editor.
+// Saving there refreshes the scene objects and UI Particle widgets that use it.
 // ---------------------------------------------------------------------------
 static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bool isDirtyPrefab = false)
 {
@@ -3671,188 +4068,64 @@ static void drawParticleSection(kGuiManager *gui, kObject *obj, Manager *mgr, bo
 	if (particles.empty())
 		return;
 
-	for (size_t pi = 0; pi < particles.size(); ++pi)
+	const kString assetUuid = mgr->getObjectParticleAsset(obj->getUuid());
+	std::string assetName;
+	if (!assetUuid.empty())
 	{
-		auto &p = particles[pi];
-
-		char headerLabel[128];
-		snprintf(headerLabel, sizeof(headerLabel), "%s##PartSec%d",
-		         p.name.c_str(), (int)pi);
-
-		if (!sectionHeader(gui, headerLabel, isDirtyPrefab))
-			continue;
-
-		if (!beginPropTable(gui, ("PartTable" + std::to_string(pi)).c_str()))
-			continue;
-
-		// --- Name ---
-		{
-			char nameBuf[128];
-			strncpy_s(nameBuf, sizeof(nameBuf), p.name.c_str(), _TRUNCATE);
-			propLabel(gui, "Name");
-			if (ImGui::InputText("##PartName", nameBuf, sizeof(nameBuf)))
-			{
-				p.name = nameBuf;
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Active / Looping ---
-		{
-			propLabel(gui, "Active");
-			if (propFieldBool("##PartActive", &p.isActive))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-		{
-			propLabel(gui, "Looping");
-			if (propFieldBool("##PartLoop", &p.looping))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Emission ---
-		{
-			float maxP = (float)p.maxParticles;
-			propLabel(gui, "Max Particles");
-			if (propFieldFloat("##PartMaxP", &maxP, 1.0f, 1.0f, 100000.0f, "%.0f"))
-			{
-				p.maxParticles = (int)std::max(1.0f, maxP);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "Emission Rate");
-			if (propFieldFloat("##PartRate", &p.emissionRate, 0.5f, 0.0f, 10000.0f, "%.1f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "Lifetime");
-			if (propFieldFloat("##PartLife", &p.lifetime, 0.05f, 0.01f, 300.0f, "%.2f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "Gravity Scale");
-			if (propFieldFloat("##PartGravity", &p.gravityScale, 0.01f, -10.0f, 10.0f, "%.2f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Velocity ---
-		{
-			float vel[3] = {p.startVelocity.x, p.startVelocity.y, p.startVelocity.z};
-			propLabel(gui, "Start Velocity");
-			if (propFieldVec3("##PartVel", vel, 0.01f))
-			{
-				p.startVelocity = kVec3(vel[0], vel[1], vel[2]);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "Start Speed");
-			if (propFieldFloat("##PartSpeed", &p.startSpeed, 0.05f, 0.0f, 1000.0f, "%.2f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			float var[3] = {p.velocityVariance.x, p.velocityVariance.y, p.velocityVariance.z};
-			propLabel(gui, "Vel. Variance");
-			if (propFieldVec3("##PartVar", var, 0.01f))
-			{
-				p.velocityVariance = kVec3(var[0], var[1], var[2]);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Visual ---
-		{
-			float cs[4] = {p.colorStart.r, p.colorStart.g, p.colorStart.b, p.colorStart.a};
-			propLabel(gui, "Start Color");
-			if (propFieldColor4("##PartCStart", cs))
-			{
-				p.colorStart = kVec4(cs[0], cs[1], cs[2], cs[3]);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			float ce[4] = {p.colorEnd.r, p.colorEnd.g, p.colorEnd.b, p.colorEnd.a};
-			propLabel(gui, "End Color");
-			if (propFieldColor4("##PartCEnd", ce))
-			{
-				p.colorEnd = kVec4(ce[0], ce[1], ce[2], ce[3]);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "Start Size");
-			if (propFieldFloat("##PartSzStart", &p.sizeStart, 0.01f, 0.0f, 100.0f, "%.2f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			propLabel(gui, "End Size");
-			if (propFieldFloat("##PartSzEnd", &p.sizeEnd, 0.01f, 0.0f, 100.0f, "%.2f"))
-			{
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Emission Shape ---
-		{
-			const char *shapeNames[] = {"Point", "Sphere", "Cone", "Box"};
-			int curShape = (int)p.emissionShape;
-			propLabel(gui, "Shape");
-			if (ImGui::Combo("##PartEmitShape", &curShape, shapeNames, 4))
-			{
-				p.emissionShape = (kParticle::EmissionShape)curShape;
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-
-			float sz[3] = {p.shapeSize.x, p.shapeSize.y, p.shapeSize.z};
-			propLabel(gui, "Shape Size");
-			if (propFieldVec3("##PartShapeSz", sz, 0.01f, 0.01f, 1000.0f))
-			{
-				p.shapeSize = kVec3(sz[0], sz[1], sz[2]);
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		// --- Texture ---
-		{
-			char texBuf[512];
-			strncpy_s(texBuf, sizeof(texBuf), p.texturePath.c_str(), _TRUNCATE);
-			propLabel(gui, "Texture Path");
-			if (ImGui::InputText("##PartTex", texBuf, sizeof(texBuf)))
-			{
-				p.texturePath = texBuf;
-				mgr->projectSaved = false;
-				mgr->refreshWindowTitle();
-			}
-		}
-
-		propTableEnd(gui);
-
-		gui->spacing();
-		gui->separator();
-		gui->spacing();
+		auto it = mgr->fileMap.find(assetUuid);
+		if (it != mgr->fileMap.end())
+			assetName = fs::path(it->second.path.c_str()).stem().string();
 	}
+
+	std::string header = assetName.empty() ? std::string("Particle")
+	                                       : ("Particle - " + assetName);
+	if (!sectionHeader(gui, header.c_str(), isDirtyPrefab))
+		return;
+
+	if (beginPropTable(gui, "ParticleTable"))
+	{
+		// Object-level Active flag (enabled by default). Unchecking stops the
+		// particle from spawning while live particles finish their lifetime.
+		propLabel(gui, "Active");
+		bool active = obj->getActive();
+		bool prevActive = active;
+		if (propFieldBool("##ParticleObjActive", &active))
+		{
+			obj->setActive(active);
+			mgr->projectSaved = false;
+			mgr->refreshWindowTitle();
+			kObject *cap = obj;
+			bool before = prevActive;
+			bool after = active;
+			mgr->undoRedo.push(std::make_unique<PropertyCommand>(
+				[cap, before]() { cap->setActive(before); },
+				[cap, after]() { cap->setActive(after); }));
+		}
+		if (gui->isItemHovered())
+			gui->setItemTooltip("Unchecked: stop spawning new particles; particles already alive finish their lifetime.");
+
+		propLabel(gui, "Asset");
+		if (assetName.empty())
+			ImGui::TextDisabled("(not linked to a .particle asset)");
+		else
+			ImGui::TextUnformatted(assetName.c_str());
+
+		propLabel(gui, "Emitters");
+		ImGui::Text("%d", (int)particles.size());
+		propTableEnd(gui);
+	}
+
+	gui->beginDisabled(assetUuid.empty());
+	if (ImGui::Button("Edit Particle##ParticleEdit", ImVec2(-FLT_MIN, 0.0f)))
+		mgr->openParticleAssetInEditor(assetUuid);
+	gui->endDisabled();
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Open this particle asset in the Particle Editor. "
+		                  "Emitter properties are edited there, not in the Inspector.");
+
+	gui->spacing();
+	gui->separator();
+	gui->spacing();
 }
 
 // ---------------------------------------------------------------------------
@@ -3950,6 +4223,117 @@ static void drawGizmoSection(kGuiManager *gui, kObject *obj, Manager *mgr)
 
     propTableEnd(gui);
 
+    gui->spacing();
+}
+
+// ---------------------------------------------------------------------------
+// Ingame UI section (world-space / 3D GUI placement)
+// ---------------------------------------------------------------------------
+static void drawUiObjectSection(kGuiManager *gui, kObject *obj, Manager *mgr)
+{
+    const kString objectUuid = obj->getUuid();
+    kString currentAsset = mgr->getObjectUiAsset(objectUuid);
+    if (currentAsset.empty())
+        return;
+
+    if (!sectionHeader(gui, "Ingame UI", false))
+        return;
+
+    if (!beginPropTable(gui, "UiObjectTable"))
+        return;
+
+    // Layout asset picker. The registry owns the link (there is no field on the
+    // object), so changes are made directly through Manager.
+    std::vector<std::pair<kString, kString>> uiAssets; // asset UUID, display name
+    kString currentName = "(missing)";
+    for (const auto &entry : mgr->fileMap)
+    {
+        if (entry.second.type != "ui")
+            continue;
+        const kString name = fs::path(entry.second.path).filename().string();
+        uiAssets.emplace_back(entry.first, name);
+        if (entry.first == currentAsset)
+            currentName = name;
+    }
+    std::sort(uiAssets.begin(), uiAssets.end(),
+              [](const auto &a, const auto &b)
+              {
+                  if (a.second != b.second)
+                      return a.second < b.second;
+                  return a.first < b.first;
+              });
+
+    propLabel(gui, "UI Layout");
+    if (ImGui::BeginCombo("##UiObjectAsset", currentName.c_str()))
+    {
+        if (ImGui::Selectable("(None)", false))
+        {
+            mgr->setObjectUiAsset(objectUuid, "");
+            mgr->projectSaved = false;
+            mgr->refreshWindowTitle();
+        }
+        for (const auto &asset : uiAssets)
+        {
+            const bool selected = asset.first == currentAsset;
+            if (ImGui::Selectable(asset.second.c_str(), selected))
+            {
+                mgr->setObjectUiAsset(objectUuid, asset.first);
+                mgr->projectSaved = false;
+                mgr->refreshWindowTitle();
+            }
+            if (selected)
+                ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (gui->isItemHovered())
+        gui->setItemTooltip("The .ui layout this scene object displays. In 3D mode it is "
+                            "rendered onto the object's XY plane.");
+
+    Manager::UiObjectSettings settings = mgr->getUiObjectSettings(objectUuid);
+    bool changed = false;
+
+    propLabel(gui, "3D World Space");
+    if (propFieldBool("##UiWorldSpace", &settings.worldSpace))
+        changed = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Place the 2D GUI on a plane in the 3D scene. Position, rotation and "
+                            "scale of this object place and size the panel.");
+
+    gui->beginDisabled(!settings.worldSpace);
+
+    propLabel(gui, "Interactive");
+    if (propFieldBool("##UiInteractive", &settings.interactive))
+        changed = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Project the Game-view mouse/touch pointer onto the plane and forward "
+                            "hover, press, click and release events to the 2D GUI runtime.");
+
+    propLabel(gui, "Pixels / Unit");
+    if (propFieldSliderFloat("##UiPixelsPerUnit", &settings.pixelsPerUnit,
+                             64.0f, 2048.0f, "%.0f"))
+        changed = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Resolution of the off-screen 2D GUI render target, per world unit of "
+                            "the object's XY scale. Capped at 2048 pixels on the longest side.");
+
+    propLabel(gui, "Canvas Background");
+    if (propFieldBool("##UiCanvasBackground", &settings.canvasBackground))
+        changed = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Fill the panel with the layout's canvas colour. Leave off to match the "
+                            "transparent screen-space HUD look.");
+
+    gui->endDisabled();
+
+    if (changed)
+    {
+        mgr->setUiObjectSettings(objectUuid, settings);
+        mgr->projectSaved = false;
+        mgr->refreshWindowTitle();
+    }
+
+    propTableEnd(gui);
     gui->spacing();
 }
 
@@ -6191,6 +6575,139 @@ static void drawImageImportSettings(kGuiManager *gui, const PanelProject::Select
 }
 
 // ---------------------------------------------------------------------------
+// Audio import settings
+// ---------------------------------------------------------------------------
+
+// Backing state for the audio import-settings panel. Keys match the Library
+// metadata written by the Apply button (and mirrored to the git-tracked store).
+struct AudioImportState
+{
+    float cropStart = 0.0f;  ///< Seconds trimmed from the clip start.
+    float cropEnd   = 0.0f;  ///< End of the kept region in seconds (0 = clip end).
+    float fadeIn    = 0.0f;  ///< Fade-in duration in seconds.
+    float fadeOut   = 0.0f;  ///< Fade-out duration in seconds.
+    float volume    = 1.0f;  ///< Linear gain baked into the clip.
+    float pitch     = 1.0f;  ///< Resampling pitch/speed multiplier.
+    bool  normalize = false; ///< Normalize peak to full scale.
+};
+
+static void loadAudioSettings(const fs::path &metaPath, AudioImportState &s)
+{
+    auto j = loadMetaJson(metaPath);
+    s.cropStart = j.value("cropStart", 0.0f);
+    s.cropEnd   = j.value("cropEnd", 0.0f);
+    s.fadeIn    = j.value("fadeIn", 0.0f);
+    s.fadeOut   = j.value("fadeOut", 0.0f);
+    s.volume    = j.value("volume", 1.0f);
+    s.pitch     = j.value("pitch", 1.0f);
+    s.normalize = j.value("normalize", false);
+}
+
+static void drawAudioImportSettings(kGuiManager *gui,
+                                    const PanelProject::SelectedProjectAsset &asset,
+                                    Manager *mgr)
+{
+    static kString lastUuid;
+    static AudioImportState s;
+    static bool dirty = false;
+
+    if (asset.uuid != lastUuid)
+    {
+        lastUuid = asset.uuid;
+        dirty = false;
+        loadAudioSettings(asset.metaPath, s);
+    }
+
+    if (!gui->collapsingHeader("Import Settings", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    if (!beginPropTable(gui, "AudioImportTable"))
+        return;
+
+    propLabel(gui, "Crop Start (s)");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioCropStart", &s.cropStart, 0.01f, 0.0f, 3600.0f, "%.3f"))
+        dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Trims this many seconds from the beginning of the clip.");
+
+    propLabel(gui, "Crop End (s)");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioCropEnd", &s.cropEnd, 0.01f, 0.0f, 3600.0f, "%.3f"))
+        dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("End of the kept region in seconds. 0 keeps the clip to its end.");
+
+    propLabel(gui, "Fade In (s)");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioFadeIn", &s.fadeIn, 0.01f, 0.0f, 3600.0f, "%.3f"))
+        dirty = true;
+
+    propLabel(gui, "Fade Out (s)");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioFadeOut", &s.fadeOut, 0.01f, 0.0f, 3600.0f, "%.3f"))
+        dirty = true;
+
+    propLabel(gui, "Volume");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioVolume", &s.volume, 0.01f, 0.0f, 4.0f, "%.2f"))
+        dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Linear gain baked into the imported clip (1.0 = unchanged).");
+
+    propLabel(gui, "Pitch");
+    gui->setNextItemWidth(-FLT_MIN);
+    if (propFieldFloat("##AudioPitch", &s.pitch, 0.01f, 0.25f, 4.0f, "%.2f"))
+        dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Resamples the clip: >1 raises pitch and shortens it, <1 lowers pitch and lengthens it.");
+
+    propLabel(gui, "Normalize");
+    if (propFieldBool("##AudioNormalize", &s.normalize))
+        dirty = true;
+    if (gui->isItemHovered())
+        gui->setItemTooltip("Scales the clip so its loudest peak reaches full volume.");
+
+    propTableEnd(gui);
+    gui->spacing();
+
+    bool wasDisabled = !dirty;
+    if (wasDisabled)
+        gui->beginDisabled(true);
+    float btnW = (gui->getContentRegionAvail().x - 4.0f) * 0.5f;
+    if (ImGui::Button("Apply##Audio", ImVec2(btnW, 0)) && !asset.metaPath.empty())
+    {
+        auto j = loadMetaJson(asset.metaPath);
+        j["cropStart"] = s.cropStart;
+        j["cropEnd"]   = s.cropEnd;
+        j["fadeIn"]    = s.fadeIn;
+        j["fadeOut"]   = s.fadeOut;
+        j["volume"]    = s.volume;
+        j["pitch"]     = s.pitch;
+        j["normalize"] = s.normalize;
+        saveMetaJson(asset.metaPath, j);
+        dirty = false;
+
+        // Mirror the settings into Config/import_settings.json (committed with the
+        // project) so they survive a move through git, where Library/ may be lost.
+        if (mgr && !asset.uuid.empty())
+            mgr->publishImportSettings(asset.uuid, j);
+
+        // Re-process the source audio into Library/ImportedAssets with these
+        // settings (crop/fades/volume/pitch baked into the WAV).
+        if (mgr && !asset.uuid.empty())
+            mgr->reimportAudio(asset.uuid);
+    }
+    gui->sameLine(0, 4.0f);
+    if (ImGui::Button("Revert##Audio", ImVec2(btnW, 0)))
+    {
+        loadAudioSettings(asset.metaPath, s);
+        dirty = false;
+    }
+    if (wasDisabled)
+        gui->endDisabled();
+}
+
+// ---------------------------------------------------------------------------
 // Material inspector
 // ---------------------------------------------------------------------------
 
@@ -6250,6 +6767,7 @@ static void migrateLegacyMaterialJson(nlohmann::json &m)
         move("uv_tiling", "material.tiling");
         move("texture_albedo", "albedoMap");
         move("texture_normal", "normalMap");
+        move("texture_metallic_roughness", "metalRoughAOMap");
         move("texture_specular", "specularMap");
         move("texture_glossiness", "glossinessMap");
         move("texture_emissive", "emissiveMap");
@@ -6264,6 +6782,33 @@ static void migrateLegacyMaterialJson(nlohmann::json &m)
         !m["params"].contains("material.emissivePower"))
     {
         m["params"]["material.emissivePower"] = m["emissive_power"];
+    }
+
+    // The built-in PBR shader now uses one packed Metal/Rough/AO map
+    // (R = AO, G = roughness, B = metallic) instead of the old separate
+    // metallicRoughnessMap + aoMap pair. A glTF-style metallic/roughness map
+    // already stores roughness in G and metallic in B, so adopt it for the
+    // packed slot when the new key is empty; otherwise the single texture slot
+    // shows up empty ("(None)") for existing materials and their metal/rough
+    // detail is lost. Drop the obsolete keys so they can't be confused with
+    // the packed slot.
+    const bool builtinPbr =
+        m.value("shader", std::string("")) == "PBR" &&
+        m.value("shader_uuid", std::string("")).empty();
+    if (builtinPbr && m["params"].is_object())
+    {
+        nlohmann::json &p = m["params"];
+        const bool currentEmpty =
+            !p.contains("metalRoughAOMap") || !p["metalRoughAOMap"].is_string() ||
+            p["metalRoughAOMap"].get<std::string>().empty();
+        if (currentEmpty && p.contains("metallicRoughnessMap") &&
+            p["metallicRoughnessMap"].is_string() &&
+            !p["metallicRoughnessMap"].get<std::string>().empty())
+        {
+            p["metalRoughAOMap"] = p["metallicRoughnessMap"];
+        }
+        p.erase("metallicRoughnessMap");
+        p.erase("aoMap");
     }
 
     // Layered materials (terrain .mat) own tiling/rotation per layer. Map the
@@ -6348,8 +6893,8 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
         propLabel(gui, "Shader");
 
         // Options: the four built-ins, then every raw .glsl/.hlsl shader asset.
-        std::vector<std::string> labels = {"Unlit", "Phong", "PBR", "Terrain PBR"};
-        std::vector<std::string> uuids = {"", "", "", ""}; // built-ins have no asset UUID
+        std::vector<std::string> labels = {"Unlit", "Phong", "PBR", "Terrain PBR", "Volume"};
+        std::vector<std::string> uuids = {"", "", "", "", ""}; // built-ins have no asset UUID
         for (const auto &kv : manager->fileMap)
         {
             if (kv.second.type != "shader")
@@ -6374,7 +6919,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
         }
         else
         {
-            for (size_t i = 0; i < 4; ++i)
+            for (size_t i = 0; i < labels.size() && i < 5; ++i)
                 if (labels[i] == curName)
                 {
                     selected = (int)i;
@@ -6416,15 +6961,20 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
 
         // Texture-asset dropdown list — texture-type images only (imageType 0).
         bool hasSampler = false;
+        bool hasVolumeSampler = false;
+        bool texPickerVolumes = false;
         for (const ShaderVar &v : vars)
-            if (v.type == "sampler2D" || v.type == "samplerCube")
+            if (v.type == "sampler2D" || v.type == "samplerCube" || v.type == "sampler3D")
             {
                 hasSampler = true;
-                break;
+                if (v.type == "sampler3D")
+                    hasVolumeSampler = true;
             }
 
         std::vector<std::string> texUuids = {""};
         std::vector<std::string> texNames = {"(None)"};
+        std::vector<std::string> volUuids = {""};
+        std::vector<std::string> volNames = {"(None)"};
         if (hasSampler)
         {
             // Collect first, then sort by display name (case-insensitive) so the
@@ -6464,6 +7014,20 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             {
                 texNames.push_back(t.first);
                 texUuids.push_back(t.second);
+            }
+        }
+        if (hasVolumeSampler)
+        {
+            std::vector<std::pair<std::string, std::string>> vols;
+            for (const auto &kv : manager->fileMap)
+                if (kv.second.type == "volume")
+                    vols.emplace_back(fs::path(kv.second.path).filename().string(), kv.first);
+            std::sort(vols.begin(), vols.end(), [](const auto &a, const auto &b)
+                      { return a.first < b.first; });
+            for (auto &t : vols)
+            {
+                volNames.push_back(t.first);
+                volUuids.push_back(t.second);
             }
         }
 
@@ -6535,6 +7099,10 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                              : (v.name == "material.roughness")     ? 0.5f
                              : (v.name == "material.glossiness")    ? 1.0f
                              : (v.name == "material.emissivePower") ? 1.0f
+                             : (v.name == "density")                ? 2.0f
+                             : (v.name == "threshold")              ? 0.05f
+                             : (v.name == "windowMax")              ? 1.0f
+                             : (v.name == "brightness")             ? 1.0f
                                                                     : 0.0f;
                 float f = (params.contains(v.name) && params[v.name].is_number()) ? params[v.name].get<float>() : fdef;
                 gui->setNextItemWidth(-FLT_MIN);
@@ -6546,7 +7114,9 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
             }
             else if (v.type == "int")
             {
-                int iv = (params.contains(v.name) && params[v.name].is_number()) ? params[v.name].get<int>() : 0;
+                int iv = (params.contains(v.name) && params[v.name].is_number())
+                             ? params[v.name].get<int>()
+                             : (v.name == "steps" ? 128 : 0);
                 gui->setNextItemWidth(-FLT_MIN);
                 if (propFieldInt(id.c_str(), &iv))
                 {
@@ -6563,14 +7133,17 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                     changed();
                 }
             }
-            else if (v.type == "sampler2D" || v.type == "samplerCube")
+            else if (v.type == "sampler2D" || v.type == "samplerCube" || v.type == "sampler3D")
             {
+                const bool isVolume = (v.type == "sampler3D");
+                const std::vector<std::string> &pickUuids = isVolume ? volUuids : texUuids;
+                const std::vector<std::string> &pickNames = isVolume ? volNames : texNames;
                 std::string cur = (params.contains(v.name) && params[v.name].is_string()) ? params[v.name].get<std::string>() : "";
                 std::string caption = "(None)";
-                for (size_t i = 0; i < texUuids.size(); ++i)
-                    if (texUuids[i] == cur)
+                for (size_t i = 0; i < pickUuids.size(); ++i)
+                    if (pickUuids[i] == cur)
                     {
-                        caption = texNames[i];
+                        caption = pickNames[i];
                         break;
                     }
 
@@ -6580,6 +7153,7 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                 {
                     texPickerParam = v.name;
                     texPickerSelected = cur;
+                    texPickerVolumes = isVolume;
                     texPickerSearch[0] = '\0';
                     ImGui::OpenPopup("Select Texture##texpick");
                 }
@@ -6594,7 +7168,8 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                                 dropped = dropped.substr(0, nl);
                         }
                         auto fit = manager->fileMap.find(dropped);
-                        if (fit != manager->fileMap.end() && fit->second.type == "image")
+                        const std::string wantedType = isVolume ? "volume" : "image";
+                        if (fit != manager->fileMap.end() && fit->second.type == wantedType)
                         {
                             params[v.name] = dropped;
                             changed();
@@ -6638,13 +7213,17 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                     float availw = ImGui::GetContentRegionAvail().x;
                     int cols = std::max(1, (int)(availw / cellW));
                     int col = 0;
+                    const std::vector<std::string> &pickUuids =
+                        texPickerVolumes ? volUuids : texUuids;
+                    const std::vector<std::string> &pickNames =
+                        texPickerVolumes ? volNames : texNames;
 
-                    for (size_t i = 0; i < texUuids.size(); ++i)
+                    for (size_t i = 0; i < pickUuids.size(); ++i)
                     {
                         // Filter by name (index 0 is "None" — always shown).
                         if (i > 0 && !filter.empty())
                         {
-                            std::string ln = texNames[i];
+                            std::string ln = pickNames[i];
                             std::transform(ln.begin(), ln.end(), ln.begin(),
                                            [](unsigned char c)
                                            { return (char)std::tolower(c); });
@@ -6653,13 +7232,13 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                         }
 
                         ImGui::PushID((int)i);
-                        bool selected = (texUuids[i] == texPickerSelected);
+                        bool selected = (pickUuids[i] == texPickerSelected);
                         ImVec2 cur0 = ImGui::GetCursorScreenPos();
 
                         if (ImGui::Selectable("##cell", selected,
                                               ImGuiSelectableFlags_AllowDoubleClick, ImVec2(cellW - 4.0f, cellH)))
                         {
-                            texPickerSelected = texUuids[i];
+                            texPickerSelected = pickUuids[i];
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
                                 doApply = true;
                         }
@@ -6677,18 +7256,18 @@ void PanelInspector::drawMaterialInspector(const PanelProject::SelectedProjectAs
                         {
                             ImTextureRef img = getFileTypeIcon("image");
                             if (manager->panelProject)
-                                img = manager->panelProject->getThumbnailIcon(texUuids[i], img);
+                                img = manager->panelProject->getThumbnailIcon(pickUuids[i], img);
                             dl->AddImage(img, ImVec2(ix, iy), ImVec2(ix + thumb, iy + thumb));
                         }
 
                         // Centered, ellipsized name under the thumbnail.
-                        std::string nm = fitTextWithEllipsisUtf8(gui, texNames[i], cellW - 6.0f);
+                        std::string nm = fitTextWithEllipsisUtf8(gui, pickNames[i], cellW - 6.0f);
                         float tw = ImGui::CalcTextSize(nm.c_str()).x;
                         dl->AddText(ImVec2(cur0.x + (cellW - 4.0f - tw) * 0.5f, iy + thumb + 3.0f),
                                     ImGui::GetColorU32(ImGuiCol_Text), nm.c_str());
 
-                        if (texNames[i] != nm && ImGui::IsItemHovered())
-                            ImGui::SetTooltip("%s", texNames[i].c_str());
+                        if (pickNames[i] != nm && ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", pickNames[i].c_str());
 
                         ImGui::PopID();
                         if (++col < cols)
@@ -7263,7 +7842,8 @@ static const char *keyToSection(const std::string &key)
     // Light section keys
     if (key == "power" || key == "diffuse" || key == "specular" ||
         key == "constant" || key == "linear" || key == "quadratic" ||
-        key == "cutoff" || key == "outer_cutoff" || key == "light_type")
+        key == "cutoff" || key == "outer_cutoff" || key == "distance" ||
+        key == "light_type")
         return "light";
 
     // Camera section keys
@@ -7511,6 +8091,8 @@ void PanelInspector::draw(bool &opened)
                     drawMeshImportSettings(gui, asset, manager);
                 else if (asset.fileType == "image")
                     drawImageImportSettings(gui, asset, manager);
+                else if (asset.fileType == "audio")
+                    drawAudioImportSettings(gui, asset, manager);
                 else if (asset.fileType == "material")
                     drawMaterialInspector(asset);
             }
@@ -7652,15 +8234,31 @@ void PanelInspector::draw(bool &opened)
                 bool isPrefabRoot = !obj->getPrefabRef().empty();
                 bool isPrefabDirty = isPrefabRoot && manager->isPrefabDirty(obj);
 
+                // Ingame UI layout hosts and particle systems are plain kObjects
+                // whose role lives in the editor-side registries / components,
+                // so detect them explicitly for the type badge and icon.
+                const bool isUiObject = !manager->getObjectUiAsset(obj->getUuid()).empty();
+                const bool isParticleObject = !obj->getParticles().empty();
+
                 ImTextureRef typeIcon = isPrefabRoot ? (isPrefabDirty ? iconObjPrefabEdited : iconObjPrefab) : iconObjMesh;
                 const char *typeLabel = isPrefabRoot ? "Prefab" : "Mesh";
 
                 if (!isPrefabRoot)
                 {
+                    if (isUiObject)
+                    {
+                        typeIcon = iconObjUi;
+                        typeLabel = "Ingame UI";
+                    }
+                    else if (isParticleObject)
+                    {
+                        typeIcon = iconObjParticle;
+                        typeLabel = "Particle";
+                    }
                     // For kMesh objects flagged as terrain (via setSerializeType),
                     // show the terrain icon/label so the hierarchy and inspector
                     // remain consistent for terrain tiles.
-                    if (type == NODE_TYPE_MESH)
+                    else if (type == NODE_TYPE_MESH)
                     {
                         kMesh *asMesh = dynamic_cast<kMesh *>(obj);
                         if (asMesh && asMesh->getSerializeType() == "terrain")
@@ -7669,7 +8267,7 @@ void PanelInspector::draw(bool &opened)
                             typeLabel = "Terrain";
                         }
                     }
-                    if (type == NODE_TYPE_LIGHT)
+                    else if (type == NODE_TYPE_LIGHT)
                     {
                         typeIcon = iconObjLight;
                         typeLabel = "Light";
@@ -7910,6 +8508,11 @@ void PanelInspector::draw(bool &opened)
 
                 drawTransformSection(gui, obj, manager);
 
+                // Objects linked to a .ui asset expose 2D/3D GUI placement and
+                // pointer-forwarding options.
+                if (!manager->getObjectUiAsset(obj->getUuid()).empty())
+                    drawUiObjectSection(gui, obj, manager);
+
                 // Determine which sections of this prefab node differ from the
                 // source template, so only actually-modified property labels
                 // turn yellow/orange (not every label on a dirty prefab). Works
@@ -7969,8 +8572,9 @@ void PanelInspector::draw(bool &opened)
                     drawReflectionProbeSection(gui, static_cast<kReflectionProbe *>(obj), manager);
 
                 // Empty objects expose the editor gizmo (shape + offset
-                // transform) as an authoring aid.
-                if (type == NODE_TYPE_OBJECT)
+                // transform) as an authoring aid. UI and particle objects are
+                // not empty objects, so they don't get the gizmo section.
+                if (type == NODE_TYPE_OBJECT && !isUiObject && !isParticleObject)
                     drawGizmoSection(gui, obj, manager);
 
                 drawParticleSection(gui, obj, manager, dirtySections.particle);

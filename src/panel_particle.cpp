@@ -12,6 +12,280 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
+// ---------------------------------------------------------------------------
+// Sprite-sheet crop helpers
+// ---------------------------------------------------------------------------
+
+// Normalizes a normalized crop rectangle (u0, v0, u1, v1) to 0..1, keeps the
+// coordinate order and enforces a minimum size so the box never degenerates.
+static void normalizeCropRect(float r[4], float minSize = 0.02f)
+{
+    for (int i = 0; i < 4; ++i)
+        r[i] = std::clamp(r[i], 0.0f, 1.0f);
+    if (r[2] < r[0]) std::swap(r[0], r[2]);
+    if (r[3] < r[1]) std::swap(r[1], r[3]);
+    if (r[2] - r[0] < minSize)
+    {
+        const float maxStart = 1.0f - minSize;
+        r[0] = (r[0] < maxStart) ? r[0] : maxStart;
+        r[2] = (r[0] + minSize < 1.0f) ? (r[0] + minSize) : 1.0f;
+        if (r[2] - r[0] < minSize)
+            r[0] = (r[2] - minSize > 0.0f) ? (r[2] - minSize) : 0.0f;
+    }
+    if (r[3] - r[1] < minSize)
+    {
+        const float maxStart = 1.0f - minSize;
+        r[1] = (r[1] < maxStart) ? r[1] : maxStart;
+        r[3] = (r[1] + minSize < 1.0f) ? (r[1] + minSize) : 1.0f;
+        if (r[3] - r[1] < minSize)
+            r[1] = (r[3] - minSize > 0.0f) ? (r[3] - minSize) : 0.0f;
+    }
+}
+
+// Resolves the sprite texture of an emitter so the crop editor can show it.
+// Accepts an Assets-relative path, a path with an "Assets/" or absolute
+// prefix, or a unique filename match against the project image assets.
+// Returns the GL texture id (0 when not resolvable) and writes the pixel size.
+static uint32_t particleSpritePreviewTexture(Manager* manager, const std::string& spritePath, ImVec2& outSize)
+{
+    outSize = ImVec2(0.0f, 0.0f);
+    if (!manager || spritePath.empty())
+        return 0;
+
+    auto normalize = [](const std::string& s)
+    {
+        std::string out = s;
+        for (char& c : out)
+            c = (char)std::tolower((unsigned char)c);
+        std::replace(out.begin(), out.end(), '\\', '/');
+        return out;
+    };
+
+    std::string needle = normalize(spritePath);
+    if (!manager->projectPath.empty())
+    {
+        const std::string assetsPrefix = normalize(manager->projectPath.generic_string() +
+                                                   "/Assets/");
+        if (needle.compare(0, assetsPrefix.size(), assetsPrefix) == 0)
+            needle = needle.substr(assetsPrefix.size());
+    }
+    if (needle.compare(0, 7, "assets/") == 0)
+        needle = needle.substr(7);
+
+    const std::string needleFile = fs::path(needle).filename().string();
+    std::string fileFallback;
+    int fileMatches = 0;
+    std::string uuid;
+    for (const auto& kv : manager->fileMap)
+    {
+        if (kv.second.type != "image")
+            continue;
+        const std::string cand = normalize(kv.second.path);
+        if (cand == needle)
+        {
+            uuid = kv.first;
+            break;
+        }
+        if (cand.size() > needle.size() &&
+            cand.compare(cand.size() - needle.size(), needle.size(), needle) == 0)
+        {
+            uuid = kv.first;
+            break;
+        }
+        if (needle.size() > cand.size() &&
+            needle.compare(needle.size() - cand.size(), cand.size(), cand) == 0)
+        {
+            uuid = kv.first;
+            break;
+        }
+        if (!needleFile.empty() && fs::path(cand).filename().string() == needleFile)
+        {
+            fileFallback = kv.first;
+            ++fileMatches;
+        }
+    }
+    if (uuid.empty() && fileMatches == 1)
+        uuid = fileFallback;
+    if (uuid.empty())
+        return 0;
+
+    if (kTexture2D* tex = manager->getProjectTexture(uuid, "particleSprite"))
+    {
+        if (tex->getTextureID() != 0)
+        {
+            outSize = ImVec2((float)tex->getWidth(), (float)tex->getHeight());
+            return tex->getTextureID();
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief Interactive normalized (u0, v0, u1, v1) sprite-sheet crop editor.
+ *
+ * Mirrors the UI editor's image crop control: shows the whole texture with the
+ * area outside the crop dimmed, an outline and eight grab handles plus
+ * drag-to-move and numeric DragFloat4 fields.
+ *
+ * @return true when @p crop was modified.
+ */
+static bool drawParticleSpriteCropControls(uint32_t glId, ImVec2 texSize, float crop[4])
+{
+    bool changed = false;
+    const float minSize = 0.02f;
+    const float original[4] = { crop[0], crop[1], crop[2], crop[3] };
+
+    if (ImGui::DragFloat4("Crop Rect", crop, 0.005f, 0.0f, 1.0f, "%.3f"))
+        changed = true;
+    normalizeCropRect(crop, minSize);
+
+    float availW = ImGui::GetContentRegionAvail().x;
+    if (availW < 32.0f) availW = 32.0f;
+    const float aspect = (texSize.x > 0.0f && texSize.y > 0.0f) ? (texSize.x / texSize.y) : 1.0f;
+    float dispW = availW;
+    float dispH = dispW / aspect;
+    const float maxH = 220.0f;
+    if (dispH > maxH)
+    {
+        dispH = maxH;
+        dispW = dispH * aspect;
+    }
+    const ImVec2 areaMin = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##particlecroparea", ImVec2(availW, dispH));
+    const ImVec2 imgMin(areaMin.x + (availW - dispW) * 0.5f, areaMin.y);
+    const ImVec2 imgMax(imgMin.x + dispW, imgMin.y + dispH);
+    const ImVec2 imgSize(dispW, dispH);
+
+    auto toScreen = [&](float u, float v) -> ImVec2
+    {
+        return ImVec2(imgMin.x + u * imgSize.x, imgMin.y + v * imgSize.y);
+    };
+    ImVec2 c0 = toScreen(crop[0], crop[1]);
+    ImVec2 c1 = toScreen(crop[2], crop[3]);
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const float hit = 8.0f;
+    enum Handle { None, Move, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight };
+    Handle over = None;
+    if (glId != 0)
+    {
+        const bool nearX = mouse.x >= c0.x - hit && mouse.x <= c1.x + hit;
+        const bool nearY = mouse.y >= c0.y - hit && mouse.y <= c1.y + hit;
+        if (nearX && nearY)
+        {
+            const bool onL = fabsf(mouse.x - c0.x) <= hit;
+            const bool onR = fabsf(mouse.x - c1.x) <= hit;
+            const bool onT = fabsf(mouse.y - c0.y) <= hit;
+            const bool onB = fabsf(mouse.y - c1.y) <= hit;
+            if (onL && onT) over = TopLeft;
+            else if (onR && onT) over = TopRight;
+            else if (onL && onB) over = BottomLeft;
+            else if (onR && onB) over = BottomRight;
+            else if (onL) over = Left;
+            else if (onR) over = Right;
+            else if (onT) over = Top;
+            else if (onB) over = Bottom;
+            else if (mouse.x > c0.x && mouse.x < c1.x &&
+                     mouse.y > c0.y && mouse.y < c1.y)
+                over = Move;
+        }
+    }
+
+    static ImGuiID activeCropItem = 0;
+    static Handle activeHandle = None;
+    const ImGuiID itemId = ImGui::GetItemID();
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && over != None)
+    {
+        activeCropItem = itemId;
+        activeHandle = over;
+    }
+    if (activeCropItem == itemId && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+    {
+        activeCropItem = 0;
+        activeHandle = None;
+    }
+    if (activeCropItem == itemId && activeHandle != None)
+    {
+        if (activeHandle == Move)
+        {
+            const ImVec2 d = ImGui::GetIO().MouseDelta;
+            const float cw = crop[2] - crop[0];
+            const float ch = crop[3] - crop[1];
+            const float nx = ImClamp(crop[0] + d.x / imgSize.x, 0.0f, 1.0f - cw);
+            const float ny = ImClamp(crop[1] + d.y / imgSize.y, 0.0f, 1.0f - ch);
+            crop[0] = nx; crop[1] = ny;
+            crop[2] = nx + cw; crop[3] = ny + ch;
+        }
+        else
+        {
+            const float nx = ImClamp((mouse.x - imgMin.x) / imgSize.x, 0.0f, 1.0f);
+            const float ny = ImClamp((mouse.y - imgMin.y) / imgSize.y, 0.0f, 1.0f);
+            if (activeHandle == Left || activeHandle == TopLeft || activeHandle == BottomLeft)
+                crop[0] = ImMin(nx, crop[2] - minSize);
+            if (activeHandle == Right || activeHandle == TopRight || activeHandle == BottomRight)
+                crop[2] = ImMax(nx, crop[0] + minSize);
+            if (activeHandle == Top || activeHandle == TopLeft || activeHandle == TopRight)
+                crop[1] = ImMin(ny, crop[3] - minSize);
+            if (activeHandle == Bottom || activeHandle == BottomLeft || activeHandle == BottomRight)
+                crop[3] = ImMax(ny, crop[1] + minSize);
+        }
+        normalizeCropRect(crop, minSize);
+        c0 = toScreen(crop[0], crop[1]);
+        c1 = toScreen(crop[2], crop[3]);
+    }
+
+    const bool cropHovered = ImGui::IsItemHovered() ||
+                             (activeCropItem == itemId && activeHandle != None);
+    if (cropHovered)
+    {
+        if (over == Left || over == Right)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        else if (over == Top || over == Bottom)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        else if (over == TopLeft || over == BottomRight)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+        else if (over == TopRight || over == BottomLeft)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (glId != 0)
+        dl->AddImage((ImTextureRef)(intptr_t)glId, imgMin, imgMax);
+    else
+        dl->AddRectFilled(imgMin, imgMax, IM_COL32(35, 35, 42, 255));
+    dl->AddRect(imgMin, imgMax, IM_COL32(120, 120, 130, 200));
+    const ImU32 shade = IM_COL32(0, 0, 0, 150);
+    dl->AddRectFilled(imgMin, ImVec2(imgMax.x, c0.y), shade);
+    dl->AddRectFilled(ImVec2(imgMin.x, c1.y), imgMax, shade);
+    dl->AddRectFilled(ImVec2(imgMin.x, c0.y), ImVec2(c0.x, c1.y), shade);
+    dl->AddRectFilled(ImVec2(c1.x, c0.y), ImVec2(imgMax.x, c1.y), shade);
+    dl->AddRect(c0, c1, IM_COL32(255, 200, 80, 255), 0.0f, 0, 2.0f);
+    const float hs = 4.0f;
+    const ImU32 hc = IM_COL32(255, 220, 120, 255);
+    const ImVec2 mids[4] = {
+        ImVec2((c0.x + c1.x) * 0.5f, c0.y),
+        ImVec2((c0.x + c1.x) * 0.5f, c1.y),
+        ImVec2(c0.x, (c0.y + c1.y) * 0.5f),
+        ImVec2(c1.x, (c0.y + c1.y) * 0.5f)
+    };
+    const ImVec2 corners[4] = {
+        c0, ImVec2(c1.x, c0.y), ImVec2(c0.x, c1.y), c1
+    };
+    for (const ImVec2& h : mids)
+        dl->AddRectFilled(ImVec2(h.x - hs, h.y - hs), ImVec2(h.x + hs, h.y + hs), hc);
+    for (const ImVec2& h : corners)
+        dl->AddRectFilled(ImVec2(h.x - hs, h.y - hs), ImVec2(h.x + hs, h.y + hs), hc);
+
+    if (ImGui::Button("Reset Crop"))
+    {
+        crop[0] = 0.0f; crop[1] = 0.0f; crop[2] = 1.0f; crop[3] = 1.0f;
+        changed = true;
+    }
+    for (int i = 0; i < 4; ++i)
+        if (crop[i] != original[i]) changed = true;
+    return changed;
+}
+
 // ===========================================================================
 // ParticleEmitterDef serialisation
 // ===========================================================================
@@ -66,10 +340,20 @@ json ParticleEmitterDef::toJson() const
     j["sprite_fps"]     = spriteFps;
     j["sprite_animate"] = spriteAnimate;
     j["sprite_random_frame"] = spriteRandomFrame;
+    j["sprite_crop_enabled"] = spriteCropEnabled;
+    j["sprite_crop"] = json::array({ spriteCropRect[0], spriteCropRect[1],
+                                     spriteCropRect[2], spriteCropRect[3] });
     j["mesh_scale"]     = meshScale;
     j["trail_width"]    = trailWidth;
     j["trail_time"]     = trailTime;
     j["trail_segments"] = trailSegments;
+
+    j["audio_uuid"]     = audioUuid;
+    j["audio_path"]     = audioPath;
+    j["audio_volume"]   = audioVolume;
+    j["audio_loop"]     = audioLoop;
+    j["audio_fade_in"]  = audioFadeIn;
+    j["audio_fade_out"] = audioFadeOut;
 
     if (!bursts.empty())
     {
@@ -190,10 +474,26 @@ void ParticleEmitterDef::fromJson(const json& j)
     spriteFps = j.value("sprite_fps", 0.0f);
     spriteAnimate = j.value("sprite_animate", true);
     spriteRandomFrame = j.value("sprite_random_frame", true);
+    spriteCropEnabled = j.value("sprite_crop_enabled", false);
+    spriteCropRect[0] = 0.0f; spriteCropRect[1] = 0.0f;
+    spriteCropRect[2] = 1.0f; spriteCropRect[3] = 1.0f;
+    if (j.contains("sprite_crop") && j["sprite_crop"].is_array() && j["sprite_crop"].size() == 4)
+    {
+        for (int i = 0; i < 4; ++i)
+            spriteCropRect[i] = j["sprite_crop"][i].get<float>();
+        normalizeCropRect(spriteCropRect);
+    }
     meshScale = j.value("mesh_scale", 1.0f);
     trailWidth = j.value("trail_width", 0.05f);
     trailTime = j.value("trail_time", 0.3f);
     trailSegments = j.value("trail_segments", 8);
+
+    audioUuid    = j.value("audio_uuid", std::string());
+    audioPath    = j.value("audio_path", std::string());
+    audioVolume  = j.value("audio_volume", 1.0f);
+    audioLoop    = j.value("audio_loop", false);
+    audioFadeIn  = j.value("audio_fade_in", 0.0f);
+    audioFadeOut = j.value("audio_fade_out", 0.0f);
 
     bursts.clear();
     if (j.contains("bursts") && j["bursts"].is_array())
@@ -296,27 +596,35 @@ static const char* shapeName(ParticleEmitShape s)
     return "Point";
 }
 
+namespace
+{
+    std::string particleGenerateUuid()
+    {
+        static std::random_device rd;
+        static std::mt19937_64 gen(rd());
+        static std::uniform_int_distribution<uint64_t> dist;
+
+        uint64_t high = dist(gen);
+        uint64_t low  = dist(gen);
+        high &= 0xFFFFFFFFFFFF0FFFULL;
+        high |= 0x0000000000004000ULL;
+        low  &= 0x3FFFFFFFFFFFFFFFULL;
+        low  |= 0x8000000000000000ULL;
+
+        std::stringstream ss;
+        ss << std::hex << std::setfill('0');
+        ss << std::setw(8) << (uint32_t)(high >> 32) << "-";
+        ss << std::setw(4) << (uint16_t)(high >> 16) << "-";
+        ss << std::setw(4) << (uint16_t)(high)       << "-";
+        ss << std::setw(4) << (uint16_t)(low >> 48)  << "-";
+        ss << std::setw(12)<< (low & 0x0000FFFFFFFFFFFFULL);
+        return ss.str();
+    }
+}
+
 std::string PanelParticle::generateUuid()
 {
-    static std::random_device rd;
-    static std::mt19937_64 gen(rd());
-    static std::uniform_int_distribution<uint64_t> dist;
-
-    uint64_t high = dist(gen);
-    uint64_t low  = dist(gen);
-    high &= 0xFFFFFFFFFFFF0FFFULL;
-    high |= 0x0000000000004000ULL;
-    low  &= 0x3FFFFFFFFFFFFFFFULL;
-    low  |= 0x8000000000000000ULL;
-
-    std::stringstream ss;
-    ss << std::hex << std::setfill('0');
-    ss << std::setw(8) << (uint32_t)(high >> 32) << "-";
-    ss << std::setw(4) << (uint16_t)(high >> 16) << "-";
-    ss << std::setw(4) << (uint16_t)(high)       << "-";
-    ss << std::setw(4) << (uint16_t)(low >> 48)  << "-";
-    ss << std::setw(12)<< (low & 0x0000FFFFFFFFFFFFULL);
-    return ss.str();
+    return particleGenerateUuid();
 }
 
 void SDLCALL PanelParticle::saveParticleCallback(void* userdata, const char* const* filelist, int filter)
@@ -328,11 +636,15 @@ void SDLCALL PanelParticle::saveParticleCallback(void* userdata, const char* con
         path += ".particle";
 
     self->doc.uuid = self->doc.uuid.empty() ? generateUuid() : self->doc.uuid;
+    self->doc.name = fs::path(path).stem().string();
     json j = self->doc.toJson();
     std::ofstream ofs(path);
     ofs << j.dump(2);
     self->filePath = path;
     self->doc.dirty = false;
+    ++self->revision;
+    if (self->manager)
+        self->manager->onParticleAssetSaved(path);
 }
 
 // ===========================================================================
@@ -354,9 +666,17 @@ void PanelParticle::newDoc()
     doc.looping = true;
     doc.dirty = false;
     filePath.clear();
-    selectedEmitter = -1;
     currentTime = 0.0f;
     isPlaying = true;
+    // Start with a usable default emitter so a freshly created particle asset
+    // plays immediately (world preview, UI Particle widget, attached objects).
+    ParticleEmitterDef emitter;
+    emitter.uuid = generateUuid();
+    emitter.name = "Emitter 1";
+    emitter.startTime = 0.0f;
+    emitter.endTime = doc.duration;
+    doc.emitters.push_back(emitter);
+    selectedEmitter = 0;
     ++revision;
 }
 
@@ -375,6 +695,8 @@ void PanelParticle::loadDoc(const std::string& path)
         json j = json::parse(ifs);
         doc.fromJson(j);
         filePath = path;
+        // The particle system's name always follows the asset file name.
+        doc.name = fs::path(path).stem().string();
         doc.dirty = false;
         selectedEmitter = doc.emitters.empty() ? -1 : 0;
         currentTime = 0.0f;
@@ -393,10 +715,17 @@ void PanelParticle::saveDoc()
     }
 
     doc.uuid = doc.uuid.empty() ? generateUuid() : doc.uuid;
+    doc.name = fs::path(filePath).stem().string();
     json j = doc.toJson();
     std::ofstream ofs(filePath);
     ofs << j.dump(2);
+    ofs.close();
     doc.dirty = false;
+    ++revision;
+    // Refresh linked scene objects, the running simulation and UI Particle
+    // widgets with the newly saved parameters.
+    if (manager)
+        manager->onParticleAssetSaved(filePath);
 }
 
 void PanelParticle::saveDocAs()
@@ -426,6 +755,7 @@ bool PanelParticle::saveTo(const std::string &path)
         return false;
     if (doc.uuid.empty())
         doc.uuid = generateUuid();
+    doc.name = fs::path(path).stem().string();
     std::ofstream ofs(path);
     if (!ofs.is_open())
         return false;
@@ -433,6 +763,9 @@ bool PanelParticle::saveTo(const std::string &path)
     ofs.close();
     filePath = path;
     doc.dirty = false;
+    ++revision;
+    if (manager)
+        manager->onParticleAssetSaved(path);
     return true;
 }
 
@@ -444,9 +777,9 @@ void PanelParticle::setPreviewPlaying(bool playing)
         currentTime = 0.0f;
         const bool gameRunning = manager->panelGame &&
                                  manager->panelGame->getPlayState() != GamePlayState::Stopped;
-        if (!gameRunning && manager->activeMode == Manager::EditorMode::GameWorld)
+        if (!gameRunning && !manager->particlePreviewActive)
         {
-            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath, ".particle");
+            manager->setParticlePreviewEnabled(true);
             manager->updateParticlePreview(0.0f);
         }
         manager->restartParticlePreview();
@@ -474,14 +807,39 @@ std::string PanelParticle::resolveAssetPath(const std::string &path) const
     return path;
 }
 
-std::vector<kParticle> PanelParticle::buildRuntimeEmitters() const
+// ===========================================================================
+// Standalone particle conversion helpers
+// ===========================================================================
+
+bool loadParticleDocFromFile(const std::string& path, ParticleDoc& out)
+{
+    std::ifstream ifs(path);
+    if (!ifs.is_open())
+        return false;
+    try
+    {
+        json j = json::parse(ifs);
+        out.fromJson(j);
+        out.dirty = false;
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+std::vector<kParticle> buildParticleRuntimeEmitters(
+    const ParticleDoc& doc,
+    const std::function<std::string(const std::string&)>& resolveMeshPath,
+    const std::function<std::string(const std::string&)>& resolveAudioPath)
 {
     std::vector<kParticle> out;
     out.reserve(doc.emitters.size());
     for (const ParticleEmitterDef &e : doc.emitters)
     {
         kParticle p;
-        p.uuid = e.uuid.empty() ? generateUuid() : e.uuid;
+        p.uuid = e.uuid.empty() ? particleGenerateUuid() : e.uuid;
         p.name = e.name;
         p.isActive = e.active;
         p.looping = doc.looping;
@@ -535,21 +893,62 @@ std::vector<kParticle> PanelParticle::buildRuntimeEmitters() const
         p.spriteFps = e.spriteFps;
         p.spriteAnimate = e.spriteAnimate;
         p.spriteRandomFrame = e.spriteRandomFrame;
+        p.spriteCropEnabled = e.spriteCropEnabled;
+        p.spriteCropRect = kVec4(e.spriteCropRect[0], e.spriteCropRect[1],
+                                 e.spriteCropRect[2], e.spriteCropRect[3]);
         p.meshUuid = e.meshUuid;
         p.materialUuid = e.materialUuid;
         p.meshScale = e.meshScale;
-        if (!e.meshUuid.empty() && manager)
+        if (!e.meshUuid.empty() && resolveMeshPath)
         {
-            auto it = manager->fileMap.find(e.meshUuid);
-            if (it != manager->fileMap.end())
-                p.meshPath = it->second.path;
+            const std::string resolved = resolveMeshPath(e.meshUuid);
+            if (!resolved.empty())
+                p.meshPath = resolved;
         }
         p.trailWidth = e.trailWidth;
         p.trailTime = e.trailTime;
         p.trailSegments = e.trailSegments;
+        p.audioUuid = e.audioUuid;
+        p.audioFile = e.audioPath;
+        p.audioVolume = e.audioVolume;
+        p.audioLoop = e.audioLoop;
+        p.audioFadeIn = e.audioFadeIn;
+        p.audioFadeOut = e.audioFadeOut;
+        if (!e.audioUuid.empty() && resolveAudioPath)
+        {
+            const std::string resolved = resolveAudioPath(e.audioUuid);
+            if (!resolved.empty())
+                p.audioFile = resolved;
+        }
         out.push_back(std::move(p));
     }
     return out;
+}
+
+std::vector<kParticle> PanelParticle::buildRuntimeEmitters() const
+{
+    return buildParticleRuntimeEmitters(
+        doc,
+        [this](const std::string &meshUuid) -> std::string
+        {
+            if (!manager)
+                return {};
+            auto it = manager->fileMap.find(meshUuid);
+            if (it == manager->fileMap.end())
+                return {};
+            fs::path mp(it->second.path.c_str());
+            if (mp.is_relative() && !manager->projectPath.empty())
+                mp = fs::path(manager->projectPath.c_str()) / "Assets" / mp;
+            return mp.string();
+        },
+        [this](const std::string &audioUuid) -> std::string
+        {
+            if (!manager)
+                return {};
+            std::error_code ec;
+            const fs::path p = manager->resolveAudioAssetPath(audioUuid);
+            return p.empty() ? std::string() : p.string();
+        });
 }
 
 bool PanelParticle::attachToSelectedObject()
@@ -559,11 +958,24 @@ bool PanelParticle::attachToSelectedObject()
     kObject *obj = manager->getActiveSelectedObject();
     if (!obj)
         return false;
+
+    // Link the object to this .particle asset so the Inspector's "Edit Particle"
+    // button opens it and future saves refresh the object's emitters.
+    const kString assetUuid = manager->findAssetUuidByFilePath(filePath);
+    if (!assetUuid.empty())
+        manager->setObjectParticleAsset(obj->getUuid(), assetUuid);
+
     std::vector<kParticle> emitters = buildRuntimeEmitters();
     auto &particles = obj->getParticles();
     particles.clear();
     for (kParticle &p : emitters)
+    {
+        // Emitters are keyed by UUID in kParticleManager, so give each object's
+        // copy a unique prefix when several objects share one asset.
+        if (!assetUuid.empty())
+            p.uuid = obj->getUuid() + "_" + p.uuid;
         obj->addParticle(p);
+    }
     manager->projectSaved = false;
     manager->refreshWindowTitle();
     if (manager->panelHierarchy)
@@ -683,15 +1095,12 @@ void PanelParticle::drawToolbar()
 
     ImGui::Separator();
 
-    char nameBuf[256];
-    strncpy_s(nameBuf, sizeof(nameBuf), doc.name.c_str(), _TRUNCATE);
-    ImGui::SetNextItemWidth(200);
-    if (ImGui::InputText("Name", nameBuf, sizeof(nameBuf)))
+    // The system name follows the asset file name and is not edited here.
+    if (!filePath.empty())
     {
-        doc.name = nameBuf;
-        markDirty();
+        ImGui::TextUnformatted(fs::path(filePath).filename().string().c_str());
+        ImGui::SameLine();
     }
-    ImGui::SameLine();
     ImGui::SetNextItemWidth(100);
     if (ImGui::InputFloat("Duration", &doc.duration, 0.5f, 1.0f, "%.1f"))
     {
@@ -715,7 +1124,15 @@ void PanelParticle::drawPreviewViewport()
 
     const float availW = ImGui::GetContentRegionAvail().x;
     const float availH = ImGui::GetContentRegionAvail().y;
-    const float previewH = std::min(260.0f, std::max(170.0f, availH * 0.36f));
+
+    // Height of the preview viewport. When the user has not dragged the splitter
+    // (previewViewportHeight == 0) it follows the automatic default; otherwise the
+    // user-chosen height is used, clamped so the timeline/detail panels stay usable.
+    const float autoH = std::min(260.0f, std::max(170.0f, availH * 0.36f));
+    const float minPreviewH = 120.0f;
+    const float maxPreviewH = std::max(minPreviewH, availH - 90.0f);
+    const float previewH = std::clamp(previewViewportHeight > 0.0f ? previewViewportHeight : autoH,
+                                      minPreviewH, maxPreviewH);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::BeginChild("##ParticlePreviewViewport", ImVec2(availW, previewH), true,
@@ -726,7 +1143,7 @@ void PanelParticle::drawPreviewViewport()
     previewWidth = (int)size.x;
     previewHeight = (int)size.y;
 
-    const bool previewMode = manager->activeMode == Manager::EditorMode::ParticlePreview;
+    const bool previewMode = manager->particlePreviewActive;
     bool showing = false;
     if (previewMode && manager->particleRenderer && manager->previewWorld && manager->previewCamera &&
         size.x > 1.0f && size.y > 1.0f)
@@ -742,7 +1159,7 @@ void PanelParticle::drawPreviewViewport()
         ImGui::TextWrapped("Enter Particle Preview to render the effect in this window.");
         if (ImGui::Button("Show Preview"))
         {
-            manager->setEditorMode(Manager::EditorMode::ParticlePreview, filePath, ".particle");
+            manager->setParticlePreviewEnabled(true);
             manager->updateParticlePreview(0.0f);
             if (!isPlaying)
                 setPreviewPlaying(true);
@@ -783,6 +1200,42 @@ void PanelParticle::drawPreviewViewport()
     }
 
     ImGui::EndChild();
+
+    // --- Resize splitter ---------------------------------------------------
+    // Draggable grip under the preview viewport: drag vertically to resize the
+    // preview (the FBO follows previewWidth/previewHeight automatically),
+    // double-click to restore the automatic height.
+    ImGui::PushID("PreviewSplitter");
+    ImGui::InvisibleButton("##grip", ImVec2(std::max(availW, 1.0f), 8.0f));
+    const bool splitterHovered = ImGui::IsItemHovered();
+    const bool splitterActive  = ImGui::IsItemActive();
+    if (splitterHovered || splitterActive)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    if (splitterHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+    {
+        previewViewportHeight = 0.0f; // back to the automatic height
+    }
+    else if (splitterActive)
+    {
+        previewViewportHeight = std::clamp(previewH + ImGui::GetIO().MouseDelta.y,
+                                           minPreviewH, maxPreviewH);
+    }
+    {
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 gmin = ImGui::GetItemRectMin();
+        const ImVec2 gmax = ImGui::GetItemRectMax();
+        const float  midY = (gmin.y + gmax.y) * 0.5f;
+        const float  midX = (gmin.x + gmax.x) * 0.5f;
+        const ImU32  gripCol = (splitterHovered || splitterActive)
+                                   ? IM_COL32(150, 185, 255, 255)
+                                   : IM_COL32(110, 110, 110, 180);
+        dl->AddLine(ImVec2(gmin.x, midY), ImVec2(gmax.x, midY), gripCol, 1.0f);
+        dl->AddRectFilled(ImVec2(midX - 24.0f, midY - 2.0f),
+                          ImVec2(midX + 24.0f, midY + 2.0f), gripCol, 2.0f);
+    }
+    if (splitterHovered && !splitterActive)
+        ImGui::SetTooltip("Drag to resize the preview (double-click to reset)");
+    ImGui::PopID();
 }
 
 // ---------------------------------------------------------------------------
@@ -970,12 +1423,19 @@ void PanelParticle::drawEmitterDetail()
     ParticleEmitterDef& e = doc.emitters[selectedEmitter];
 
     // ---- Emitter / timing -------------------------------------------------
+    // NOTE: CollapsingHeader does NOT push an ID scope, so every widget inside
+    // every section below lives in the window's root ID scope. Each section is
+    // therefore wrapped in its own PushID()/PopID() so identical labels across
+    // sections (e.g. "T", "Value", "X", "+ Add Key") cannot collide.
     if (ImGui::CollapsingHeader("Emitter", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::PushID("EmitterSection");
         char nameBuf[128];
         strncpy_s(nameBuf, sizeof(nameBuf), e.name.c_str(), _TRUNCATE);
         ImGui::SetNextItemWidth(200);
-        if (ImGui::InputText("Name", nameBuf, sizeof(nameBuf)))
+        // "Name##EmitterName" keeps this emitter field's ID distinct from the
+        // document name field in the toolbar ("Name##SystemName").
+        if (ImGui::InputText("Name##EmitterName", nameBuf, sizeof(nameBuf)))
         {
             e.name = nameBuf;
             markDirty();
@@ -1000,11 +1460,13 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::InputInt("Pre-emit", &e.preEmitCount, 1, 10)) markDirty();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Particles emitted instantly when the emitter starts.");
+        ImGui::PopID(); // EmitterSection
     }
 
     // ---- Emission ---------------------------------------------------------
     if (ImGui::CollapsingHeader("Emission", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::PushID("EmissionSection");
         ImGui::SetNextItemWidth(150);
         if (ImGui::InputFloat("Rate (particles/s)", &e.emissionRate, 1.0f, 10.0f, "%.0f")) markDirty();
         ImGui::SameLine();
@@ -1049,11 +1511,13 @@ void PanelParticle::drawEmitterDetail()
             e.bursts.push_back({0.0f, 10});
             markDirty();
         }
+        ImGui::PopID(); // EmissionSection
     }
 
     // ---- Velocity ---------------------------------------------------------
     if (ImGui::CollapsingHeader("Velocity", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::PushID("VelocitySection");
         ImGui::SetNextItemWidth(150);
         if (ImGui::InputFloat("Speed", &e.speed, 0.1f, 1.0f, "%.2f")) markDirty();
         ImGui::SameLine();
@@ -1077,11 +1541,13 @@ void PanelParticle::drawEmitterDetail()
         ImGui::SameLine();
         ImGui::SetNextItemWidth(150);
         if (ImGui::InputFloat("Angular Var", &e.angularVelocityVar, 1.0f, 15.0f, "%.1f")) markDirty();
+        ImGui::PopID(); // VelocitySection
     }
 
     // ---- Emission shape ---------------------------------------------------
     if (ImGui::CollapsingHeader("Emission Shape", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::PushID("EmissionShapeSection");
         static const char* shapes[] = { "Point", "Sphere", "Cone", "Box", "Hemisphere", "Circle", "Ring", "Line", "Cylinder" };
         int curShape = (int)e.shape;
         ImGui::SetNextItemWidth(150);
@@ -1098,11 +1564,13 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::SliderFloat3("Shape Size", &e.shapeSize[0], 0.01f, 10.0f)) markDirty();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Point: unused. Sphere/Hemisphere/Circle: radius. Ring: radius (x) and thickness (y). Line: half-length (x). Cylinder: radius (x) and half-height (y). Box: half extents. Cone: radius (x) and height (y).");
+        ImGui::PopID(); // EmissionShapeSection
     }
 
     // ---- Visual / rendering ----------------------------------------------
     if (ImGui::CollapsingHeader("Visual & Rendering", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::PushID("VisualSection");
         ImGui::ColorEdit4("Start Color", &e.colorStart[0], ImGuiColorEditFlags_Float);
         if (ImGui::IsItemEdited()) markDirty();
         ImGui::ColorEdit4("End Color", &e.colorEnd[0], ImGuiColorEditFlags_Float);
@@ -1183,6 +1651,27 @@ void PanelParticle::drawEmitterDetail()
             if (ImGui::Checkbox("Random Start", &e.spriteRandomFrame)) markDirty();
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Animate steps through Columns x Rows over the particle's lifetime; Random Start picks a random starting frame per particle.");
+
+            // Optional sprite-sheet crop: select a sub-rectangle of the texture
+            // with an interactive box (same control as the UI editor's image
+            // crop). Columns x Rows are laid out inside the selected region.
+            if (!e.spritePath.empty())
+            {
+                if (ImGui::Checkbox("Crop Sprite Sheet", &e.spriteCropEnabled))
+                    markDirty();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Limit the sprite sheet to a rectangular region of the texture. Columns x Rows are then laid out inside the crop box.");
+                if (e.spriteCropEnabled)
+                {
+                    normalizeCropRect(e.spriteCropRect);
+                    ImVec2 texSize(0.0f, 0.0f);
+                    const uint32_t previewTex = particleSpritePreviewTexture(manager, e.spritePath, texSize);
+                    ImGui::PushID("SpriteCrop");
+                    if (drawParticleSpriteCropControls(previewTex, texSize, e.spriteCropRect))
+                        markDirty();
+                    ImGui::PopID();
+                }
+            }
         }
         else
         {
@@ -1229,11 +1718,13 @@ void PanelParticle::drawEmitterDetail()
             ImGui::SetNextItemWidth(100);
             if (ImGui::InputInt("Trail Points", &e.trailSegments, 1, 4)) markDirty();
         }
+        ImGui::PopID(); // VisualSection
     }
 
     // ---- Physics ----------------------------------------------------------
     if (ImGui::CollapsingHeader("Physics"))
     {
+        ImGui::PushID("PhysicsSection");
         if (ImGui::Checkbox("Enable Physics", &e.physicsEnabled)) markDirty();
         ImGui::BeginDisabled(!e.physicsEnabled);
         ImGui::SetNextItemWidth(150);
@@ -1252,11 +1743,13 @@ void PanelParticle::drawEmitterDetail()
         ImGui::SameLine();
         ImGui::SetNextItemWidth(100);
         if (ImGui::SliderFloat("Friction", &e.friction, 0.0f, 1.0f, "%.2f")) markDirty();
+        ImGui::PopID(); // PhysicsSection
     }
 
     // ---- Affectors --------------------------------------------------------
     if (ImGui::CollapsingHeader("Affectors"))
     {
+        ImGui::PushID("AffectorsSection");
         static const char *affTypes[] = { "Gravity", "Drag", "Wind", "Vortex", "Attractor", "Repulsor", "Turbulence" };
         int delAff = -1;
         for (int i = 0; i < (int)e.affectors.size(); ++i)
@@ -1316,11 +1809,13 @@ void PanelParticle::drawEmitterDetail()
             e.affectors.push_back(a);
             markDirty();
         }
+        ImGui::PopID(); // AffectorsSection
     }
 
     // ---- Curves -----------------------------------------------------------
     if (ImGui::CollapsingHeader("Size over Lifetime"))
     {
+        ImGui::PushID("SizeCurveSection");
         auto& curve = e.sizeOverLifetime.keys;
         int delIdx = -1;
         for (int i = 0; i < (int)curve.size(); ++i)
@@ -1340,10 +1835,12 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); markDirty(); }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Multiplier applied to the start/end size at each normalised lifetime.");
+        ImGui::PopID(); // SizeCurveSection
     }
 
     if (ImGui::CollapsingHeader("Color over Lifetime"))
     {
+        ImGui::PushID("ColorCurveSection");
         auto& curve = e.colorOverLifetime.keys;
         int delIdx = -1;
         for (int i = 0; i < (int)curve.size(); ++i)
@@ -1362,10 +1859,12 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, e.colorStart}); markDirty(); }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Overrides the start/end colour blend when keys are present.");
+        ImGui::PopID(); // ColorCurveSection
     }
 
     if (ImGui::CollapsingHeader("Speed over Lifetime"))
     {
+        ImGui::PushID("SpeedCurveSection");
         auto& curve = e.speedOverLifetime.keys;
         int delIdx = -1;
         for (int i = 0; i < (int)curve.size(); ++i)
@@ -1385,6 +1884,85 @@ void PanelParticle::drawEmitterDetail()
         if (ImGui::Button("+ Add Key")) { curve.push_back({0.5f, 1.0f}); markDirty(); }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Multiplier applied to movement speed at each normalised lifetime.");
+        ImGui::PopID(); // SpeedCurveSection
+    }
+
+    // ---- Audio -------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Audio"))
+    {
+        ImGui::PushID("ParticleAudioSection");
+        if (!manager)
+        {
+            ImGui::TextDisabled("Open a project to assign a sound effect.");
+        }
+        else
+        {
+            std::vector<std::string> audioUuids = {""};
+            std::vector<std::string> audioNames = {"(None)"};
+            for (const auto &kv : manager->fileMap)
+            {
+                if (kv.second.type == "audio")
+                {
+                    audioUuids.push_back(kv.first);
+                    audioNames.push_back(fs::path(kv.second.path).stem().string());
+                }
+            }
+            std::vector<const char *> namePtrs;
+            namePtrs.reserve(audioNames.size());
+            for (auto &n : audioNames)
+                namePtrs.push_back(n.c_str());
+
+            int cur = 0;
+            for (size_t i = 0; i < audioUuids.size(); ++i)
+                if (audioUuids[i] == e.audioUuid)
+                {
+                    cur = (int)i;
+                    break;
+                }
+
+            ImGui::SetNextItemWidth(260);
+            if (ImGui::Combo("Sound Effect", &cur, namePtrs.data(), (int)namePtrs.size()))
+            {
+                e.audioUuid = audioUuids[cur];
+                if (cur == 0)
+                    e.audioPath.clear();
+                else
+                    e.audioPath = manager->resolveAudioAssetPath(e.audioUuid).string();
+                markDirty();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Sound effect played when the emitter starts (and on each loop cycle).");
+
+            ImGui::SetNextItemWidth(180);
+            if (ImGui::SliderFloat("Volume", &e.audioVolume, 0.0f, 2.0f, "%.2f"))
+                markDirty();
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Loop Sound", &e.audioLoop))
+                markDirty();
+
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputFloat("Fade In (s)", &e.audioFadeIn, 0.05f, 0.25f, "%.2f"))
+            {
+                e.audioFadeIn = std::max(0.0f, e.audioFadeIn);
+                markDirty();
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputFloat("Fade Out (s)", &e.audioFadeOut, 0.05f, 0.25f, "%.2f"))
+            {
+                e.audioFadeOut = std::max(0.0f, e.audioFadeOut);
+                markDirty();
+            }
+
+            if (!e.audioUuid.empty())
+            {
+                const bool playing = manager->isAudioAssetPreviewPlaying() &&
+                                     manager->audioPreviewAssetUuid == e.audioUuid;
+                if (ImGui::Button(playing ? "Stop Preview" : "Preview Sound"))
+                    manager->startAudioPreviewByUuid(e.audioUuid);
+            }
+        }
+        ImGui::PopID(); // ParticleAudioSection
     }
 }
 
@@ -1403,9 +1981,16 @@ void PanelParticle::draw(bool& isOpened)
     focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
 
     ImGui::SetNextWindowSize(ImVec2(1000, 760), ImGuiCond_FirstUseEver);
-    std::string title = "Particle Editor";
-    if (!doc.name.empty()) title += " - " + doc.name;
-    if (doc.dirty) title += " *";
+    // Keep the ImGui window identity stable: the visible title changes when the
+    // document name or dirty marker changes, but the "###ParticleEditor" suffix
+    // makes ImGui hash only the suffix so the window ID never changes. Without
+    // it, the first edit (appending " *") or a rename produces a new window ID
+    // that is not associated with the current dock node, which made the docked
+    // Particle Editor pop out into its own floating window.
+    std::string visibleTitle = "Particle Editor";
+    if (!doc.name.empty()) visibleTitle += " - " + doc.name;
+    if (doc.dirty) visibleTitle += " *";
+    std::string title = visibleTitle + "###ParticleEditor";
 
     if (!ImGui::Begin(title.c_str(), &isOpened))
     {
@@ -1419,14 +2004,30 @@ void PanelParticle::draw(bool& isOpened)
         ImGui::TextUnformatted("Select a scene object first (Hierarchy or Viewport).");
         ImGui::EndPopup();
     }
+
+    // The preview viewport (plus the toolbar above it) is pinned at the top of
+    // the panel: it is laid out directly in the window, which itself never
+    // scrolls. Only the region below the preview lives inside a scrolling child
+    // window, so the timeline and the emitter properties scroll up/down while
+    // the preview always stays visible.
     drawPreviewViewport();
     ImGui::Separator();
+
+    // ImVec2(0, 0) makes the child fill exactly the remaining height below the
+    // preview, so the parent window content never overflows (no outer scrollbar).
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##ParticleEditorScroll", ImVec2(0.0f, 0.0f), false,
+                      ImGuiWindowFlags_None);
+    ImGui::PopStyleVar();
+
     drawTimeline();
 
     ImGui::Separator();
     ImGui::Text("Emitter Properties");
     ImGui::Separator();
     drawEmitterDetail();
+
+    ImGui::EndChild();
 
     ImGui::End();
 

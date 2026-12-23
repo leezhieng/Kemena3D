@@ -206,7 +206,7 @@ struct SpotLight
     float  linear;
     float  quadratic;
     float3 diffuse;
-    float  _pad0;
+    float  distance;
     float3 specular;
     float  _pad1;
 };
@@ -282,7 +282,13 @@ float3 calcSpotLight(SpotLight light, float3 norm, float3 fragPos, float3 vdir, 
     float  eps    = light.cutOff - light.outerCutOff;
     float  intens = clamp((theta - light.outerCutOff) / eps, 0.0, 1.0);
     float  dist   = length(light.position - fragPos);
-    float  att    = 1.0 / (light.constant + light.linear * dist + light.quadratic * dist * dist);
+    float  rangeAtt = 1.0;
+    if (light.distance > 0.0)
+    {
+        float x = clamp(1.0 - dist / light.distance, 0.0, 1.0);
+        rangeAtt = x * x;
+    }
+    float  att    = rangeAtt / (light.constant + light.linear * dist + light.quadratic * dist * dist);
     return (light.diffuse * material.diffuse * diff +
             light.specular * material.specular * spec * specTex) * light.power * intens * att;
 }

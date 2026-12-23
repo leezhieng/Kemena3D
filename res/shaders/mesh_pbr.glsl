@@ -110,8 +110,6 @@ struct Material {
     float shininess;
     float metallic;
     float roughness;
-    vec3  metallicColor;
-    vec3  roughnessColor;
     vec3  emissive;
     float emissivePower;
 };
@@ -120,7 +118,6 @@ struct SunLight {
     float power;
     vec3  direction;
     vec3  diffuse;
-    vec3  specular;
 };
 
 struct PointLight {
@@ -130,7 +127,6 @@ struct PointLight {
     float linear;
     float quadratic;
     vec3  diffuse;
-    vec3  specular;
 };
 
 struct SpotLight {
@@ -139,11 +135,11 @@ struct SpotLight {
     vec3  direction;
     float cutOff;
     float outerCutOff;
+    float distance;
     float constant;
     float linear;
     float quadratic;
     vec3  diffuse;
-    vec3  specular;
 };
 
 // Material parameters exposed to the editor's material inspector.
@@ -153,13 +149,10 @@ struct SpotLight {
 // @var float     material.emissivePower Emissive Power
 // @var float     material.metallic    Metallic
 // @var float     material.roughness   Roughness
-// @var vec3      material.metallicColor Metallic Color
-// @var vec3      material.roughnessColor Roughness Color
 // @var vec2      material.tiling      UV Tiling
 // @var sampler2D albedoMap            Albedo
 // @var sampler2D normalMap            Normal
-// @var sampler2D metallicRoughnessMap Metal/Rough
-// @var sampler2D aoMap                AO
+// @var sampler2D metalRoughAOMap      Metal/Rough/AO
 // @var sampler2D emissiveMap          Emissive
 uniform Material  material;
 uniform vec3      viewPos;
@@ -170,13 +163,11 @@ uniform bool      decalFadeEnabled;
 
 uniform sampler2D albedoMap;
 uniform sampler2D normalMap;
-uniform sampler2D metallicRoughnessMap;
-uniform sampler2D aoMap;
+uniform sampler2D metalRoughAOMap;
 uniform sampler2D emissiveMap;
 uniform bool      has_albedoMap;
 uniform bool      has_normalMap;
-uniform bool      has_metallicRoughnessMap;
-uniform bool      has_aoMap;
+uniform bool      has_metalRoughAOMap;
 uniform bool      has_emissiveMap;
 
 // Baked lightmap binding (second UV channel or fallback primary UVs).
@@ -198,6 +189,33 @@ uniform int       pointLightNum;
 uniform PointLight pointLights[32];
 uniform int       spotLightNum;
 uniform SpotLight spotLights[32];
+
+// Projected light textures ("cookies"/gobos). Each active cookie light gets a
+// compact descriptor so adding the feature does not grow the big light arrays
+// (the fragment stage is close to the OpenGL constant-register limit).
+//   cookieLightInfo : x = type (0 sun, 1 point, 2 spot), y = light array index,
+//                     z = mode (0 = luminance shadow mask, 1 = coloured light),
+//                     w = UV scale multiplier
+//   cookieLightRight/Up : xyz = projection axes, w = scroll velocity (UV/sec)
+#define K_MAX_COOKIE_LIGHTS 3
+uniform int       cookieLightCount;
+uniform vec4      cookieLightInfo[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightPos[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightRight[K_MAX_COOKIE_LIGHTS];
+uniform vec4      cookieLightUp[K_MAX_COOKIE_LIGHTS];
+uniform float     cookieTime;
+uniform sampler2D cookieMap0;
+uniform sampler2D cookieMap1;
+uniform sampler2D cookieMap2;
+
+// Local drop shadows. One depth array: layer 0 = spot light, layers 1..6 =
+// the cube faces of the point light (directions +X,-X,+Y,-Y,+Z,-Z).
+uniform sampler2DArray localShadowMapArray;
+uniform mat4  spotShadowMatrix;
+uniform int   spotShadowLightIndex;
+uniform int   pointShadowLightIndex;
+uniform float pointShadowFar;
+uniform float localShadowResolution;
 
 uniform sampler2DArray shadowMapArray;
 uniform mat4  lightSpaceMatrices[4];
@@ -223,7 +241,7 @@ uniform bool  dynamicShadowEnabled;
 uniform float dynamicShadowResolution;
 
 // Nearby light probes for non-lightmapped (dynamic) meshes.
-#define K_MAX_LIGHT_PROBES 32
+#define K_MAX_LIGHT_PROBES 24
 uniform int   lightProbeCount;
 uniform float lightProbePosX[K_MAX_LIGHT_PROBES];
 uniform float lightProbePosY[K_MAX_LIGHT_PROBES];
@@ -706,6 +724,143 @@ vec3 calcPBR(vec3 albedo, float metallic, float roughness, vec3 F0,
     return (kD * albedo / PI + spec) * radiance * NdotL;
 }
 
+vec4 sampleLightCookie(int slot, vec2 uv)
+{
+    if (slot == 0) return texture(cookieMap0, uv);
+    if (slot == 1) return texture(cookieMap1, uv);
+    return texture(cookieMap2, uv);
+}
+
+// Multiplier contributed by a light's projected texture. Returns 1 when the
+// light has no cookie, so the call is a no-op for ordinary lights.
+vec3 lightCookieFactor(int type, int index, vec3 worldPos, vec3 lightDir, float outerCos)
+{
+    if (cookieLightCount <= 0)
+        return vec3(1.0);
+    for (int c = 0; c < K_MAX_COOKIE_LIGHTS; ++c)
+    {
+        if (c >= cookieLightCount)
+            break;
+        vec4 info = cookieLightInfo[c];
+        if (int(info.x + 0.5) != type || int(info.y + 0.5) != index)
+            continue;
+
+        vec3 pos   = cookieLightPos[c].xyz;
+        vec3 right = cookieLightRight[c].xyz;
+        vec3 up    = cookieLightUp[c].xyz;
+        float scale = max(info.w, 0.001);
+        vec2 scroll = vec2(cookieLightRight[c].w, cookieLightUp[c].w) * cookieTime;
+        vec2 uv;
+        if (type == 0)
+        {
+            // Directional light: planar projection in the light's X/Z plane.
+            vec3 rel = worldPos - pos;
+            uv = vec2(dot(rel, right), dot(rel, up)) * (scale / 20.0);
+        }
+        else if (type == 1)
+        {
+            // Point light: equirectangular wrap around the light.
+            vec3 d = normalize(worldPos - pos);
+            uv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5,
+                      acos(clamp(d.y, -1.0, 1.0)) / PI) * scale;
+        }
+        else
+        {
+            // Spot light: projective mapping filling the outer cone at scale 1.
+            vec3 rel = worldPos - pos;
+            float depth = max(dot(rel, normalize(lightDir)), 1e-4);
+            float tanHalf = sqrt(max(1.0 - outerCos * outerCos, 0.0)) / max(outerCos, 1e-4);
+            uv = vec2(dot(rel, right), dot(rel, up)) /
+                 (depth * 2.0 * tanHalf) * scale + 0.5;
+        }
+        uv += scroll;
+        vec4 tex = sampleLightCookie(c, uv);
+        if (info.z > 0.5)
+            return tex.rgb * tex.a;
+        float luma = dot(tex.rgb, vec3(0.2126, 0.7152, 0.0722));
+        return vec3(luma * tex.a);
+    }
+    return vec3(1.0);
+}
+
+// 1 = fully lit, 0 = fully shadowed. Returns 1 when the light has no local map.
+float localSpotShadow(int lightIndex, vec3 worldPos, vec3 norm)
+{
+    if (!enableShadow || !receiveShadow || spotShadowLightIndex != lightIndex)
+        return 1.0;
+    vec3 samplePos = worldPos + normalize(norm) * 0.015;
+    vec4 lp = spotShadowMatrix * vec4(samplePos, 1.0);
+    vec3 p = lp.xyz / lp.w;
+    p = p * 0.5 + 0.5;
+    if (p.z > 1.0 || p.z < 0.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0)
+        return 1.0;
+    float bias = shadowBias + 0.0008;
+    vec2 texel = vec2(1.0 / max(localShadowResolution, 1.0));
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x)
+    for (int y = -1; y <= 1; ++y)
+    {
+        float depth = texture(localShadowMapArray,
+                              vec3(p.xy + vec2(x, y) * texel, 0.0)).r;
+        lit += (p.z - bias > depth) ? 0.0 : 1.0;
+    }
+    return lit / 9.0;
+}
+
+float localPointShadow(int lightIndex, vec3 lightPos, vec3 worldPos, vec3 norm)
+{
+    if (!enableShadow || !receiveShadow || pointShadowLightIndex != lightIndex)
+        return 1.0;
+    vec3 samplePos = worldPos + normalize(norm) * 0.015;
+    vec3 toFrag = samplePos - lightPos;
+    float dist = length(toFrag);
+    if (dist <= 0.0001)
+        return 1.0;
+    vec3 d = toFrag / dist;
+    float ax = abs(d.x), ay = abs(d.y), az = abs(d.z);
+    int face; vec2 uv; float major;
+    if (ax >= ay && ax >= az)
+    {
+        major = ax;
+        if (d.x > 0.0) { face = 0; uv = vec2(0.5 + 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 1; uv = vec2(0.5 - 0.5 * d.z / major, 0.5 + 0.5 * d.y / major); }
+    }
+    else if (ay >= az)
+    {
+        major = ay;
+        if (d.y > 0.0) { face = 2; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.z / major); }
+        else           { face = 3; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 - 0.5 * d.z / major); }
+    }
+    else
+    {
+        major = az;
+        if (d.z > 0.0) { face = 4; uv = vec2(0.5 - 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+        else           { face = 5; uv = vec2(0.5 + 0.5 * d.x / major, 0.5 + 0.5 * d.y / major); }
+    }
+    // Cube-map depth is stored along the face's forward axis (the dominant
+    // component), not along the radial direction. Using length(toFrag) here
+    // makes off-axis fragments look farther than they are and self-shadows
+    // large areas of the scene.
+    float axisDist = major * dist;
+    if (axisDist <= 0.0001 || axisDist >= pointShadowFar)
+        return 1.0;
+    const float nearZ = 0.05;
+    float z = (pointShadowFar + nearZ) / (pointShadowFar - nearZ)
+            - (2.0 * pointShadowFar * nearZ) / ((pointShadowFar - nearZ) * axisDist);
+    float current = z * 0.5 + 0.5;
+    float bias = shadowBias + 0.001;
+    vec2 texel = vec2(1.0 / max(localShadowResolution, 1.0));
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x)
+    for (int y = -1; y <= 1; ++y)
+    {
+        float depth = texture(localShadowMapArray,
+                              vec3(uv + vec2(x, y) * texel, float(1 + face))).r;
+        lit += (current - bias > depth) ? 0.0 : 1.0;
+    }
+    return lit / 9.0;
+}
+
 void main()
 {
     vec2 uv = v_texCoord * material.tiling;
@@ -716,22 +871,23 @@ void main()
     vec3  albedo       = material.diffuse * albedoSample.rgb;
     float metallic     = material.metallic;
     float roughness    = material.roughness;
+    float ao           = 1.0;
 
-    if (has_metallicRoughnessMap)
+    if (has_metalRoughAOMap)
     {
-        vec2 mr  = texture(metallicRoughnessMap, uv).bg;
-        metallic  *= mr.x;
-        roughness *= mr.y;
+        // Packed metal/rough/AO map: R = AO, G = roughness, B = metallic.
+        // The packed map is authoritative: it carries the per-pixel values, so
+        // the scalar factors are not multiplied in (their defaults, e.g.
+        // metallic = 0, would otherwise null out the map's metallic channel).
+        vec3 mra = texture(metalRoughAOMap, uv).rgb;
+        ao        = mra.r;
+        roughness = mra.g;
+        metallic  = mra.b;
     }
-    else
-    {
-        // No metal/rough texture: use the material's Metallic Color and
-        // Roughness Color as flat per-pixel fallback values. Greyscale colours
-        // map 0..1 directly (black/white), colours are converted by luminance.
-        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-        metallic  = dot(material.metallicColor, luma);
-        roughness = dot(material.roughnessColor, luma);
-    }
+    // Without the packed map the scalar Metallic / Roughness factors are the
+    // surface response. (The old Metallic/Roughness Color swatches are gone:
+    // a material saved with their default white turned metallic into 1.0,
+    // making every surface a sky-coloured mirror with no diffuse shading.)
     // Metallic and roughness are physical factors: clamp so authored values
     // like metallic=10 behave as fully metallic instead of producing invalid
     // (possibly negative) Fresnel F0 values.
@@ -772,6 +928,7 @@ void main()
         vec3 l        = normalize(-sunLights[i].direction);
         vec3 radiance = sunLights[i].diffuse * sunLights[i].power;
         vec3 contrib  = calcPBR(albedo, metallic, roughness, F0, norm, v, l, radiance);
+        contrib *= lightCookieFactor(0, i, v_worldPos, sunLights[i].direction, 0.0);
         if (i == 0) // Renderer only casts shadow from the first active sun light.
             contrib *= 1.0 - calcShadow(v_worldPos, norm, sunLights[i].direction);
         result += contrib;
@@ -783,7 +940,11 @@ void main()
         float att  = pointLights[i].power /
                      (pointLights[i].constant + pointLights[i].linear * dist
                       + pointLights[i].quadratic * dist * dist);
-        result += calcPBR(albedo, metallic, roughness, F0, norm, v, l, pointLights[i].diffuse * att);
+        vec3 contrib = calcPBR(albedo, metallic, roughness, F0, norm, v, l,
+                               pointLights[i].diffuse * att);
+        contrib *= lightCookieFactor(1, i, v_worldPos, vec3(0.0), 0.0);
+        contrib *= localPointShadow(i, pointLights[i].position, v_worldPos, norm);
+        result += contrib;
     }
     for (int i = 0; i < spotLightNum; i++)
     {
@@ -792,14 +953,24 @@ void main()
         float eps    = spotLights[i].cutOff - spotLights[i].outerCutOff;
         float intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
         float dist   = length(spotLights[i].position - v_worldPos);
-        float att    = spotLights[i].power * intens /
+        float rangeAtt = 1.0;
+        if (spotLights[i].distance > 0.0)
+        {
+            float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+            rangeAtt = x * x;
+        }
+        float att    = spotLights[i].power * intens * rangeAtt /
                        (spotLights[i].constant + spotLights[i].linear * dist
                         + spotLights[i].quadratic * dist * dist);
-        result += calcPBR(albedo, metallic, roughness, F0, norm, v, l, spotLights[i].diffuse * att);
+        vec3 contrib = calcPBR(albedo, metallic, roughness, F0, norm, v, l,
+                               spotLights[i].diffuse * att);
+        contrib *= lightCookieFactor(2, i, v_worldPos, spotLights[i].direction,
+                                     spotLights[i].outerCutOff);
+        contrib *= localSpotShadow(i, v_worldPos, norm);
+        result += contrib;
     }
     }
 
-    float ao      = has_aoMap      ? texture(aoMap,      uv).r : 1.0;
     vec4  emissive = has_emissiveMap ? texture(emissiveMap, uv) : vec4(0.0);
     vec3  totalEmissive = (emissive.rgb + material.emissive) * max(material.emissivePower, 0.0);
 

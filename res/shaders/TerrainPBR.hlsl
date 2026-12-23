@@ -188,7 +188,7 @@ struct SpotLight
     float  linear;
     float  quadratic;
     float3 diffuse;
-    float  _pad0;
+    float  distance;
     float3 specular;
     float  _pad1;
 };
@@ -875,7 +875,13 @@ float4 PSMain(VSOutput input) : SV_Target
             float  eps    = spotLights[li].cutOff - spotLights[li].outerCutOff;
             float  intens = clamp((theta - spotLights[li].outerCutOff) / eps, 0.0, 1.0);
             float  dist   = length(spotLights[li].position - input.v_worldPos);
-            float  att    = 1.0 / (spotLights[li].constant + spotLights[li].linear * dist +
+            float  rangeAtt = 1.0;
+            if (spotLights[li].distance > 0.0)
+            {
+                float x = clamp(1.0 - dist / spotLights[li].distance, 0.0, 1.0);
+                rangeAtt = x * x;
+            }
+            float  att    = rangeAtt / (spotLights[li].constant + spotLights[li].linear * dist +
                                    spotLights[li].quadratic * dist * dist);
             Lo += calcPhong(albedo, material.shininess, N, v, l,
                             spotLights[li].diffuse * att * intens);
@@ -919,7 +925,13 @@ float4 PSMain(VSOutput input) : SV_Target
             float  eps    = spotLights[li].cutOff - spotLights[li].outerCutOff;
             float  intens = clamp((theta - spotLights[li].outerCutOff) / eps, 0.0, 1.0);
             float  dist   = length(spotLights[li].position - input.v_worldPos);
-            float  att    = 1.0 / (spotLights[li].constant + spotLights[li].linear * dist +
+            float  rangeAtt = 1.0;
+            if (spotLights[li].distance > 0.0)
+            {
+                float x = clamp(1.0 - dist / spotLights[li].distance, 0.0, 1.0);
+                rangeAtt = x * x;
+            }
+            float  att    = rangeAtt / (spotLights[li].constant + spotLights[li].linear * dist +
                                    spotLights[li].quadratic * dist * dist);
             Lo += calcPBR(albedo, metallic, roughness, F0, N, v, l,
                           spotLights[li].diffuse * att * intens);

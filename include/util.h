@@ -289,11 +289,54 @@ bool convertImageToDDS(const fs::path& inputPath, const fs::path& outputPath, co
 bool convertImageToDxt5(const fs::path& inputPath, const fs::path& outputPath);
 
 /**
- * @brief Convert an audio file to a PCM WAV using miniaudio.
+ * @brief Per-clip audio import settings baked into the generated .wav.
  *
- * Decodes the source file (any format miniaudio supports: MP3, OGG, WAV, FLAC)
- * and re-encodes it as a 16-bit PCM WAV at @p outputPath. The output format
- * (sample rate, channels, bit depth) matches the decoded source.
+ * All values are applied to the decoded PCM before it is written as 16-bit PCM:
+ *  - Crop:      keep only [cropStart, cropEnd] seconds of the source timeline.
+ *               cropEnd == 0 means "to the end of the clip".
+ *  - Fades:     linear fade-in / fade-out ramps measured in seconds of the
+ *               kept (cropped) region.
+ *  - Volume:    linear gain multiplier (1.0 = unchanged).
+ *  - Normalize: scale the peak to full scale after gain/fades.
+ *  - Pitch:     resampling multiplier; >1 raises pitch and shortens duration,
+ *               <1 lowers pitch and lengthens it.
+ */
+struct AudioImportOptions
+{
+    float cropStart = 0.0f;   ///< Seconds trimmed from the clip start (>= 0).
+    float cropEnd   = 0.0f;   ///< End of the kept region in seconds (0 = clip end).
+    float fadeIn    = 0.0f;   ///< Fade-in duration in seconds.
+    float fadeOut   = 0.0f;   ///< Fade-out duration in seconds.
+    float volume    = 1.0f;   ///< Linear gain baked into the samples.
+    float pitch     = 1.0f;   ///< Resampling multiplier (1.0 = unchanged).
+    bool  normalize = false;  ///< Normalize the peak to full scale.
+};
+
+/**
+ * @brief Convert an audio file to a PCM WAV using miniaudio, honouring
+ *        per-clip import settings.
+ *
+ * Decodes the source file (any format miniaudio supports: MP3, OGG, WAV, FLAC),
+ * applies the crop/fade/gain/pitch steps from @p opt, and re-encodes the result
+ * as a 16-bit PCM WAV at @p outputPath. Sample rate and channel count match the
+ * decoded source.
+ *
+ * @param inputPath  Path to the source audio file.
+ * @param outputPath Destination path for the generated .wav file.
+ * @param opt        Import settings (crop, fades, volume, normalize, pitch).
+ * @return True on successful conversion, false if decoding, cropping or
+ *         encoding fails.
+ */
+bool convertAudioToWav(const fs::path& inputPath, const fs::path& outputPath,
+                       const AudioImportOptions& opt);
+
+/**
+ * @brief Convert an audio file to a PCM WAV using miniaudio with default settings.
+ *
+ * Thin wrapper over the options overload with an all-defaults
+ * @ref AudioImportOptions. Prefer the options overload with settings read from
+ * the asset's metadata (see the project scan / reimportAudio) so a re-import
+ * honours what the user chose in the Audio Import Settings panel.
  *
  * @param inputPath  Path to the source audio file.
  * @param outputPath Destination path for the generated .wav file.

@@ -85,6 +85,7 @@ namespace
             case kScriptNodeType::StopCinematic:
             case kScriptNodeType::SetCinematicTime:
             case kScriptNodeType::SetCinematicSpeed:
+            case kScriptNodeType::SetCursor:
             case kScriptNodeType::MoveCharacter:   return NodeCategory::Action;
             case kScriptNodeType::GetSelf:
             case kScriptNodeType::GetPosition:
@@ -884,14 +885,38 @@ void PanelLogicGraph::drawNode(ImDrawList *dl, kScriptGraphNode &node, ImVec2 or
             }
             else if (p.type == kScriptPinType::String)
             {
-                char buf[128];
-                strncpy_s(buf, sizeof(buf), p.defStr.c_str(), _TRUNCATE);
-                buf[sizeof(buf) - 1] = '\0';
-                ImGui::SetNextItemWidth(78.0f * z);
-                if (ImGui::InputText("##d", buf, sizeof(buf)))
+                if (node.type == kScriptNodeType::SetCursor && manager)
                 {
-                    p.defStr = buf;
-                    graph.dirty = true;
+                    // Pick one of the native cursor names authored in
+                    // Project Settings -> Cursors.
+                    const std::string preview = p.defStr.empty() ? std::string("(cursor name)") : p.defStr;
+                    ImGui::SetNextItemWidth(110.0f * z);
+                    if (ImGui::BeginCombo("##d", preview.c_str()))
+                    {
+                        for (const auto &cd : manager->cursorSettings.cursors)
+                        {
+                            if (cd.name.empty())
+                                continue;
+                            if (ImGui::Selectable(cd.name.c_str(), p.defStr == cd.name))
+                            {
+                                p.defStr = cd.name;
+                                graph.dirty = true;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                else
+                {
+                    char buf[128];
+                    strncpy_s(buf, sizeof(buf), p.defStr.c_str(), _TRUNCATE);
+                    buf[sizeof(buf) - 1] = '\0';
+                    ImGui::SetNextItemWidth(78.0f * z);
+                    if (ImGui::InputText("##d", buf, sizeof(buf)))
+                    {
+                        p.defStr = buf;
+                        graph.dirty = true;
+                    }
                 }
             }
             else if (p.type == kScriptPinType::Cinematic)
@@ -1369,6 +1394,9 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
         {"Set Cinematic Speed", kScriptNodeType::SetCinematicSpeed},
         {"Get Cinematic Speed", kScriptNodeType::GetCinematicSpeed},
     };
+    static const Entry cursorActions[] = {
+        {"Set Cursor", kScriptNodeType::SetCursor},
+    };
     static const Entry physics[] = {
         {"Get Physics Object", kScriptNodeType::GetPhysicsObject},
         {"Apply Force", kScriptNodeType::ApplyForce},
@@ -1436,6 +1464,7 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
     submenu("Audio",    audio,   IM_ARRAYSIZE(audio));
     submenu("Animation", animation, IM_ARRAYSIZE(animation));
     submenu("Cinematic", cinematic, IM_ARRAYSIZE(cinematic));
+    submenu("Cursor",   cursorActions, IM_ARRAYSIZE(cursorActions));
     submenu("Physics",  physics, IM_ARRAYSIZE(physics));
     submenu("Values",   values,  IM_ARRAYSIZE(values));
     submenu("Math/Logic", math,  IM_ARRAYSIZE(math));
@@ -1969,7 +1998,10 @@ void PanelLogicGraph::draw(bool &isOpened)
     {
         inputRefreshCounter = 60;
         if (manager)
+        {
             manager->loadInputSettings();
+            manager->loadCursorSettings();
+        }
     }
 
     drawToolbar();

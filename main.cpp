@@ -136,6 +136,9 @@ int main()
 	Manager *manager = new Manager(window, world, rendererWorld);
 	manager->setScene(scene);
 	manager->setGui(gui);
+	// Expose the editor's runtime UI text / typewriter controls to scripts.
+	// This must happen before any project is loaded or script is compiled.
+	manager->registerUiScriptFunctions();
 
 	// Assign the prefab's dedicated renderer to the manager so it can drive
 	// the isolated prefab viewport rendering.
@@ -232,7 +235,10 @@ int main()
 		{
 			showPanel.particleEditor = true;
 			panelParticle->openFile(path);
-			manager->setEditorMode(Manager::EditorMode::ParticlePreview, path, ".particle");
+			// Particle preview lives in the Particle Editor's own viewport — the
+			// World panel stays on the game scene instead of swapping to it.
+			manager->setParticlePreviewEnabled(true);
+			manager->updateParticlePreview(0.0f);
 			pendingFocusWindow = "Particle Editor";
 		}
 		else if (endsWith(".ui"))
@@ -1098,8 +1104,8 @@ int main()
 			cameraEditor = manager->editorCamera;
 		}
 
-		// Live particle-editor preview (Particle Preview mode only).
-		if (manager->activeMode == Manager::EditorMode::ParticlePreview)
+		// Live particle-editor preview (independent of the World panel mode).
+		if (manager->particlePreviewActive)
 			manager->updateParticlePreview(deltaTime);
 
 		// The World panel always renders the main scene from the editor camera.
@@ -1271,6 +1277,12 @@ int main()
 				}
 			}
 
+			// World-space GUI panels are part of the 3D scene. Draw them after
+			// the scene/editor overlays so they are included in the FBO texture
+			// shown by the World panel.
+			if (!isPreviewMode && panelGame)
+				panelGame->drawWorldGui(renderer, cameraEditor);
+
 			// Screen-space post effects are camera-owned and render only in the
 			// Game viewport (PanelGame::renderGame); the editor viewport stays raw.
 
@@ -1355,7 +1367,7 @@ int main()
 		}
 
 		// --- Particle Editor preview window (dedicated shared-context renderer) ---
-		if (manager->activeMode == Manager::EditorMode::ParticlePreview &&
+		if (manager->particlePreviewActive &&
 			manager->particleRenderer && manager->previewWorld && manager->previewCamera &&
 			panelParticle->previewWidth > 0 && panelParticle->previewHeight > 0)
 		{
@@ -1480,6 +1492,14 @@ int main()
 			manager->pendingOpenAnimationEditor = false;
 		}
 
+		// Consume pending Particle Editor open request (inspector "Edit Particle")
+		if (manager->pendingOpenParticleEditor)
+		{
+			showPanel.particleEditor = true;
+			manager->pendingOpenParticleEditor = false;
+			pendingFocusWindow = "Particle Editor";
+		}
+
 		applyPendingFocus("AnimatorEditor", showPanel.animatorEditor);
 		panelAnimator->draw(showPanel.animatorEditor);
 		applyPendingFocus("CinematicEditor", showPanel.animationEditor);
@@ -1584,6 +1604,11 @@ int main()
 		manager->drawLightingBakeOverlay();
 
 		gui->canvasEnd();
+
+		// Refresh world-space GUI render targets after the ImGui frame has
+		// supplied this frame's pointer state and Game-panel image rectangle.
+		if (panelGame)
+			panelGame->updateWorldGui(deltaTime);
 
 		window->swap();
 	}

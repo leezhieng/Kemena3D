@@ -144,13 +144,10 @@ VSOutput VSMain(VSInput input)
 // @var float     material.emissivePower Emissive Power
 // @var float     material.metallic    Metallic
 // @var float     material.roughness   Roughness
-// @var vec3      material.metallicColor Metallic Color
-// @var vec3      material.roughnessColor Roughness Color
 // @var vec2      material.tiling      UV Tiling
 // @var sampler2D albedoMap            Albedo
 // @var sampler2D normalMap            Normal
-// @var sampler2D metallicRoughnessMap Metal/Rough
-// @var sampler2D aoMap                AO
+// @var sampler2D metalRoughAOMap      Metal/Rough/AO
 // @var sampler2D emissiveMap          Emissive
 
 struct Material
@@ -209,7 +206,7 @@ struct SpotLight
     float  linear;
     float  quadratic;
     float3 diffuse;
-    float  _pad0;
+    float  distance;
     float3 specular;
     float  _pad1;
 };
@@ -219,9 +216,9 @@ cbuffer PerMaterial : register(b1)
     Material material;
     uint     has_albedoMap;
     uint     has_normalMap;
-    uint     has_metallicRoughnessMap;
-    uint     has_aoMap;
+    uint     has_metalRoughAOMap;
     uint     has_emissiveMap;
+    uint     _matFlagPad0;
     float3   _matFlagPad;
 };
 
@@ -247,8 +244,7 @@ cbuffer PerScene : register(b2)
 
 Texture2D    albedoMap            : register(t0);
 Texture2D    normalMap            : register(t1);
-Texture2D    metallicRoughnessMap : register(t2);
-Texture2D    aoMap                : register(t3);
+Texture2D    metalRoughAOMap      : register(t2);
 Texture2D    emissiveMap          : register(t4);
 TextureCube  skyboxMap            : register(t5);
 SamplerState defaultSampler       : register(s0);
@@ -324,19 +320,20 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 albedo       = material.diffuse * albedoSample.rgb;
     float  metallic     = material.metallic;
     float  roughness    = material.roughness;
+    float  ao           = 1.0;
 
-    if (has_metallicRoughnessMap)
+    if (has_metalRoughAOMap)
     {
-        float2 mr  = metallicRoughnessMap.Sample(defaultSampler, uv).bg;
-        metallic  *= mr.x;
-        roughness *= mr.y;
+        // Packed metal/rough/AO map: R = AO, G = roughness, B = metallic.
+        // The map is authoritative (see mesh_pbr.glsl): don't multiply by the
+        // scalar factors, whose defaults would null out the map channels.
+        float3 mra = metalRoughAOMap.Sample(defaultSampler, uv).rgb;
+        ao        = mra.r;
+        roughness = mra.g;
+        metallic  = mra.b;
     }
-    else
-    {
-        const float3 luma = float3(0.2126, 0.7152, 0.0722);
-        metallic  = dot(material.metallicColor, luma);
-        roughness = dot(material.roughnessColor, luma);
-    }
+    // Without the packed map the scalar Metallic / Roughness factors are the
+    // surface response (see mesh_pbr.glsl).
     metallic  = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.04, 1.0);
 
@@ -389,13 +386,18 @@ float4 PSMain(VSOutput input) : SV_Target
         float  eps    = spotLights[i].cutOff - spotLights[i].outerCutOff;
         float  intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
         float  dist   = length(spotLights[i].position - input.worldPos);
-        float  att    = spotLights[i].power * intens /
+        float  rangeAtt = 1.0;
+        if (spotLights[i].distance > 0.0)
+        {
+            float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+            rangeAtt = x * x;
+        }
+        float  att    = spotLights[i].power * intens * rangeAtt /
                         (spotLights[i].constant + spotLights[i].linear * dist
                          + spotLights[i].quadratic * dist * dist);
         result += calcPBR(albedo, metallic, roughness, F0, norm, v, l, spotLights[i].diffuse * att);
     }
 
-    float  ao      = has_aoMap      ? aoMap.Sample(defaultSampler, uv).r        : 1.0;
     float4 emissive = has_emissiveMap ? emissiveMap.Sample(defaultSampler, uv)   : float4(0, 0, 0, 0);
 
     float3 ambient = sceneAmbient * material.ambient * albedo;

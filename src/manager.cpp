@@ -4,6 +4,8 @@
 #include "panel_logicgraph.h" // for panelLogicGraph->notifyAssetMoved()
 #include "panel_shadergraph.h" // for panelShaderGraph->getFilePath()
 #include "panel_game.h" // for game-panel aspect-ratio persistence
+#include "panel_particle.h" // for .particle documents (shared by scene objects + UI)
+#include "panel_gui.h" // for GUI particle asset cache invalidation
 #include "mainmenu.h" // for showPanel / savedWorkspaceFileName
 
 #include <kemena/kpackage.h>
@@ -29,6 +31,7 @@
 #include <kemena/kshadernode.h>
 #include <kemena/kscriptgraph.h>
 #include <kemena/kinputmanager.h>
+#include <kemena/kcursor.h>
 
 #include <miniaudio.h>
 // Custom decoding backends provided by the Kemena3D SDK
@@ -57,6 +60,32 @@ static ImageImportOptions imageImportOptionsFromMeta(const fs::path &metaPath,
 // the git-tracked import settings store).
 static ImageImportOptions imageImportOptionsFromJson(const nlohmann::json &mj,
                                                      const ImageImportOptions &base);
+
+/// @brief Reads an audio asset's import settings into converter options.
+///
+/// @p mj is an already-parsed settings object (Library metadata merged with the
+/// git-tracked store). Missing keys fall back to AudioImportOptions defaults and
+/// out-of-range values are clamped so bad metadata cannot corrupt the WAV.
+static AudioImportOptions audioImportOptionsFromJson(const nlohmann::json &mj)
+{
+    AudioImportOptions opt;
+    if (!mj.is_object())
+        return opt;
+    opt.cropStart = mj.value("cropStart", 0.0f);
+    opt.cropEnd   = mj.value("cropEnd", 0.0f);
+    opt.fadeIn    = mj.value("fadeIn", 0.0f);
+    opt.fadeOut   = mj.value("fadeOut", 0.0f);
+    opt.volume    = mj.value("volume", 1.0f);
+    opt.pitch     = mj.value("pitch", 1.0f);
+    opt.normalize = mj.value("normalize", false);
+    opt.cropStart = std::max(0.0f, opt.cropStart);
+    opt.cropEnd   = std::max(0.0f, opt.cropEnd);
+    opt.fadeIn    = std::max(0.0f, opt.fadeIn);
+    opt.fadeOut   = std::max(0.0f, opt.fadeOut);
+    opt.volume    = std::min(std::max(opt.volume, 0.0f), 4.0f);
+    opt.pitch     = std::min(std::max(opt.pitch, 0.25f), 4.0f);
+    return opt;
+}
 
 Manager::Manager(kWindow *setWindow, kWorld *setWorld, kRenderer *setRenderer)
 {
@@ -116,6 +145,7 @@ Manager::Manager(kWindow *setWindow, kWorld *setWorld, kRenderer *setRenderer)
     // Default tag / physics-layer lists (refreshed from config on project open).
     loadTagSettings();
     loadLayerSettings();
+    loadCursorSettings();
 }
 
 Manager::~Manager()
@@ -150,9 +180,42 @@ Manager::~Manager()
             }
         }
         gameAudioEntries.clear();
+        for (kAudio *clip : gameAudioRetired)
+        {
+            if (clip)
+            {
+                clip->stop();
+                gameAudioManager->unloadAudio(clip);
+            }
+        }
+        gameAudioRetired.clear();
+        // Detach the world's borrowed audio manager before destroying it so its
+        // particle manager / scripts never hold a dangling pointer.
+        if (world)
+        {
+            world->setAudioManager(nullptr);
+            if (kScriptManager *sm = world->getScriptManager())
+                sm->setAudioManager(nullptr);
+        }
         gameAudioManager->shutdown();
         delete gameAudioManager;
         gameAudioManager = nullptr;
+    }
+
+    if (uiSoundManager)
+    {
+        for (auto &kv : uiSoundClips)
+        {
+            if (kv.second)
+            {
+                kv.second->stop();
+                uiSoundManager->unloadAudio(kv.second);
+            }
+        }
+        uiSoundClips.clear();
+        uiSoundManager->shutdown();
+        delete uiSoundManager;
+        uiSoundManager = nullptr;
     }
 }
 
@@ -424,6 +487,7 @@ bool Manager::executeNewProject(const kString& name, const fs::path& dir, bool c
     loadLayerSettings();
     saveTagSettings();
     saveLayerSettings();
+    loadCursorSettings();
 
     // Clear any previously opened world and start fresh.
     resetToFreshWorld();
@@ -594,6 +658,9 @@ bool Manager::openProject()
     // Restore the game panel's aspect-ratio selection recorded in this project.
     loadGamePanelSettings();
 
+    // Native OS cursor definitions (also registers them with the SDK cursor manager).
+    loadCursorSettings();
+
     // Continue in the panel that had focus when the project was last saved.
     loadEditorFocusSettings();
 
@@ -662,6 +729,7 @@ bool Manager::openProjectFromPath(const kString &path)
     // Load project-level tag / physics-layer settings.
     loadTagSettings();
     loadLayerSettings();
+    loadCursorSettings();
 
     std::error_code ec;
     fs::create_directories(fullPath / "Assets", ec);
@@ -1051,6 +1119,7 @@ void Manager::checkAssetChange()
         // by live materials, so we don't free them here — just stop reusing them.)
         shaderCache.clear();
         textureCache.clear();
+        ++textureReloadGeneration;
         fs::path libraryFolder = projectPath / "Library";
         fs::path assetsJsonFile = libraryFolder / "assets.json";
         fs::path assetsPath = projectPath / "Assets";
@@ -1695,8 +1764,10 @@ void Manager::clearWorld(bool forced)
     selectedObjects.clear();
     defaultGameCamera = nullptr;
 
-    // Drop stale Ingame UI (.ui) object links (their objects are gone).
+    // Drop stale Ingame UI (.ui) and particle asset object links (their objects
+    // are gone).
     clearObjectUiAssets();
+    clearObjectParticleAssets();
 }
 
 bool Manager::newWorld()
@@ -1899,6 +1970,10 @@ kString Manager::checkAssetType(const fs::path &p)
         return "ui";
     else if (ext == ".inst")
         return "meshInstance"; // lightweight reference to a source mesh (hardware instancing)
+    else if (ext == ".nii" ||
+             (ext == ".gz" && p.filename().string().size() > 7 &&
+              p.filename().string().compare(p.filename().string().size() - 7, 7, ".nii.gz") == 0))
+        return "volume"; // NIfTI MRI / scientific volume -> 3D texture (sampler3D)
 
     return "unknown"; // Unknown
 }
@@ -1960,7 +2035,15 @@ void Manager::startBatchImport(const std::vector<ImportTask> &tasks)
 			}
 			else if (task.type == "audio")
 			{
-				task.success = convertAudioToWav(task.inputPath, task.outputPath);
+				// Honour the per-clip audio import settings (crop, fades,
+				// volume, normalize, pitch) exactly like mesh/image imports.
+				// The snapshot on the task is preferred; older tasks fall back
+				// to the Library metadata and then the git-tracked store.
+				json settings = task.settings;
+				if (!settings.is_object() || settings.empty())
+					settings = assetSettingsFor(task.uuid, task.inputPath);
+				AudioImportOptions audOpt = audioImportOptionsFromJson(settings);
+				task.success = convertAudioToWav(task.inputPath, task.outputPath, audOpt);
 				if (!task.success)
 					task.errorMsg = "audio import failed (unsupported or corrupt source file?)";
 			}
@@ -2049,6 +2132,15 @@ void Manager::drawImportPopup(PanelConsole *console)
                     else if (task.success && !task.reported && task.type == "image" && !task.thumbnailPath.empty())
                     {
                         thumbnailQueue.push_back({task.uuid, task.inputPath, task.thumbnailPath, "image"});
+                        // The converted texture is now on disk. Drop cached GPU
+                        // textures and bump the reload counter so UI panels that
+                        // cache raw texture ids (e.g. Ingame UI) refresh their view.
+                        if (!task.uuid.empty())
+                        {
+                            textureCache.erase(task.uuid);
+                            textureCache.erase(task.uuid + "#linear");
+                        }
+                        ++textureReloadGeneration;
                         task.reported = true;
                     }
 
@@ -2561,6 +2653,8 @@ std::vector<TransformState> Manager::captureSelectedTransforms()
 // It is round-tripped through the world file as an extra "ui" key per object.
 // ---------------------------------------------------------------------------
 static std::unordered_map<kString, kString> g_objectUiAssets; // object uuid -> .ui asset uuid
+static std::unordered_map<kString, Manager::UiObjectSettings> g_objectUiSettings; // 3D GUI options
+static std::unordered_map<kString, kString> g_objectParticleAssets; // object uuid -> .particle asset uuid
 
 // Injects the "ui" key into every serialized object node that has a registered
 // .ui reference, so the link survives save/load, duplication and undo snapshots.
@@ -2585,7 +2679,23 @@ static void injectUiRefsIntoJson(nlohmann::json &node)
         kString uuid = node["uuid"].get<std::string>();
         auto it = g_objectUiAssets.find(uuid);
         if (it != g_objectUiAssets.end() && !it->second.empty())
+        {
             node["ui"] = it->second;
+            Manager::UiObjectSettings s;
+            auto sit = g_objectUiSettings.find(uuid);
+            if (sit != g_objectUiSettings.end())
+                s = sit->second;
+            node["ui_world"] = s.worldSpace;
+            node["ui_interactive"] = s.interactive;
+            node["ui_pixels_per_unit"] = s.pixelsPerUnit;
+            node["ui_canvas_background"] = s.canvasBackground;
+        }
+
+        // Particle objects: persist the .particle asset link so the Inspector's
+        // "Edit Particle" button survives save/load.
+        auto pit = g_objectParticleAssets.find(uuid);
+        if (pit != g_objectParticleAssets.end() && !pit->second.empty())
+            node["particle_asset"] = pit->second;
     }
 
     for (auto it = node.begin(); it != node.end(); ++it)
@@ -2657,6 +2767,10 @@ void Manager::duplicateSelectedObjects()
         if (!src)
             continue;
 
+        // The .particle link is keyed by the object's UUID, which is regenerated
+        // below; capture it from the source so the duplicate inherits the link.
+        const kString srcParticleAsset = getObjectParticleAsset(src->getUuid());
+
         nlohmann::json j = src->serialize();
         regenerateUuidsRecursive(j);
         injectUiRefsIntoJson(j); // carry the .ui link onto the duplicate
@@ -2665,6 +2779,12 @@ void Manager::duplicateSelectedObjects()
                                             projectPath, editorCamera, nullptr);
         if (clone)
         {
+            if (!srcParticleAsset.empty())
+            {
+                setObjectParticleAsset(clone->getUuid(), srcParticleAsset);
+                refreshObjectParticlesFromAsset(clone->getUuid());
+            }
+
             // Rebuild the runtime material from the cloned material UUID so the
             // duplicate looks identical immediately (not only after a reload).
             reapplyMaterialsRecursive(this, clone, projectPath);
@@ -3560,33 +3680,104 @@ void Manager::createAudioListener()
             if (panelHierarchy) panelHierarchy->refreshList(); });
 }
 
+// Writes a default .particle document (one emitter) into @p dir and registers
+// it with the project. Returns the new file path ("" on failure).
+static fs::path writeDefaultParticleAsset(Manager *mgr, const fs::path &dir, const kString &baseName)
+{
+    if (dir.empty())
+        return {};
+
+    fs::path filePath = dir / (baseName + ".particle");
+    int counter = 1;
+    while (fs::exists(filePath))
+        filePath = dir / (baseName + " " + std::to_string(counter++) + ".particle");
+
+    ParticleDoc doc;
+    doc.uuid = generateUuid();
+    doc.name = filePath.stem().string();
+    doc.duration = 5.0f;
+    doc.looping = true;
+    ParticleEmitterDef emitter;
+    emitter.uuid = generateUuid();
+    emitter.name = "Emitter 1";
+    emitter.startTime = 0.0f;
+    emitter.endTime = doc.duration;
+    doc.emitters.push_back(emitter);
+
+    std::ofstream f(filePath);
+    if (!f.is_open())
+        return {};
+    f << doc.toJson().dump(4);
+    f.close();
+
+    if (mgr)
+        mgr->checkAssetChange();
+    return filePath;
+}
+
 void Manager::createParticle()
 {
     if (!scene)
         return;
 
+    // Particle objects are driven by a .particle asset that is edited in the
+    // Particle Editor. Create one (single default emitter) in the current
+    // project folder and link the scene object to it; the Inspector then only
+    // offers "Edit Particle".
+    kString assetUuid;
+    fs::path particleFile;
+    if (projectOpened)
+    {
+        particleFile = writeDefaultParticleAsset(this, getCurrentDirPath(), "Particle System");
+        if (!particleFile.empty())
+            assetUuid = findAssetUuidByFilePath(particleFile.string());
+    }
+
     kObject *obj = new kObject();
-    obj->setName("Particle System");
+    obj->setName(particleFile.empty() ? kString("Particle System")
+                                      : particleFile.stem().string());
     scene->addObject(obj);
     kString uuid = obj->getUuid();
 
-    // Attach a default particle descriptor
-    kParticle p;
-    p.uuid = generateUuid();
-    p.name = "Particle System";
-    p.isActive = true;
-    p.looping = true;
-    obj->addParticle(p);
+    if (!assetUuid.empty())
+    {
+        setObjectParticleAsset(uuid, assetUuid);
+        refreshObjectParticlesFromAsset(uuid);
+    }
+    else
+    {
+        // No project / file could not be written: keep a plain default emitter
+        // so the object still exists in the scene.
+        kParticle p;
+        p.uuid = generateUuid();
+        p.name = "Particle System";
+        p.isActive = true;
+        p.looping = true;
+        obj->addParticle(p);
+    }
+    if (obj->getParticles().empty())
+    {
+        kParticle p;
+        p.uuid = generateUuid();
+        p.name = obj->getName();
+        obj->addParticle(p);
+    }
 
     finishCreate(this, obj, scene, [this, obj, uuid]()
                  {
             scene->removeObject(obj);
+            setObjectParticleAsset(uuid, "");
             selectedObjects.erase(std::remove(selectedObjects.begin(), selectedObjects.end(), uuid),
                                   selectedObjects.end());
             if (selectedObject == obj) selectedObject = nullptr;
-            if (panelHierarchy) panelHierarchy->refreshList(); }, [this, obj, uuid]()
+            if (panelHierarchy) panelHierarchy->refreshList(); }, [this, obj, uuid, assetUuid]()
                  {
             scene->addObject(obj, uuid);
+            if (!assetUuid.empty())
+            {
+                setObjectParticleAsset(uuid, assetUuid);
+                refreshObjectParticlesFromAsset(uuid);
+            }
             selectedObject = obj;
             selectObject(uuid, true);
             if (panelHierarchy) panelHierarchy->refreshList(); });
@@ -3749,6 +3940,11 @@ fs::path Manager::resolveAudioFileByUuid(const kString &audioUuid)
     return {};
 }
 
+fs::path Manager::resolveAudioAssetPath(const kString &audioUuid)
+{
+    return resolveAudioFileByUuid(audioUuid);
+}
+
 void Manager::startAudioPreview(kAudioSource &src)
 {
     // If already previewing this same source, stop it (toggle off).
@@ -3792,7 +3988,10 @@ void Manager::startAudioPreview(kAudioSource &src)
         clip->setVolume(src.volume);
         clip->setPitch(src.pitch);
         clip->setSpatialization(src.spatialize);
-        clip->play();
+        if (src.fadeIn > 0.0f)
+            clip->fadeIn(src.fadeIn, src.volume);
+        else
+            clip->play();
         audioPreviewClip = clip;
         audioPreviewSourceUuid = src.uuid;
         audioPreviewAssetUuid.clear();
@@ -3902,6 +4101,19 @@ void Manager::startGameAudio()
         }
     }
 
+    // Route the world's particle system (and scripts) to the same audio engine
+    // so particle sound effects share the game mixer instead of opening a
+    // second audio device.
+    world->setAudioManager(gameAudioManager);
+
+    // Reclaim any clips that finished fading out during a previous stop.
+    for (auto &retired : gameAudioRetired)
+    {
+        if (retired && !retired->isPlaying())
+            gameAudioManager->unloadAudio(retired);
+    }
+    gameAudioRetired.clear();
+
     gameAudioHasSpatial = false;
     gameAudioEntries.clear();
 
@@ -3949,12 +4161,24 @@ void Manager::startGameAudio()
                 clip->setPosition(node->getGlobalPosition());
             }
 
-            clip->play();
+            if (src.fadeIn > 0.0f)
+                clip->fadeIn(src.fadeIn, src.volume);
+            else
+                clip->play();
 
             GameAudioEntry entry;
             entry.clip       = clip;
             entry.object     = node;
             entry.spatialize = src.spatialize;
+            entry.volume     = src.volume;
+            entry.pitch      = src.pitch;
+            entry.loop       = src.loop;
+            entry.attenuationModel = src.attenuationModel;
+            entry.minDistance = src.minDistance;
+            entry.maxDistance = src.maxDistance;
+            entry.fadeOut    = src.fadeOut;
+            entry.crossFadeTarget = src.crossFadeTarget;
+            entry.crossFadeDuration = src.crossFadeDuration;
             gameAudioEntries.push_back(entry);
 
             if (src.spatialize)
@@ -4055,6 +4279,52 @@ void Manager::startGameAudio()
     }
 }
 
+void Manager::playUiSound(const kString &audioUuid)
+{
+    if (audioUuid.empty())
+        return;
+
+    // UI sounds follow global volume + sound volume, never music volume.
+    const float gv = globalVolume < 0.0f ? 0.0f
+                   : (globalVolume > 1.0f ? 1.0f : globalVolume);
+    const float sv = globalSoundVolume < 0.0f ? 0.0f
+                   : (globalSoundVolume > 1.0f ? 1.0f : globalSoundVolume);
+    const float volume = gv * sv;
+    if (volume <= 0.0f)
+        return;
+
+    if (!uiSoundManager)
+    {
+        uiSoundManager = createAudioManager();
+        if (!uiSoundManager || !uiSoundManager->init())
+        {
+            delete uiSoundManager;
+            uiSoundManager = nullptr;
+            return;
+        }
+    }
+
+    auto it = uiSoundClips.find(audioUuid);
+    kAudio *clip = (it != uiSoundClips.end()) ? it->second : nullptr;
+    if (!clip)
+    {
+        fs::path audioPath = resolveAudioFileByUuid(audioUuid);
+        if (audioPath.empty() || !fs::exists(audioPath))
+            return;
+        clip = uiSoundManager->loadAudio(audioPath.string());
+        if (!clip)
+            return;
+        clip->setLooping(false);
+        clip->setSpatialization(false);
+        uiSoundClips[audioUuid] = clip;
+    }
+
+    // Restart from the beginning each time the state is entered.
+    clip->stop();
+    clip->setVolume(volume);
+    clip->play();
+}
+
 void Manager::stopGameAudio()
 {
     if (!gameAudioManager)
@@ -4063,15 +4333,43 @@ void Manager::stopGameAudio()
     // Stop and unload every clip that was started by startGameAudio(),
     // but keep the audio engine alive — destroying ma_engine on every
     // stop cycle races with the audio callback thread and crashes.
+    //
+    // A source configured with a fade-out keeps playing through its fade and
+    // is parked in gameAudioRetired so updateGameAudio()/startGameAudio() can
+    // unload it once miniaudio's scheduled stop has fired.
     for (auto &entry : gameAudioEntries)
     {
-        if (entry.clip)
+        if (!entry.clip)
+            continue;
+        if (entry.fadeOut > 0.0f && entry.clip->isPlaying())
+        {
+            entry.clip->fadeOut(entry.fadeOut, /*stopWhenDone*/ true);
+            gameAudioRetired.push_back(entry.clip);
+        }
+        else
         {
             entry.clip->stop();
             gameAudioManager->unloadAudio(entry.clip);
         }
     }
     gameAudioEntries.clear();
+
+    // Reclaim retired clips that already finished their fade-out.
+    for (size_t i = 0; i < gameAudioRetired.size();)
+    {
+        kAudio *clip = gameAudioRetired[i];
+        if (!clip || !clip->isPlaying())
+        {
+            if (clip)
+                gameAudioManager->unloadAudio(clip);
+            gameAudioRetired.erase(gameAudioRetired.begin() + (ptrdiff_t)i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+
     gameAudioHasSpatial = false;
 }
 
@@ -4099,7 +4397,26 @@ void Manager::resumeGameAudio()
 
 void Manager::updateGameAudio(kCamera *gameCamera)
 {
-    if (!gameAudioManager || gameAudioEntries.empty())
+    if (!gameAudioManager)
+        return;
+
+    // Reclaim retired clips whose fade-out has finished.
+    for (size_t i = 0; i < gameAudioRetired.size();)
+    {
+        kAudio *clip = gameAudioRetired[i];
+        if (!clip || !clip->isPlaying())
+        {
+            if (clip)
+                gameAudioManager->unloadAudio(clip);
+            gameAudioRetired.erase(gameAudioRetired.begin() + (ptrdiff_t)i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+
+    if (gameAudioEntries.empty())
         return;
 
     if (gameAudioHasSpatial)
@@ -4170,6 +4487,44 @@ void Manager::updateGameAudio(kCamera *gameCamera)
     {
         if (entry.spatialize && entry.clip && entry.object)
             entry.clip->setPosition(entry.object->getGlobalPosition());
+    }
+
+    // Cross-fade a finished clip into its configured target clip.  The outgoing
+    // clip is parked in gameAudioRetired (fading out, then stopped by miniaudio)
+    // and reclaimed once it stops playing.
+    for (auto &entry : gameAudioEntries)
+    {
+        if (entry.crossFaded || entry.crossFadeTarget.empty() || !entry.clip)
+            continue;
+        if (!entry.clip->isAtEnd())
+            continue;
+
+        entry.crossFaded = true;
+        fs::path targetPath = resolveAudioFileByUuid(entry.crossFadeTarget);
+        if (targetPath.empty() || !fs::exists(targetPath))
+            continue;
+
+        kAudio *oldClip = entry.clip;
+        kAudio *next = gameAudioManager->crossFade(oldClip, targetPath.string(),
+                                                   entry.crossFadeDuration);
+        if (!next)
+            continue;
+
+        next->setLooping(entry.loop);
+        next->setVolume(entry.volume);
+        next->setPitch(entry.pitch);
+        next->setSpatialization(entry.spatialize);
+        if (entry.spatialize)
+        {
+            next->setAttenuationModel(entry.attenuationModel);
+            next->setMinDistance(entry.minDistance);
+            next->setMaxDistance(entry.maxDistance);
+            if (entry.object)
+                next->setPosition(entry.object->getGlobalPosition());
+            gameAudioHasSpatial = true;
+        }
+        gameAudioRetired.push_back(oldClip);
+        entry.clip = next;
     }
 }
 
@@ -4364,6 +4719,26 @@ bool Manager::exportGame(const ExportSettings &s)
         }
     }
 
+    // Native OS cursors: copy referenced cursor files (stored relative to the
+    // project Assets folder) into the package and record them in game.config.
+    auto copyCursorFile = [&](const std::string &rel) -> std::string
+    {
+        if (rel.empty())
+            return rel;
+        std::error_code cec;
+        fs::path src(rel);
+        if (!src.is_relative())
+            return std::string(); // outside the project: cannot be packaged
+        fs::path assetSrc = projectPath / "Assets" / src;
+        if (!fs::exists(assetSrc, cec) || !fs::is_regular_file(assetSrc, cec))
+            return std::string();
+        fs::path dst = stagingDir / src;
+        fs::create_directories(dst.parent_path(), cec);
+        std::error_code copyEc;
+        fs::copy_file(assetSrc, dst, fs::copy_options::overwrite_existing, copyEc);
+        return copyEc ? std::string() : src.generic_string();
+    };
+
     // Write game.config into staging
     {
         nlohmann::json cfg;
@@ -4371,6 +4746,23 @@ bool Manager::exportGame(const ExportSettings &s)
         cfg["width"] = s.width;
         cfg["height"] = s.height;
         cfg["fullscreen"] = s.fullscreen;
+
+        nlohmann::json cursors = nlohmann::json::array();
+        for (const auto &cd : cursorSettings.cursors)
+        {
+            if (cd.name.empty())
+                continue;
+            nlohmann::json cj;
+            cj["name"]    = cd.name;
+            cj["windows"] = copyCursorFile(cd.windows);
+            cj["mac"]     = copyCursorFile(cd.mac);
+            cj["linux"]   = copyCursorFile(cd.linux);
+            cj["android"] = copyCursorFile(cd.android);
+            cj["ios"]     = copyCursorFile(cd.ios);
+            cursors.push_back(cj);
+        }
+        cfg["cursors"] = cursors;
+
         std::ofstream f(stagingDir / "game.config");
         if (f.is_open())
             f << cfg.dump(4);
@@ -5023,6 +5415,26 @@ bool Manager::publishGame(int platformIdx)
         cfg["fullscreen"] = plat.fullscreen;
         if (!ps.defaultLevel.empty())
             cfg["default_level"] = ps.defaultLevel;
+
+        // Native OS cursor definitions. Cursor files live under Assets/ and were
+        // copied to the package root above, so the stored Assets-relative paths
+        // resolve directly through the runtime VFS.
+        nlohmann::json cursors = nlohmann::json::array();
+        for (const auto &cd : cursorSettings.cursors)
+        {
+            if (cd.name.empty())
+                continue;
+            nlohmann::json cj;
+            cj["name"]    = cd.name;
+            cj["windows"] = cd.windows;
+            cj["mac"]     = cd.mac;
+            cj["linux"]   = cd.linux;
+            cj["android"] = cd.android;
+            cj["ios"]     = cd.ios;
+            cursors.push_back(cj);
+        }
+        cfg["cursors"] = cursors;
+
         std::ofstream cf(stagingDir / "game.config");
         if (cf.is_open())
             cf << cfg.dump(4);
@@ -5374,6 +5786,97 @@ void Manager::saveLayerSettings()
     if (f.is_open()) f << cfg.dump(4);
 }
 
+// ---------------------------------------------------------------------------
+// Native OS cursor settings (Project Settings -> Cursors)
+// ---------------------------------------------------------------------------
+
+void Manager::loadCursorSettings()
+{
+    cursorSettings.cursors.clear();
+    if (!projectOpened)
+    {
+        applyCursorSettings();
+        return;
+    }
+    fs::path cfgPath = projectPath / "Config" / "project.json";
+    if (fs::exists(cfgPath))
+    {
+        std::ifstream f(cfgPath);
+        if (f.is_open())
+        {
+            json cfg;
+            try { cfg = json::parse(f); } catch (...) { cfg = json::object(); }
+            f.close();
+
+            if (cfg.contains("cursor_settings") && cfg["cursor_settings"].is_object())
+            {
+                const json &cs = cfg["cursor_settings"];
+                if (cs.contains("cursors") && cs["cursors"].is_array())
+                {
+                    for (const auto &c : cs["cursors"])
+                    {
+                        if (!c.is_object()) continue;
+                        CursorDef def;
+                        def.name    = c.value("name", "");
+                        def.windows = c.value("windows", "");
+                        def.mac     = c.value("mac", "");
+                        def.linux   = c.value("linux", "");
+                        def.android = c.value("android", "");
+                        def.ios     = c.value("ios", "");
+                        if (!def.name.empty())
+                            cursorSettings.cursors.push_back(def);
+                    }
+                }
+            }
+        }
+    }
+    applyCursorSettings();
+}
+
+void Manager::saveCursorSettings()
+{
+    if (!projectOpened) return;
+    fs::path cfgPath = projectPath / "Config" / "project.json";
+    json cfg;
+    if (fs::exists(cfgPath))
+    {
+        std::ifstream f(cfgPath);
+        if (f.is_open()) { try { cfg = json::parse(f); } catch (...) { cfg = json::object(); } f.close(); }
+    }
+
+    json arr = json::array();
+    for (const auto &c : cursorSettings.cursors)
+    {
+        if (c.name.empty()) continue;
+        json cj;
+        cj["name"]    = c.name;
+        cj["windows"] = c.windows;
+        cj["mac"]     = c.mac;
+        cj["linux"]   = c.linux;
+        cj["android"] = c.android;
+        cj["ios"]     = c.ios;
+        arr.push_back(cj);
+    }
+    json cs = json::object();
+    cs["cursors"] = arr;
+    cfg["cursor_settings"] = cs;
+
+    std::ofstream f(cfgPath);
+    if (f.is_open()) f << cfg.dump(4);
+}
+
+void Manager::applyCursorSettings()
+{
+    kCursor::clear();
+    if (projectOpened && !projectPath.empty())
+        kCursor::setBasePath((projectPath / "Assets").string());
+    for (const auto &c : cursorSettings.cursors)
+    {
+        if (c.name.empty()) continue;
+        kCursor::define(c.name, c.windows, c.mac, c.linux, c.android, c.ios);
+    }
+}
+
 bool Manager::addTag(const std::string &name)
 {
     std::string trimmed = name;
@@ -5503,6 +6006,50 @@ void Manager::createNewMaterial()
     if (!f.is_open())
     {
         std::cerr << "Failed to create material file: " << filePath << "\n";
+        return;
+    }
+    f << mat.dump(4);
+    f.close();
+
+    checkAssetChange();
+    selectProjectAssetByPath(filePath);
+}
+
+void Manager::createNewVolumeMaterial()
+{
+    if (!projectOpened)
+        return;
+
+    fs::path dir = getCurrentDirPath();
+    kString baseName = "New Volume Material";
+    fs::path filePath = dir / (baseName + ".mat");
+    int counter = 1;
+    while (fs::exists(filePath))
+    {
+        filePath = dir / (baseName + " " + std::to_string(counter) + ".mat");
+        counter++;
+    }
+
+    nlohmann::json mat;
+    mat["uuid"] = generateUuid();
+    mat["shader"] = "Volume";
+    mat["transparent"] = 1;
+    mat["single_sided"] = true;
+    mat["cull_back"] = true;
+    mat["params"] = {
+        {"volumeData", ""},
+        {"density", 2.0f},
+        {"steps", 128},
+        {"threshold", 0.05f},
+        {"windowMin", 0.0f},
+        {"windowMax", 1.0f},
+        {"brightness", 1.0f},
+        {"tint", {1.0f, 1.0f, 1.0f}}};
+
+    std::ofstream f(filePath);
+    if (!f.is_open())
+    {
+        std::cerr << "Failed to create volume material file: " << filePath << "\n";
         return;
     }
     f << mat.dump(4);
@@ -5795,30 +6342,15 @@ void Manager::createNewParticle()
     if (!projectOpened)
         return;
 
-    fs::path dir = getCurrentDirPath();
-    kString baseName = "New Particle System";
-    fs::path filePath = dir / (baseName + ".particle");
-    int counter = 1;
-    while (fs::exists(filePath))
-        filePath = dir / (baseName + " " + std::to_string(counter++) + ".particle");
-
-    nlohmann::json j;
-    j["uuid"]     = generateUuid();
-    j["name"]     = filePath.stem().string();
-    j["duration"] = 5.0f;
-    j["looping"]  = true;
-    j["emitters"] = nlohmann::json::array();
-
-    std::ofstream f(filePath);
-    if (!f.is_open())
+    // Seed the file with a default emitter so the new particle asset renders
+    // something immediately when played or assigned to a UI Particle widget.
+    fs::path filePath = writeDefaultParticleAsset(this, getCurrentDirPath(), "New Particle System");
+    if (filePath.empty())
     {
-        std::cerr << "Failed to create particle file: " << filePath << "\n";
+        std::cerr << "Failed to create particle file.\n";
         return;
     }
-    f << j.dump(4);
-    f.close();
 
-    checkAssetChange();
     selectProjectAssetByPath(filePath);
 }
 
@@ -5843,11 +6375,13 @@ void Manager::createNewGui()
     panel["id"] = 1;
     panel["parentId"] = -1;
     panel["type"] = "Panel";
-    panel["name"] = "Root Panel";
+    panel["name"] = "Panel";
     panel["x"] = 0.0f; panel["y"] = 0.0f;
     panel["width"] = (float)canvasW; panel["height"] = (float)canvasH;
     panel["anchor"] = 0;
     panel["rotation"] = 0.0f; panel["scale"] = 1.0f;
+    panel["shearX"] = 0.0f; panel["shearY"] = 0.0f;
+    panel["opacity"] = 1.0f;
     panel["visible"] = true; panel["interactable"] = true;
     panel["color"] = nlohmann::json::array({ 0.0f, 0.0f, 0.0f, 0.0f });
     panel["textColor"] = nlohmann::json::array({ 1.0f, 1.0f, 1.0f, 1.0f });
@@ -5873,6 +6407,8 @@ void Manager::createNewGui()
     title["width"] = (float)canvasW; title["height"] = 64.0f;
     title["anchor"] = 1; // Top
     title["rotation"] = 0.0f; title["scale"] = 1.0f;
+    title["shearX"] = 0.0f; title["shearY"] = 0.0f;
+    title["opacity"] = 1.0f;
     title["visible"] = true; title["interactable"] = true;
     title["color"] = nlohmann::json::array({ 0.2f, 0.22f, 0.26f, 1.0f });
     title["textColor"] = nlohmann::json::array({ 1.0f, 1.0f, 1.0f, 1.0f });
@@ -6701,6 +7237,11 @@ void Manager::saveWorld()
     // Stamp the editor-side Ingame UI (.ui) object links onto their objects.
     injectUiRefsIntoJson(data);
 
+    // Persist the Game panel's active camera so the Game panel keeps following
+    // the same camera (pose, FOV and clip distances) after a reload.
+    if (defaultGameCamera != nullptr && defaultGameCamera != editorCamera)
+        data["active_camera"] = defaultGameCamera->getUuid();
+
     // --- Save terrain data alongside the world ---
     // Walk the scene graph to find terrain meshes and save their
     // height/splat data to Library/Terrains/{uuid}.{height,splat}.
@@ -7265,6 +7806,7 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         kVec3 dir = readVec3xyz(obj, "direction", kVec3(0, -1, 0));
         float cutOff = obj.value("cut_off", glm::cos(glm::radians(15.0f)));
         float outerCutOff = obj.value("outer_cut_off", glm::cos(glm::radians(20.0f)));
+        float lightDistance = obj.value("distance", 0.0f);
 
         kLight *light = nullptr;
         const char *gizmoRes = "GIZMO_SUN_LIGHT";
@@ -7320,6 +7862,26 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
         light->setDirection(dir);
         light->setCutOff(cutOff);
         light->setOuterCutOff(outerCutOff);
+        light->setDistance(lightDistance);
+        // Projected light texture (cookie/gobo). The UUID is resolved to the
+        // actual GPU texture in reapplyStoredMaterialsInWorld once fileMap is
+        // available; this also covers later image re-imports.
+        light->setLightTextureUuid(obj.value("light_texture", kString("")));
+        light->setLightTextureScale(obj.value("light_texture_scale", 1.0f));
+        light->setLightTextureScrollSpeed(obj.value("light_texture_scroll_speed", 0.0f));
+        {
+            kVec2 scrollDir(1.0f, 0.0f);
+            if (obj.contains("light_texture_scroll_direction") &&
+                obj["light_texture_scroll_direction"].is_object())
+            {
+                const auto &sd = obj["light_texture_scroll_direction"];
+                scrollDir = kVec2(sd.value("x", 1.0f), sd.value("y", 0.0f));
+            }
+            light->setLightTextureScrollDirection(scrollDir);
+        }
+        light->setLightTextureColored(obj.value("light_texture_colored", false));
+        light->setCastShadows(obj.value("cast_shadows", true));
+        light->setShadowDistance(obj.value("shadow_distance", 0.0f));
         if (am)
             applyLightIconLoad(light, am, gizmoRes);
 
@@ -7418,6 +7980,21 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
             effects.fogIntensity = fx.value("fog_intensity", 0.6f);
             effects.fogAnisotropy = fx.value("fog_anisotropy", 0.5f);
             effects.fogSunStrength = fx.value("fog_sun_strength", 0.6f);
+            effects.fogVolumetric = fx.value("fog_volumetric", false);
+            effects.fogNoiseScale = fx.value("fog_noise_scale", 0.08f);
+            effects.fogNoiseStrength = fx.value("fog_noise_strength", 0.55f);
+            effects.fogNoiseSpeed = fx.value("fog_noise_speed", 0.05f);
+            effects.fogHeightFalloff = fx.value("fog_height_falloff", 0.03f);
+            effects.fogMaxDistance = fx.value("fog_max_distance", 100.0f);
+            effects.fogSteps = fx.value("fog_steps", 32);
+            effects.fogLightStrength = fx.value("fog_light_strength", 1.0f);
+            if (fx.contains("fog_color") && fx["fog_color"].is_array() &&
+                fx["fog_color"].size() >= 3)
+            {
+                effects.fogColorR = fx["fog_color"][0].get<float>();
+                effects.fogColorG = fx["fog_color"][1].get<float>();
+                effects.fogColorB = fx["fog_color"][2].get<float>();
+            }
             effects.refraction = fx.value("refraction", false);
             effects.refractionStrength = fx.value("refraction_strength", 0.5f);
             effects.refractionScale = fx.value("refraction_scale", 6.0f);
@@ -7963,8 +8540,13 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
                 as.volume       = aj.value("volume", 1.0f);
                 as.pitch        = aj.value("pitch", 1.0f);
                 as.spatialize   = aj.value("spatialize", true);
+                as.attenuationModel = aj.value("attenuation_model", as.attenuationModel);
                 as.minDistance  = aj.value("min_distance", 1.0f);
                 as.maxDistance  = aj.value("max_distance", 100.0f);
+                as.fadeIn       = aj.value("fade_in", 0.0f);
+                as.fadeOut      = aj.value("fade_out", 0.0f);
+                as.crossFadeTarget = aj.value("cross_fade_target", std::string(""));
+                as.crossFadeDuration = aj.value("cross_fade_duration", 0.0f);
                 result->addAudioSource(as);
             }
         }
@@ -8045,7 +8627,27 @@ static kObject *loadObjectFromJson(const json &obj, kScene *scene, kWorld *world
     {
         kString uiUuid = obj["ui"].get<std::string>();
         if (!uiUuid.empty())
+        {
             g_objectUiAssets[result->getUuid()] = uiUuid;
+            Manager::UiObjectSettings s;
+            s.worldSpace       = obj.value("ui_world", false);
+            s.interactive      = obj.value("ui_interactive", true);
+            s.pixelsPerUnit    = obj.value("ui_pixels_per_unit", 512.0f);
+            s.canvasBackground = obj.value("ui_canvas_background", false);
+            if (s.pixelsPerUnit < 1.0f)
+                s.pixelsPerUnit = 1.0f;
+            g_objectUiSettings[result->getUuid()] = s;
+        }
+    }
+
+    // Restore the editor-side .particle asset link carried by this object. The
+    // inline particle descriptors are re-synced from the asset file so edits
+    // saved in the Particle Editor are reflected even after a reload.
+    if (result && obj.contains("particle_asset") && obj["particle_asset"].is_string())
+    {
+        kString particleUuid = obj["particle_asset"].get<std::string>();
+        if (!particleUuid.empty())
+            g_objectParticleAssets[result->getUuid()] = particleUuid;
     }
 
     return result;
@@ -8185,8 +8787,10 @@ void Manager::updateWorldLoading()
             clearAllNavMeshes();
             stopAnimators();
 
-            // Rebuilt from the world file below; drop stale Ingame UI (.ui) links.
+            // Rebuilt from the world file below; drop stale Ingame UI (.ui) and
+            // particle asset links.
             clearObjectUiAssets();
+            clearObjectParticleAssets();
 
             // Unload the previous world's terrain BEFORE its scene is destroyed:
             // kTerrain owns the mesh it registered in that scene, so unloading
@@ -8515,6 +9119,26 @@ void Manager::updateWorldLoading()
                 if (ec.contains("far_clip"))
                     editorCamera->setFarClip(ec.value("far_clip", 10000.0f));
                 editorCamLoadPending = true;
+            }
+
+            // Restore the Game panel's active camera. The camera's serialized
+            // near/far clip distances and FOV were loaded with its object; this
+            // makes the Game panel use that camera again after the reload.
+            defaultGameCamera = nullptr;
+            if (worldLoadData.contains("active_camera") && worldLoadData["active_camera"].is_string())
+            {
+                const kString camUuid = worldLoadData["active_camera"].get<std::string>();
+                if (!camUuid.empty() && world)
+                {
+                    for (kCamera *cam : world->getCameras())
+                    {
+                        if (cam && cam != editorCamera && cam->getUuid() == camUuid)
+                        {
+                            defaultGameCamera = cam;
+                            break;
+                        }
+                    }
+                }
             }
 
             worldLoadStatus = "Loading terrain data...";
@@ -10128,6 +10752,7 @@ void Manager::startScripts()
     if (!world)
         return;
     loadInputSettings();            // refresh bindings authored in Project Settings
+    applyCursorSettings();          // refresh native cursor definitions + base path
     buildScripts();                 // checksum-gated compile of attached scripts
     applyInputBindings();           // configure named input from project settings
     world->setInputManager(inputManager); // scripts resolve getAction()/getAxis() here
@@ -10161,6 +10786,136 @@ void Manager::pollScriptChanges(float dt)
         return;
     scriptWatchTimer = 0.0f;
     buildScripts();
+}
+
+// ---------------------------------------------------------------------------
+// Ingame UI button actions
+// ---------------------------------------------------------------------------
+
+// True when @p candidate is in @p root's descendant tree (never matches root).
+static bool isDescendantObject(kObject *candidate, kObject *root)
+{
+    if (!candidate || !root)
+        return false;
+    std::function<bool(kObject *)> walk = [&](kObject *node) -> bool
+    {
+        if (!node)
+            return false;
+        for (kObject *c : node->getChildren())
+        {
+            if (!c)
+                continue;
+            if (c == candidate)
+                return true;
+            if (walk(c))
+                return true;
+        }
+        return false;
+    };
+    return walk(root);
+}
+
+// Returns the live script instance on @p obj that exposes @p functionName as a
+// zero-argument top-level function, or nullptr when none does.
+static kScriptInstance *findScriptInstanceWithFunction(kObject *obj,
+                                                       const kString &functionName,
+                                                       kScriptManager *sm)
+{
+    if (!obj || !sm || functionName.empty())
+        return nullptr;
+    for (kScript &comp : obj->getScripts())
+    {
+        if (!comp.isActive)
+            continue;
+        kScriptInstance *inst = sm->getInstance(comp.uuid);
+        if (!inst || !inst->valid || !inst->module)
+            continue;
+        asIScriptFunction *fn = inst->module->GetFunctionByName(functionName.c_str());
+        if (!fn || fn->GetParamCount() != 0)
+            continue;
+        return inst;
+    }
+    return nullptr;
+}
+
+// Recursively finds the first descendant of @p root that exposes @p functionName.
+static kObject *findDescendantWithScriptFunction(kObject *root,
+                                                 const kString &functionName,
+                                                 kScriptManager *sm)
+{
+    if (!root)
+        return nullptr;
+    for (kObject *child : root->getChildren())
+    {
+        if (!child)
+            continue;
+        if (findScriptInstanceWithFunction(child, functionName, sm))
+            return child;
+        if (kObject *hit = findDescendantWithScriptFunction(child, functionName, sm))
+            return hit;
+    }
+    return nullptr;
+}
+
+bool Manager::invokeGuiButtonAction(const GuiWidget &widget, const kString &uiObjectUuid)
+{
+    if (!world || widget.actionFunctionName.empty())
+        return false;
+    kScriptManager *sm = world->getScriptManager();
+    if (!sm)
+        return false;
+
+    kObject *uiObj = findObjectByUuid(uiObjectUuid);
+    kObject *target = nullptr;
+
+    switch (widget.actionTarget)
+    {
+        case GuiButtonActionTarget::Self:
+            target = uiObj;
+            break;
+
+        case GuiButtonActionTarget::Children:
+        {
+            if (!uiObj)
+                return false;
+            // Prefer the explicitly selected child when it is still a descendant
+            // of the UI object (handles prefabs/instances); otherwise search all
+            // descendants for the first one that defines the function.
+            if (!widget.actionObjectUuid.empty())
+            {
+                kObject *preferred = findObjectByUuid(widget.actionObjectUuid);
+                if (preferred && isDescendantObject(preferred, uiObj) &&
+                    findScriptInstanceWithFunction(preferred,
+                                                   widget.actionFunctionName, sm))
+                {
+                    target = preferred;
+                    break;
+                }
+            }
+            target = findDescendantWithScriptFunction(uiObj,
+                                                      widget.actionFunctionName, sm);
+            break;
+        }
+
+        case GuiButtonActionTarget::SceneObject:
+        default:
+            if (!widget.actionObjectUuid.empty())
+                target = findObjectByUuid(widget.actionObjectUuid);
+            break;
+    }
+
+    if (!target)
+        return false;
+
+    kScriptInstance *inst = findScriptInstanceWithFunction(target,
+                                                           widget.actionFunctionName, sm);
+    if (!inst)
+        return false;
+
+    setActiveScriptContext(sm);
+    setActiveScriptWorld(world);
+    sm->setActiveObject(target);
+    return sm->callFunction(inst, widget.actionFunctionName);
 }
 
 // ---------------------------------------------------------------------------
@@ -10315,14 +11070,19 @@ kObject *Manager::instantiateAssetFromUuid(const kString &assetUuid, const kVec3
         }
         else
         {
-            // .particle files only define parameters; the runtime kParticle
-            // descriptor stores them inline. For now we create a default
-            // emitter and tag its name with the source asset uuid so the
-            // editor can later round-trip the params in/out of the file.
-            kParticle p;
-            p.uuid = generateUuid();
-            p.name = fs::path(info.path).stem().string();
-            obj->addParticle(p);
+            // Particle objects are driven by their .particle asset: register the
+            // link and copy the asset's runtime emitters onto the object. The
+            // Inspector only offers "Edit Particle"; saving in the Particle
+            // Editor refreshes these descriptors (see refreshParticleAsset).
+            setObjectParticleAsset(obj->getUuid(), assetUuid);
+            refreshObjectParticlesFromAsset(obj->getUuid());
+            if (obj->getParticles().empty())
+            {
+                kParticle p;
+                p.uuid = generateUuid();
+                p.name = fs::path(info.path).stem().string();
+                obj->addParticle(p);
+            }
         }
 
         if (panelHierarchy)
@@ -10382,6 +11142,8 @@ void Manager::setObjectUiAsset(const kString &objectUuid, const kString &uiAsset
         g_objectUiAssets.erase(objectUuid);
     else
         g_objectUiAssets[objectUuid] = uiAssetUuid;
+    // Runtime text/typewriter state belongs to the previous layout instance.
+    uiRuntimeWidgets.erase(objectUuid);
 }
 
 kString Manager::getObjectUiAsset(const kString &objectUuid) const
@@ -10390,11 +11152,271 @@ kString Manager::getObjectUiAsset(const kString &objectUuid) const
     return (it == g_objectUiAssets.end()) ? kString("") : it->second;
 }
 
+Manager::UiObjectSettings Manager::getUiObjectSettings(const kString &objectUuid) const
+{
+    auto it = g_objectUiSettings.find(objectUuid);
+    return (it == g_objectUiSettings.end()) ? UiObjectSettings{} : it->second;
+}
+
+void Manager::setUiObjectSettings(const kString &objectUuid, const UiObjectSettings &settings)
+{
+    if (objectUuid.empty())
+        return;
+    g_objectUiSettings[objectUuid] = settings;
+}
+
 void Manager::clearObjectUiAssets()
 {
     g_objectUiAssets.clear();
+    g_objectUiSettings.clear();
     guiLayoutCache.clear();
     guiLayoutCacheMtime.clear();
+    uiRuntimeWidgets.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Particle (.particle) object registry
+//
+// Emitter properties are authored in the Particle Editor; the Inspector only
+// links to the asset. A scene object stores inline kParticle descriptors (so
+// the runtime can play them without the editor), but the .particle file is the
+// source of truth: they are rebuilt from it whenever the file is saved and
+// when a world is loaded.
+// ---------------------------------------------------------------------------
+
+const std::unordered_map<kString, kString> &Manager::getObjectParticleAssets() const
+{
+    return g_objectParticleAssets;
+}
+
+void Manager::setObjectParticleAsset(const kString &objectUuid, const kString &particleAssetUuid)
+{
+    if (objectUuid.empty())
+        return;
+    if (particleAssetUuid.empty())
+        g_objectParticleAssets.erase(objectUuid);
+    else
+        g_objectParticleAssets[objectUuid] = particleAssetUuid;
+}
+
+kString Manager::getObjectParticleAsset(const kString &objectUuid) const
+{
+    auto it = g_objectParticleAssets.find(objectUuid);
+    return (it == g_objectParticleAssets.end()) ? kString("") : it->second;
+}
+
+void Manager::clearObjectParticleAssets()
+{
+    g_objectParticleAssets.clear();
+}
+
+kString Manager::findAssetUuidByFilePath(const std::string &filePath) const
+{
+    if (filePath.empty())
+        return {};
+
+    std::error_code ec;
+    fs::path p(filePath);
+    if (!p.is_absolute() && !projectPath.empty())
+    {
+        const fs::path fromProject = projectPath / p;
+        const fs::path fromAssets = projectPath / "Assets" / p;
+        if (fs::exists(fromProject, ec))
+            p = fromProject;
+        else if (fs::exists(fromAssets, ec))
+            p = fromAssets;
+    }
+
+    // Normalise to an Assets-relative, forward-slash, lower-case path.
+    std::string rel;
+    if (!projectPath.empty())
+    {
+        const fs::path r = fs::relative(p, projectPath / "Assets", ec);
+        rel = ec ? p.generic_string() : r.generic_string();
+    }
+    else
+    {
+        rel = p.generic_string();
+    }
+    std::transform(rel.begin(), rel.end(), rel.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+
+    const std::string fileOnly = fs::path(rel).filename().string();
+    kString fileFallback;
+    int fileMatches = 0;
+
+    for (const auto &entry : fileMap)
+    {
+        std::string cand = entry.second.path;
+        std::transform(cand.begin(), cand.end(), cand.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        std::replace(cand.begin(), cand.end(), '\\', '/');
+
+        if (cand == rel)
+            return entry.first;
+        if (cand.size() > rel.size() &&
+            cand.compare(cand.size() - rel.size(), rel.size(), rel) == 0)
+            return entry.first;
+        if (rel.size() > cand.size() &&
+            rel.compare(rel.size() - cand.size(), cand.size(), cand) == 0)
+            return entry.first;
+        if (!fileOnly.empty() && fs::path(cand).filename().string() == fileOnly)
+        {
+            fileFallback = entry.first;
+            ++fileMatches;
+        }
+    }
+    return fileMatches == 1 ? fileFallback : kString();
+}
+
+std::vector<kParticle> Manager::buildParticleEmittersFromAsset(const kString &particleAssetUuid)
+{
+    std::vector<kParticle> out;
+    if (particleAssetUuid.empty())
+        return out;
+
+    auto it = fileMap.find(particleAssetUuid);
+    if (it == fileMap.end() || it->second.type != "particle")
+        return out;
+
+    fs::path path(it->second.path.c_str());
+    if (path.is_relative() && !projectPath.empty())
+        path = projectPath / "Assets" / path;
+
+    ParticleDoc doc;
+    if (!loadParticleDocFromFile(path.string(), doc))
+        return out;
+
+    return buildParticleRuntimeEmitters(doc,
+        [this](const std::string &meshUuid) -> std::string
+        {
+            auto mit = fileMap.find(meshUuid);
+            if (mit == fileMap.end())
+                return {};
+            fs::path mp(mit->second.path.c_str());
+            if (mp.is_relative() && !projectPath.empty())
+                mp = projectPath / "Assets" / mp;
+            return mp.string();
+        },
+        [this](const std::string &audioUuid) -> std::string
+        {
+            fs::path ap = resolveAudioAssetPath(audioUuid);
+            return ap.empty() ? std::string() : ap.string();
+        });
+}
+
+bool Manager::refreshObjectParticlesFromAsset(const kString &objectUuid)
+{
+    const kString assetUuid = getObjectParticleAsset(objectUuid);
+    if (assetUuid.empty())
+        return false;
+
+    kObject *obj = findObjectByUuid(objectUuid);
+    if (!obj)
+        return false;
+
+    std::vector<kParticle> emitters = buildParticleEmittersFromAsset(assetUuid);
+    if (emitters.empty())
+        return false;
+
+    // kParticleManager keys emitters by descriptor UUID, so two objects sharing
+    // one .particle asset must not carry identical emitter ids.
+    for (kParticle &p : emitters)
+        p.uuid = objectUuid + "_" + p.uuid;
+
+    auto &parts = obj->getParticles();
+    parts.clear();
+    for (kParticle &p : emitters)
+        obj->addParticle(p);
+    return true;
+}
+
+void Manager::refreshParticleAsset(const kString &particleAssetUuid)
+{
+    if (particleAssetUuid.empty())
+        return;
+
+    // UI Particle widgets cache the parsed emitters per asset; drop them so the
+    // next paint re-reads the saved document.
+    invalidateGuiParticleAssetCache(particleAssetUuid);
+
+    bool touchedAny = false;
+    for (const auto &kv : g_objectParticleAssets)
+    {
+        if (kv.second != particleAssetUuid)
+            continue;
+        if (refreshObjectParticlesFromAsset(kv.first))
+            touchedAny = true;
+    }
+
+    if (touchedAny)
+    {
+        // Restart a running simulation so the scene shows the new effect now.
+        if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
+        {
+            if (kWorld *w = getWorld())
+            {
+                w->stopParticles();
+                w->startParticles();
+                if (kParticleManager *pm = w->getParticleManager())
+                    pm->setPaused(false);
+            }
+        }
+        projectSaved = false;
+        refreshWindowTitle();
+        if (panelHierarchy)
+            panelHierarchy->refreshList();
+    }
+}
+
+void Manager::refreshAllObjectParticlesFromAssets()
+{
+    for (const auto &kv : g_objectParticleAssets)
+        refreshObjectParticlesFromAsset(kv.first);
+}
+
+void Manager::openParticleAssetInEditor(const kString &particleAssetUuid)
+{
+    if (particleAssetUuid.empty())
+        return;
+    auto it = fileMap.find(particleAssetUuid);
+    if (it == fileMap.end() || it->second.type != "particle")
+        return;
+
+    fs::path path(it->second.path.c_str());
+    if (path.is_relative() && !projectPath.empty())
+        path = projectPath / "Assets" / path;
+
+    if (panelParticle)
+    {
+        panelParticle->openFile(path.string());
+        // Particle Preview lives in the Particle Editor's own viewport.
+        setParticlePreviewEnabled(true);
+        updateParticlePreview(0.0f);
+    }
+    pendingOpenParticleEditor = true;
+}
+
+void Manager::onParticleAssetSaved(const std::string &filePath)
+{
+    if (filePath.empty())
+        return;
+
+    kString assetUuid = findAssetUuidByFilePath(filePath);
+    if (assetUuid.empty() && projectOpened)
+    {
+        // A file created with "Save As" (or dropped into Assets/ by hand) is
+        // not in the asset table yet; rescan so the link can be resolved.
+        checkAssetChange();
+        assetUuid = findAssetUuidByFilePath(filePath);
+    }
+    if (assetUuid.empty())
+        return;
+
+    // Linked scene objects, the running simulation and UI Particle widgets all
+    // reload from the saved file.
+    refreshParticleAsset(assetUuid);
 }
 
 std::shared_ptr<GuiLayout> Manager::getGuiLayoutForAsset(const kString &uiAssetUuid)
@@ -10430,6 +11452,534 @@ std::shared_ptr<GuiLayout> Manager::getGuiLayoutForAsset(const kString &uiAssetU
     if (!ec)
         guiLayoutCacheMtime[uiAssetUuid] = mtime;
     return layout;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime UI text and typewriter effect
+// ---------------------------------------------------------------------------
+namespace
+{
+    int uiTypewriterCharBytes(unsigned char c)
+    {
+        if (c < 0x80) return 1;
+        if ((c & 0xE0) == 0xC0) return 2;
+        if ((c & 0xF0) == 0xE0) return 3;
+        if ((c & 0xF8) == 0xF0) return 4;
+        return 1;
+    }
+
+    uint32_t uiTypewriterDecodeUtf8(const std::string &s, size_t pos, size_t &next)
+    {
+        const unsigned char lead = (unsigned char)s[pos];
+        const int bytes = uiTypewriterCharBytes(lead);
+        if (pos + (size_t)bytes > s.size())
+        {
+            next = pos + 1;
+            return lead;
+        }
+        for (int i = 1; i < bytes; ++i)
+        {
+            if (((unsigned char)s[pos + i] & 0xC0) != 0x80)
+            {
+                next = pos + 1;
+                return lead;
+            }
+        }
+
+        uint32_t cp = 0;
+        if (bytes == 1)
+            cp = lead;
+        else if (bytes == 2)
+            cp = ((uint32_t)(lead & 0x1F) << 6) |
+                 (uint32_t)((unsigned char)s[pos + 1] & 0x3F);
+        else if (bytes == 3)
+            cp = ((uint32_t)(lead & 0x0F) << 12) |
+                 ((uint32_t)((unsigned char)s[pos + 1] & 0x3F) << 6) |
+                 (uint32_t)((unsigned char)s[pos + 2] & 0x3F);
+        else
+            cp = ((uint32_t)(lead & 0x07) << 18) |
+                 ((uint32_t)((unsigned char)s[pos + 1] & 0x3F) << 12) |
+                 ((uint32_t)((unsigned char)s[pos + 2] & 0x3F) << 6) |
+                 (uint32_t)((unsigned char)s[pos + 3] & 0x3F);
+        next = pos + (size_t)bytes;
+        return cp;
+    }
+
+    bool uiTypewriterIsPausePunctuation(uint32_t cp)
+    {
+        switch (cp)
+        {
+        case '.': case '!': case '?': case ',': case ';': case ':':
+        case 0x2026: // …
+        case 0x2014: // —
+        case 0x2013: // –
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    std::string uiTypewriterVisiblePrefix(const std::string &source, float elapsed,
+                                          float startDelay, float charsPerSecond,
+                                          float punctuationPause, bool *complete)
+    {
+        if (complete)
+            *complete = false;
+        if (source.empty())
+        {
+            if (complete)
+                *complete = true;
+            return std::string();
+        }
+        if (charsPerSecond <= 0.0f)
+        {
+            if (complete)
+                *complete = true;
+            return source;
+        }
+
+        const float local = elapsed - std::max(0.0f, startDelay);
+        if (local <= 0.0f)
+            return std::string();
+
+        const float interval = 1.0f / charsPerSecond;
+        const float pause = std::max(0.0f, punctuationPause);
+        float revealAt = interval; // the first character appears after one interval
+        size_t pos = 0;
+        size_t revealed = 0;
+        while (pos < source.size())
+        {
+            size_t next = pos + 1;
+            const uint32_t cp = uiTypewriterDecodeUtf8(source, pos, next);
+            if (revealAt > local)
+                break;
+            revealed = next;
+            pos = next;
+            revealAt += interval;
+            if (uiTypewriterIsPausePunctuation(cp))
+                revealAt += pause;
+        }
+
+        if (complete)
+            *complete = (revealed >= source.size());
+        return source.substr(0, revealed);
+    }
+}
+
+bool Manager::setUiWidgetText(const kString &objectUuid, int widgetId, const std::string &text)
+{
+    if (objectUuid.empty() || !findObjectByUuid(objectUuid))
+        return false;
+    auto assetIt = g_objectUiAssets.find(objectUuid);
+    if (assetIt == g_objectUiAssets.end() || assetIt->second.empty())
+        return false;
+    auto layout = getGuiLayoutForAsset(assetIt->second);
+    if (!layout)
+        return false;
+    GuiWidget *widget = layout->findWidget(widgetId);
+    if (!widget)
+        return false;
+    if (widget->type != GuiWidgetType::Text &&
+        widget->type != GuiWidgetType::Button &&
+        widget->type != GuiWidgetType::InputField)
+        return false;
+
+    auto &state = uiRuntimeWidgets[objectUuid][widgetId];
+    state.hasTextOverride = true;
+    state.textOverride = text;
+    // Changing text must not auto-restart the effect. Show the new text in full
+    // until the script explicitly calls playUiTypewriter().
+    state.typewriterPlaying = false;
+    state.typewriterElapsed = 0.0f;
+    state.typewriterSource.clear();
+    return true;
+}
+
+bool Manager::playUiTypewriter(const kString &objectUuid, int widgetId)
+{
+    if (objectUuid.empty() || !findObjectByUuid(objectUuid))
+        return false;
+    auto assetIt = g_objectUiAssets.find(objectUuid);
+    if (assetIt == g_objectUiAssets.end() || assetIt->second.empty())
+        return false;
+    auto layout = getGuiLayoutForAsset(assetIt->second);
+    if (!layout)
+        return false;
+    GuiWidget *widget = layout->findWidget(widgetId);
+    if (!widget || widget->type != GuiWidgetType::Text || !widget->typewriterEnabled)
+        return false;
+
+    auto &state = uiRuntimeWidgets[objectUuid][widgetId];
+    const std::string &source = state.hasTextOverride ? state.textOverride : widget->text;
+    state.typewriterSource = source;
+    state.typewriterElapsed = 0.0f;
+    state.typewriterPlaying = !source.empty();
+    return true;
+}
+
+bool Manager::completeUiTypewriter(const kString &objectUuid, int widgetId)
+{
+    if (objectUuid.empty() || !findObjectByUuid(objectUuid))
+        return false;
+    auto assetIt = g_objectUiAssets.find(objectUuid);
+    if (assetIt == g_objectUiAssets.end() || assetIt->second.empty())
+        return false;
+    auto layout = getGuiLayoutForAsset(assetIt->second);
+    if (!layout)
+        return false;
+    GuiWidget *widget = layout->findWidget(widgetId);
+    if (!widget || widget->type != GuiWidgetType::Text || !widget->typewriterEnabled)
+        return false;
+
+    auto objectIt = uiRuntimeWidgets.find(objectUuid);
+    if (objectIt != uiRuntimeWidgets.end())
+    {
+        auto widgetIt = objectIt->second.find(widgetId);
+        if (widgetIt != objectIt->second.end())
+        {
+            widgetIt->second.typewriterPlaying = false;
+            widgetIt->second.typewriterElapsed = 0.0f;
+            widgetIt->second.typewriterSource.clear();
+        }
+    }
+    return true;
+}
+
+bool Manager::isUiTypewriterPlaying(const kString &objectUuid, int widgetId) const
+{
+    auto objectIt = uiRuntimeWidgets.find(objectUuid);
+    if (objectIt == uiRuntimeWidgets.end())
+        return false;
+    auto widgetIt = objectIt->second.find(widgetId);
+    return widgetIt != objectIt->second.end() && widgetIt->second.typewriterPlaying;
+}
+
+void Manager::updateUiRuntime(float dt)
+{
+    if (uiRuntimeWidgets.empty())
+        return;
+    if (dt < 0.0f)
+        dt = 0.0f;
+
+    for (auto objectIt = uiRuntimeWidgets.begin(); objectIt != uiRuntimeWidgets.end();)
+    {
+        const kString &objectUuid = objectIt->first;
+        kObject *object = findObjectByUuid(objectUuid);
+        auto assetIt = g_objectUiAssets.find(objectUuid);
+        if (!object || assetIt == g_objectUiAssets.end() || assetIt->second.empty())
+        {
+            objectIt = uiRuntimeWidgets.erase(objectIt);
+            continue;
+        }
+
+        auto layout = getGuiLayoutForAsset(assetIt->second);
+        if (!layout)
+        {
+            ++objectIt;
+            continue;
+        }
+
+        for (auto stateIt = objectIt->second.begin(); stateIt != objectIt->second.end();)
+        {
+            UiWidgetRuntimeState &state = stateIt->second;
+            if (state.typewriterPlaying)
+            {
+                GuiWidget *widget = layout->findWidget(stateIt->first);
+                if (!widget || widget->type != GuiWidgetType::Text ||
+                    !widget->typewriterEnabled)
+                {
+                    state.typewriterPlaying = false;
+                    state.typewriterElapsed = 0.0f;
+                    state.typewriterSource.clear();
+                }
+                else
+                {
+                    const std::string &effective =
+                        state.hasTextOverride ? state.textOverride : widget->text;
+                    if (effective != state.typewriterSource)
+                    {
+                        // The layout or script changed the text without calling
+                        // play again: stop and show the current full text.
+                        state.typewriterPlaying = false;
+                        state.typewriterElapsed = 0.0f;
+                        state.typewriterSource.clear();
+                    }
+                    else
+                    {
+                        state.typewriterElapsed += dt;
+                        bool complete = false;
+                        uiTypewriterVisiblePrefix(state.typewriterSource,
+                                                  state.typewriterElapsed,
+                                                  widget->typewriterStartDelay,
+                                                  widget->typewriterCharsPerSecond,
+                                                  widget->typewriterPunctuationPause,
+                                                  &complete);
+                        if (complete)
+                        {
+                            state.typewriterPlaying = false;
+                            state.typewriterElapsed = 0.0f;
+                            state.typewriterSource.clear();
+                        }
+                    }
+                }
+            }
+
+            if (!state.typewriterPlaying && !state.hasTextOverride)
+                stateIt = objectIt->second.erase(stateIt);
+            else
+                ++stateIt;
+        }
+
+        if (objectIt->second.empty())
+            objectIt = uiRuntimeWidgets.erase(objectIt);
+        else
+            ++objectIt;
+    }
+}
+
+void Manager::clearUiRuntimeState()
+{
+    uiRuntimeWidgets.clear();
+}
+
+void Manager::buildUiRuntimeTextMap(const kString &objectUuid,
+                                    GuiWidgetRuntimeTextMap &out)
+{
+    out.clear();
+    auto objectIt = uiRuntimeWidgets.find(objectUuid);
+    if (objectIt == uiRuntimeWidgets.end())
+        return;
+    auto assetIt = g_objectUiAssets.find(objectUuid);
+    if (assetIt == g_objectUiAssets.end() || assetIt->second.empty())
+        return;
+    auto layout = getGuiLayoutForAsset(assetIt->second);
+    if (!layout)
+        return;
+
+    for (auto &entry : objectIt->second)
+    {
+        const int widgetId = entry.first;
+        UiWidgetRuntimeState &state = entry.second;
+        GuiWidget *widget = layout->findWidget(widgetId);
+        if (!widget)
+            continue;
+        if (widget->type != GuiWidgetType::Text &&
+            widget->type != GuiWidgetType::Button &&
+            widget->type != GuiWidgetType::InputField)
+            continue;
+
+        const std::string &effective =
+            state.hasTextOverride ? state.textOverride : widget->text;
+        bool hasEntry = state.hasTextOverride;
+        std::string visible = effective;
+
+        if (state.typewriterPlaying)
+        {
+            if (widget->type != GuiWidgetType::Text ||
+                !widget->typewriterEnabled ||
+                effective != state.typewriterSource)
+            {
+                state.typewriterPlaying = false;
+                state.typewriterElapsed = 0.0f;
+                state.typewriterSource.clear();
+            }
+            else
+            {
+                bool complete = false;
+                visible = uiTypewriterVisiblePrefix(state.typewriterSource,
+                                                    state.typewriterElapsed,
+                                                    widget->typewriterStartDelay,
+                                                    widget->typewriterCharsPerSecond,
+                                                    widget->typewriterPunctuationPause,
+                                                    &complete);
+                if (complete)
+                {
+                    state.typewriterPlaying = false;
+                    state.typewriterElapsed = 0.0f;
+                    state.typewriterSource.clear();
+                    visible = effective;
+                }
+                else
+                {
+                    hasEntry = true;
+                }
+            }
+        }
+
+        if (hasEntry || state.typewriterPlaying)
+            out[widgetId] = GuiWidgetRuntimeText{ visible, effective };
+    }
+}
+
+// --- Script-facing UI text / typewriter functions -------------------------
+static Manager *g_uiScriptManager = nullptr;
+
+static kObject *uiScriptResolveTarget(const std::string &target)
+{
+    if (!g_uiScriptManager || target.empty())
+        return nullptr;
+    if (kObject *object = g_uiScriptManager->findObjectByUuid(target))
+        return object;
+    if (kWorld *world = g_uiScriptManager->getWorld())
+    {
+        std::function<kObject *(kObject *)> findByName =
+            [&](kObject *node) -> kObject *
+        {
+            for (kObject *child : node->getChildren())
+            {
+                if (child && child->getName() == target)
+                    return child;
+                if (kObject *hit = findByName(child))
+                    return hit;
+            }
+            return nullptr;
+        };
+        for (kScene *scene : world->getScenes())
+        {
+            if (!scene)
+                continue;
+            if (kObject *root = scene->getRootNode())
+            {
+                if (root->getName() == target)
+                    return root;
+                if (kObject *hit = findByName(root))
+                    return hit;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static kObject *uiScriptSelfObject()
+{
+    if (!g_uiScriptManager)
+        return nullptr;
+    if (kWorld *world = g_uiScriptManager->getWorld())
+    {
+        if (kScriptManager *manager = world->getScriptManager())
+            return manager->getActiveObject();
+    }
+    return nullptr;
+}
+
+static bool uiScriptSetText(const std::string &target, int widgetId,
+                            const std::string &text)
+{
+    kObject *object = uiScriptResolveTarget(target);
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->setUiWidgetText(object->getUuid(), widgetId, text);
+}
+
+static bool uiScriptSetTextSelf(int widgetId, const std::string &text)
+{
+    kObject *object = uiScriptSelfObject();
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->setUiWidgetText(object->getUuid(), widgetId, text);
+}
+
+static bool uiScriptPlayTypewriter(const std::string &target, int widgetId)
+{
+    kObject *object = uiScriptResolveTarget(target);
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->playUiTypewriter(object->getUuid(), widgetId);
+}
+
+static bool uiScriptPlayTypewriterSelf(int widgetId)
+{
+    kObject *object = uiScriptSelfObject();
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->playUiTypewriter(object->getUuid(), widgetId);
+}
+
+static bool uiScriptCompleteTypewriter(const std::string &target, int widgetId)
+{
+    kObject *object = uiScriptResolveTarget(target);
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->completeUiTypewriter(object->getUuid(), widgetId);
+}
+
+static bool uiScriptCompleteTypewriterSelf(int widgetId)
+{
+    kObject *object = uiScriptSelfObject();
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->completeUiTypewriter(object->getUuid(), widgetId);
+}
+
+static bool uiScriptIsTypewriterPlaying(const std::string &target, int widgetId)
+{
+    kObject *object = uiScriptResolveTarget(target);
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->isUiTypewriterPlaying(object->getUuid(), widgetId);
+}
+
+static bool uiScriptIsTypewriterPlayingSelf(int widgetId)
+{
+    kObject *object = uiScriptSelfObject();
+    return object && g_uiScriptManager &&
+           g_uiScriptManager->isUiTypewriterPlaying(object->getUuid(), widgetId);
+}
+
+void Manager::registerUiScriptFunctions()
+{
+    if (!world)
+        return;
+    kScriptManager *scriptManager = world->getScriptManager();
+    if (!scriptManager)
+        return;
+    asIScriptEngine *engine = scriptManager->getEngine();
+    if (!engine)
+        return;
+
+    g_uiScriptManager = this;
+    auto add = [&](const char *declaration, asSFuncPtr function)
+    {
+        if (engine->GetGlobalFunctionByDecl(declaration) == nullptr)
+            scriptManager->registerGlobalFunction(declaration, function);
+    };
+
+    add("bool setUiText(const string &in uiObject, int widgetId, const string &in text)",
+        asFUNCTION(uiScriptSetText));
+    add("bool setUiText(int widgetId, const string &in text)",
+        asFUNCTION(uiScriptSetTextSelf));
+    add("bool playUiTypewriter(const string &in uiObject, int widgetId)",
+        asFUNCTION(uiScriptPlayTypewriter));
+    add("bool playUiTypewriter(int widgetId)",
+        asFUNCTION(uiScriptPlayTypewriterSelf));
+    add("bool completeUiTypewriter(const string &in uiObject, int widgetId)",
+        asFUNCTION(uiScriptCompleteTypewriter));
+    add("bool completeUiTypewriter(int widgetId)",
+        asFUNCTION(uiScriptCompleteTypewriterSelf));
+    add("bool isUiTypewriterPlaying(const string &in uiObject, int widgetId)",
+        asFUNCTION(uiScriptIsTypewriterPlaying));
+    add("bool isUiTypewriterPlaying(int widgetId)",
+        asFUNCTION(uiScriptIsTypewriterPlayingSelf));
+}
+
+// Creates a scene object that displays an Ingame UI (.ui) layout in the Game
+// panel. Reuses the drag-and-drop instancing path (instantiateAssetFromUuid,
+// "ui" branch): it creates the scene object, binds the .ui asset link, selects
+// the new object and pushes an undo command. No .ui asset is written to disk.
+void Manager::createUiObject(const kString &uiAssetUuid)
+{
+    if (!projectOpened || !scene)
+        return;
+
+    kString assetUuid = uiAssetUuid;
+
+    // No explicit asset picked: fall back to the .ui asset selected in the
+    // Project panel, if any.
+    if (assetUuid.empty() && panelProject)
+    {
+        PanelProject::SelectedProjectAsset selection = panelProject->getProjectSelection();
+        if (selection.count == 1 && !selection.isFolder &&
+            selection.fileType == "ui" && !selection.uuid.empty())
+            assetUuid = selection.uuid;
+    }
+
+    if (assetUuid.empty())
+        return;
+
+    instantiateAssetFromUuid(assetUuid);
 }
 
 // Returns the sibling immediately following `obj` in its parent's children
@@ -10860,6 +12410,53 @@ bool Manager::createPrefabFromObject(const kString& objectUuid, const fs::path& 
 // Preview world management
 // ---------------------------------------------------------------------------
 
+void Manager::setParticlePreviewEnabled(bool enabled)
+{
+    if (!enabled)
+    {
+        particlePreviewActive = false;
+        if (previewWorld)
+            previewWorld->stopParticles();
+        previewParticleObject = nullptr;
+        previewParticlesReady = false;
+        previewParticleRevision = 0;
+        return;
+    }
+
+    if (!previewWorld)
+        initPreviewWorld();
+    if (!previewWorld || !previewCamera)
+        return;
+
+    if (particlePreviewActive)
+        return;
+
+    kScene *previewScene = previewWorld->getScenes().empty()
+                               ? nullptr
+                               : previewWorld->getScenes()[0];
+    if (!previewScene)
+        return;
+
+    previewWorld->stopParticles();
+    previewParticleObject = nullptr;
+    previewParticlesReady = false;
+    previewParticleRevision = 0;
+    {
+        auto objs = previewScene->getObjects(); // copy — removeObject mutates
+        for (kObject *o : objs)
+            previewScene->removeObject(o);
+    }
+
+    previewCamPitch = 24.09f;
+    previewCamYaw = 26.57f;
+    previewCamDist = 5.0f;
+    previewCamPivot = kVec3(0.0f);
+    previewCamDragging = false;
+
+    framePreviewCamera();
+    particlePreviewActive = true;
+}
+
 void Manager::setEditorMode(EditorMode mode, const kString &assetPath, const kString &assetType)
 {
     // Switching to GameWorld — no preview world needed.
@@ -10870,6 +12467,7 @@ void Manager::setEditorMode(EditorMode mode, const kString &assetPath, const kSt
         previewParticleObject = nullptr;
         previewParticlesReady = false;
         previewParticleRevision = 0;
+        particlePreviewActive = false;
         activeMode = EditorMode::GameWorld;
         previewAssetPath.clear();
         previewAssetType.clear();
@@ -11014,13 +12612,14 @@ void Manager::destroyPreviewWorld()
     previewParticleObject = nullptr;
     previewParticlesReady = false;
     previewParticleRevision = 0;
+    particlePreviewActive = false;
     previewAssetPath.clear();
     previewAssetType.clear();
 }
 
 void Manager::restartParticlePreview()
 {
-    if (activeMode != EditorMode::ParticlePreview || !previewWorld)
+    if (!particlePreviewActive || !previewWorld)
         return;
     if (!previewParticlesReady)
         return; // updateParticlePreview() will (re)build on the next frame.
@@ -11030,7 +12629,7 @@ void Manager::restartParticlePreview()
 
 void Manager::updateParticlePreview(float deltaTime)
 {
-    if (activeMode != EditorMode::ParticlePreview || !previewWorld || !panelParticle)
+    if (!particlePreviewActive || !previewWorld || !panelParticle)
         return;
 
     const uint64_t rev = panelParticle->getRevision();
@@ -11066,6 +12665,8 @@ void Manager::updateParticlePreview(float deltaTime)
         previewParticlesReady = true;
     }
 
+    if (kParticleManager *pm = previewWorld->getParticleManager())
+        pm->setPaused(!panelParticle->isPreviewPlaying());
     if (panelParticle->isPreviewPlaying())
         previewWorld->updateParticles(deltaTime);
 }
@@ -11933,6 +13534,26 @@ void Manager::clearPrefabTemplateCache()
     foliagePrefabCache.clear();
 }
 
+kTexture3D *Manager::getProjectVolume(const kString &volumeUuid, const kString &uniformName)
+{
+    if (volumeUuid.empty())
+        return nullptr;
+    auto cit = volumeCache.find(volumeUuid);
+    if (cit != volumeCache.end())
+        return cit->second;
+    kAssetManager *am = getAssetManager();
+    if (!am)
+        return nullptr;
+    auto fit = fileMap.find(volumeUuid);
+    if (fit == fileMap.end() || fit->second.type != "volume")
+        return nullptr;
+    const fs::path filePath = projectPath / "Assets" / fit->second.path;
+    kTexture3D *tex = am->loadTexture3D(filePath.string(), uniformName);
+    if (tex)
+        volumeCache[volumeUuid] = tex;
+    return tex;
+}
+
 kTexture2D *Manager::getProjectTexture(const kString &textureUuid, const kString &uniformName)
 {
     if (textureUuid.empty())
@@ -11940,9 +13561,12 @@ kTexture2D *Manager::getProjectTexture(const kString &textureUuid, const kString
 
     // A texture used as a normal map must be sampled in linear space, no matter
     // its own color-space setting — sampling normal vectors through sRGB decode
-    // tilts them and wrecks the lighting. Cache that variant under a distinct
-    // key so the same image used as albedo (sRGB) and normal (linear) coexist.
-    const bool forceLinear = (uniformName == "normalMap");
+    // tilts them and wrecks the lighting. The packed Metal/Rough/AO map is
+    // likewise data (R = AO, G = roughness, B = metallic) and must never be
+    // sRGB-decoded. Cache that variant under a distinct key so the same image
+    // used as albedo (sRGB) and as data (linear) coexist.
+    const bool forceLinear = (uniformName == "normalMap" ||
+                              uniformName == "metalRoughAOMap");
     kString cacheKey = forceLinear ? (textureUuid + "#linear") : textureUuid;
 
     auto cit = textureCache.find(cacheKey);
@@ -12272,6 +13896,7 @@ bool Manager::reimportTexture(const kString &textureUuid)
     // Both the default (sRGB) and the normal-map (linear) variants are evicted.
     textureCache.erase(textureUuid);
     textureCache.erase(textureUuid + "#linear");
+    ++textureReloadGeneration;
     reapplyStoredMaterials();
     return true;
 }
@@ -12335,6 +13960,68 @@ bool Manager::reimportMesh(const kString &meshUuid)
     if (panelProject)
     {
         panelProject->pendingSelectUuid = meshUuid;
+        panelProject->triggerRefresh();
+    }
+    return true;
+}
+
+bool Manager::reimportAudio(const kString &audioUuid)
+{
+    auto fit = fileMap.find(audioUuid);
+    if (fit == fileMap.end() || fit->second.type != "audio")
+        return false;
+
+    fs::path srcPath = projectPath / "Assets" / fit->second.path;
+    if (!fs::exists(srcPath))
+        return false;
+
+    // A manual re-import always retries, even after a failed attempt.
+    failedImports.erase(audioUuid);
+
+    fs::path wavPath = projectPath / "Library" / "ImportedAssets" / (audioUuid + ".wav");
+    fs::path thumbPath = projectPath / "Library" / "Thumbnails" / (audioUuid + ".png");
+
+    // Settings come from the Library metadata, with the git-tracked store filling
+    // any gap, so a re-import after a project move keeps the user's crop/gain/
+    // pitch instead of reverting to the importer's defaults.
+    AudioImportOptions opt = audioImportOptionsFromJson(assetSettingsFor(audioUuid, srcPath));
+
+    std::error_code ec;
+    fs::create_directories(wavPath.parent_path(), ec);
+    if (!convertAudioToWav(srcPath, wavPath, opt))
+    {
+        std::cerr << "reimportAudio failed for " << srcPath << "\n";
+        if (panelConsole)
+            panelConsole->addLog(LogLevel::Error, "[Import] Failed to reimport audio '%s'",
+                                 srcPath.generic_string().c_str());
+        return false;
+    }
+
+    // Stop a running preview of the old clip so the next Play loads the new WAV.
+    if (audioPreviewClip && audioPreviewAssetUuid == audioUuid)
+        stopAudioPreview();
+
+    // Drop the cached 2D UI-sound clip so the next play reloads the edited WAV.
+    auto uiIt = uiSoundClips.find(audioUuid);
+    if (uiIt != uiSoundClips.end())
+    {
+        if (uiSoundManager && uiIt->second)
+        {
+            uiIt->second->stop();
+            uiSoundManager->unloadAudio(uiIt->second);
+        }
+        uiSoundClips.erase(uiIt);
+    }
+
+    // Regenerate the waveform thumbnail from the converted (cropped) WAV.
+    if (fs::exists(thumbPath))
+        fs::remove(thumbPath, ec);
+    thumbnailQueue.push_back({audioUuid, wavPath, thumbPath, "audio"});
+
+    // Keep the asset selected through the refresh so the inspector doesn't blank out.
+    if (panelProject)
+    {
+        panelProject->pendingSelectUuid = audioUuid;
         panelProject->triggerRefresh();
     }
     return true;
@@ -12469,6 +14156,7 @@ void Manager::applyAssetReload(const kString &uuid)
         // Both the default (sRGB) and the normal-map (linear) variants are evicted.
         textureCache.erase(uuid);
         textureCache.erase(uuid + "#linear");
+        ++textureReloadGeneration;
         reapplyStoredMaterials();
     }
     else if (type == "material" || type == "shader")
@@ -12515,6 +14203,11 @@ bool Manager::isAssetReferencedByOpenScene(const kString &uuid)
             return true;
         if (node->getAnimatorRef() == uuid)
             return true;
+        if (kLight *light = dynamic_cast<kLight *>(node))
+        {
+            if (light->getLightTextureUuid() == uuid)
+                return true;
+        }
 
         if (!node->getMaterialUuid().empty())
             materialUuids.insert(node->getMaterialUuid());
@@ -12735,6 +14428,8 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
             return "texture_albedo";
         if (name == "normalMap")
             return "texture_normal";
+        if (name == "metalRoughAOMap")
+            return "texture_metallic_roughness";
         if (name == "specularMap")
             return "texture_specular";
         if (name == "glossinessMap")
@@ -12747,6 +14442,18 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
     {
         if (params && params->contains(v.name))
             return &params->at(v.name);
+        // The packed Metal/Rough/AO slot replaced the old separate
+        // metallicRoughnessMap + aoMap pair. The glTF-style metallic/roughness
+        // map already stores roughness in G and metallic in B, so reuse it
+        // when the new key is missing (its R channel is either neutral 1.0 or
+        // already occlusion). Keeps existing materials textured after upgrade.
+        if (v.name == "metalRoughAOMap" && params &&
+            params->contains("metallicRoughnessMap"))
+        {
+            const nlohmann::json &legacy = params->at("metallicRoughnessMap");
+            if (legacy.is_string() && !legacy.get<std::string>().empty())
+                return &legacy;
+        }
         kString lk = legacyKey(v.name);
         if (!lk.empty() && matJson.contains(lk))
             return &matJson.at(lk);
@@ -12769,6 +14476,10 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
                         : (v.name == "material.roughness")    ? 0.5f
                         : (v.name == "material.glossiness")   ? 1.0f
                         : (v.name == "material.emissivePower") ? 1.0f
+                        : (v.name == "density")               ? 2.0f
+                        : (v.name == "threshold")             ? 0.05f
+                        : (v.name == "windowMax")             ? 1.0f
+                        : (v.name == "brightness")            ? 1.0f
                                                               : 0.0f;
             const float fval = (j && j->is_number()) ? j->get<float>() : def;
             mat->setParamFloat(v.name, fval);
@@ -12783,7 +14494,8 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
                 mat->setRoughness(fval);
         }
         else if (v.type == "int")
-            mat->setParamInt(v.name, (j && j->is_number()) ? j->get<int>() : 0);
+            mat->setParamInt(v.name, (j && j->is_number()) ? j->get<int>()
+                                       : (v.name == "steps" ? 128 : 0));
         else if (v.type == "bool")
             mat->setParamBool(v.name, (j && j->is_boolean()) ? j->get<bool>() : false);
         else if (v.type == "vec2")
@@ -12827,16 +14539,25 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
         }
         else if (v.type == "vec4")
             mat->setParamVec4(v.name, readVecN(j, 4, kVec4(1, 1, 1, 1)));
-        else if (v.type == "sampler2D" || v.type == "samplerCube")
+        else if (v.type == "sampler2D" || v.type == "samplerCube" || v.type == "sampler3D")
         {
             kString uuid = (j && j->is_string()) ? j->get<std::string>() : kString("");
-            kTexture2D *tex = getProjectTexture(uuid, v.name);
-            if (tex)
+            if (v.type == "sampler3D")
             {
-                if (v.type == "sampler2D")
-                    mat->setParamSampler2D(v.name, tex);
-                else
-                    mat->setParamSamplerCube(v.name, tex);
+                kTexture3D *vol = getProjectVolume(uuid, v.name);
+                if (vol)
+                    mat->setParamSampler3D(v.name, vol);
+            }
+            else
+            {
+                kTexture2D *tex = getProjectTexture(uuid, v.name);
+                if (tex)
+                {
+                    if (v.type == "sampler2D")
+                        mat->setParamSampler2D(v.name, tex);
+                    else
+                        mat->setParamSamplerCube(v.name, tex);
+                }
             }
         }
     }
@@ -12892,31 +14613,10 @@ kMaterial *Manager::buildMaterialFromJson(const nlohmann::json &matJson)
     }
 
     mat->setSingleSided(matJson.value("single_sided", true));
+    mat->setTransparent(matJson.value("transparent", 0) == 1
+                            ? kTransparentType::TRANSP_TYPE_BLEND
+                            : kTransparentType::TRANSP_TYPE_NONE);
 
-    // [TEMP DIAGNOSTIC] Dump what the build produced, to chase params/textures
-    // not taking effect. Remove once resolved.
-    {
-        static int s_dbg = 0;
-        if (s_dbg++ < 40)
-        {
-            std::ofstream log("d:/Projects/Kemena3D/material_debug.log", std::ios::app);
-            log << "buildMaterial shader=" << matJson.value("shader", std::string("?"))
-                << " srcLen=" << source.size()
-                << " vars=" << parseShaderVars(source).size()
-                << " params=" << mat->getParams().size() << "\n";
-            for (const auto &kv : mat->getParams())
-            {
-                log << "   " << kv.first << " type=" << (int)kv.second.type;
-                if (kv.second.type == kMaterialParamType::SAMPLER2D ||
-                    kv.second.type == kMaterialParamType::SAMPLERCUBE)
-                    log << " tex=" << (kv.second.texture ? kv.second.texture->getTextureID() : 0);
-                else
-                    log << " val=(" << kv.second.value.x << "," << kv.second.value.y << ","
-                        << kv.second.value.z << ")";
-                log << "\n";
-            }
-        }
-    }
     return mat;
 }
 
@@ -13005,6 +14705,20 @@ static void reapplyMaterialsRecursive(Manager *mgr, kObject *node,
         if (it != mgr->fileMap.end() && it->second.type == "material")
             mgr->applyMaterialToObject(node, projectPath / "Assets" / it->second.path, mu);
         // else: asset missing — keep the UUID, leave the default material.
+    }
+    // Projected light texture (cookie/gobo). Resolve the stored asset UUID
+    // every rebuild so a re-imported image refreshes on the light as well.
+    if (kLight *light = dynamic_cast<kLight *>(node))
+    {
+        kTexture2D *tex = nullptr;
+        const kString tu = light->getLightTextureUuid();
+        if (!tu.empty())
+        {
+            auto it = mgr->fileMap.find(tu);
+            if (it != mgr->fileMap.end() && it->second.type == "image")
+                tex = mgr->getProjectTexture(tu, "lightCookieMap");
+        }
+        light->setLightTexture(tex);
     }
     for (kObject *child : node->getChildren())
         reapplyMaterialsRecursive(mgr, child, projectPath);
@@ -14390,6 +16104,14 @@ kShader *Manager::getScreenPostShader()
     static kShader *shader = nullptr;
     if (shader == nullptr && getAssetManager() != nullptr)
         shader = getAssetManager()->loadGlslFromResource("SHADER_SCREEN_SPACE");
+    return shader;
+}
+
+kShader *Manager::getWorldUiShader()
+{
+    static kShader *shader = nullptr;
+    if (shader == nullptr && getAssetManager() != nullptr)
+        shader = getAssetManager()->loadGlslFromResource("SHADER_WORLD_UI");
     return shader;
 }
 

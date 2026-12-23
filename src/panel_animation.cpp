@@ -64,11 +64,17 @@ static const char* trackPropName(AnimTrackProperty p)
 {
     switch (p)
     {
-        case AnimTrackProperty::Position: return "Position";
-        case AnimTrackProperty::Rotation: return "Rotation";
-        case AnimTrackProperty::Scale:    return "Scale";
-        case AnimTrackProperty::LookAt:   return "LookAt";
-        case AnimTrackProperty::Event:    return "Event";
+        case AnimTrackProperty::Position:   return "Position";
+        case AnimTrackProperty::Rotation:   return "Rotation";
+        case AnimTrackProperty::Scale:      return "Scale";
+        case AnimTrackProperty::LookAt:     return "LookAt";
+        case AnimTrackProperty::Event:      return "Event";
+        case AnimTrackProperty::UiX:        return "UiX";
+        case AnimTrackProperty::UiY:        return "UiY";
+        case AnimTrackProperty::UiScale:    return "UiScale";
+        case AnimTrackProperty::UiRotation: return "UiRotation";
+        case AnimTrackProperty::UiOpacity:  return "UiOpacity";
+        case AnimTrackProperty::UiFrame:    return "UiFrame";
     }
     return "?";
 }
@@ -77,11 +83,17 @@ static const char* trackPropShortName(AnimTrackProperty p)
 {
     switch (p)
     {
-        case AnimTrackProperty::Position: return "Pos";
-        case AnimTrackProperty::Rotation: return "Rot";
-        case AnimTrackProperty::Scale:    return "Scl";
-        case AnimTrackProperty::LookAt:   return "LA";
-        case AnimTrackProperty::Event:    return "Evt";
+        case AnimTrackProperty::Position:   return "Pos";
+        case AnimTrackProperty::Rotation:   return "Rot";
+        case AnimTrackProperty::Scale:      return "Scl";
+        case AnimTrackProperty::LookAt:     return "LA";
+        case AnimTrackProperty::Event:      return "Evt";
+        case AnimTrackProperty::UiX:        return "UI X";
+        case AnimTrackProperty::UiY:        return "UI Y";
+        case AnimTrackProperty::UiScale:    return "UI Scl";
+        case AnimTrackProperty::UiRotation: return "UI Rot";
+        case AnimTrackProperty::UiOpacity:  return "UI Op";
+        case AnimTrackProperty::UiFrame:    return "UI Frm";
     }
     return "?";
 }
@@ -90,17 +102,80 @@ static ImU32 trackColor(AnimTrackProperty p)
 {
     switch (p)
     {
-        case AnimTrackProperty::Position: return IM_COL32(100, 180, 255, 220);
-        case AnimTrackProperty::Rotation: return IM_COL32(100, 255, 140, 220);
-        case AnimTrackProperty::Scale:    return IM_COL32(255, 200, 80,  220);
-        case AnimTrackProperty::LookAt:   return IM_COL32(80, 220, 255, 220);
-        case AnimTrackProperty::Event:    return IM_COL32(255, 100, 100, 220);
+        case AnimTrackProperty::Position:   return IM_COL32(100, 180, 255, 220);
+        case AnimTrackProperty::Rotation:   return IM_COL32(100, 255, 140, 220);
+        case AnimTrackProperty::Scale:      return IM_COL32(255, 200, 80,  220);
+        case AnimTrackProperty::LookAt:     return IM_COL32(80, 220, 255, 220);
+        case AnimTrackProperty::Event:      return IM_COL32(255, 100, 100, 220);
+        case AnimTrackProperty::UiX:        return IM_COL32(130, 160, 255, 220);
+        case AnimTrackProperty::UiY:        return IM_COL32(130, 220, 255, 220);
+        case AnimTrackProperty::UiScale:    return IM_COL32(255, 190, 130, 220);
+        case AnimTrackProperty::UiRotation: return IM_COL32(220, 160, 255, 220);
+        case AnimTrackProperty::UiOpacity:  return IM_COL32(255, 140, 190, 220);
+        case AnimTrackProperty::UiFrame:    return IM_COL32(170, 255, 190, 220);
     }
     return IM_COL32(200, 200, 200, 220);
 }
 
+bool animTrackPropertyIsUi(AnimTrackProperty p)
+{
+    switch (p)
+    {
+        case AnimTrackProperty::UiX:
+        case AnimTrackProperty::UiY:
+        case AnimTrackProperty::UiScale:
+        case AnimTrackProperty::UiRotation:
+        case AnimTrackProperty::UiOpacity:
+        case AnimTrackProperty::UiFrame:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int animTrackUiChannel(AnimTrackProperty p)
+{
+    switch (p)
+    {
+        case AnimTrackProperty::UiX:        return (int)GuiWidgetChannel::X;
+        case AnimTrackProperty::UiY:        return (int)GuiWidgetChannel::Y;
+        case AnimTrackProperty::UiScale:    return (int)GuiWidgetChannel::Scale;
+        case AnimTrackProperty::UiRotation: return (int)GuiWidgetChannel::Rotation;
+        case AnimTrackProperty::UiOpacity:  return (int)GuiWidgetChannel::Opacity;
+        case AnimTrackProperty::UiFrame:    return (int)GuiWidgetChannel::Frame;
+        default: return -1;
+    }
+}
+
+/** @brief Label shown in the dopesheet / graph track lists. */
+static std::string trackDisplayLabel(const AnimTrack& t)
+{
+    std::string label = t.objectName;
+    if (animTrackPropertyIsUi(t.property) && !t.widgetName.empty())
+        label += "." + t.widgetName;
+    label += " ";
+    label += trackPropShortName(t.property);
+    return label;
+}
+
 static float lerp(float a, float b, float t) { return a + (b - a) * t; }
 static kVec3 lerp(kVec3 a, kVec3 b, float t) { return a + (b - a) * t; }
+
+/** @brief Converts an absolute asset path to a project-relative path when possible. */
+static std::string animationProjectRelativePath(Manager *manager, const std::string &path)
+{
+    if (path.empty() || !manager || manager->projectPath.empty())
+        return path;
+    std::error_code ec;
+    fs::path p(path);
+    if (!p.is_absolute())
+        return p.generic_string();
+    fs::path base(manager->projectPath.c_str());
+    fs::path rel = fs::relative(p, base, ec);
+    if (!ec && !rel.empty() && rel.generic_string().rfind("..", 0) != 0)
+        return rel.generic_string();
+    return path;
+}
 
 static float applyEasing(float t, AnimEasing e)
 {
@@ -156,6 +231,12 @@ nlohmann::json AnimationDoc::toJson() const
         tj["objectUuid"] = t.objectUuid;
         tj["objectName"] = t.objectName;
         tj["property"]   = trackPropName(t.property);
+        // UI widget tracks target one widget inside the object's .ui layout.
+        if (animTrackPropertyIsUi(t.property))
+        {
+            tj["widgetId"]   = t.widgetId;
+            tj["widgetName"] = t.widgetName;
+        }
 
         json kfs = json::array();
         for (const auto& k : t.keyframes)
@@ -185,6 +266,26 @@ nlohmann::json AnimationDoc::toJson() const
         evts.push_back(ej);
     }
     j["events"] = evts;
+
+    // Timed audio cues (fade in/out and cross-fade support).
+    json audioArr = json::array();
+    for (const auto& a : audioCues)
+    {
+        json aj;
+        aj["time"]               = a.time;
+        aj["audioUuid"]          = a.audioUuid;
+        aj["audioName"]          = a.audioName;
+        aj["audioFile"]          = a.audioFile;
+        aj["volume"]             = a.volume;
+        aj["loop"]               = a.loop;
+        aj["fadeIn"]             = a.fadeIn;
+        aj["fadeOut"]            = a.fadeOut;
+        aj["crossFadeTargetUuid"] = a.crossFadeTargetUuid;
+        aj["crossFadeTargetFile"] = a.crossFadeTargetFile;
+        aj["crossFadeDuration"]  = a.crossFadeDuration;
+        audioArr.push_back(aj);
+    }
+    j["audio"] = audioArr;
 
     return j;
 }
@@ -244,11 +345,22 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
             t.objectUuid = tj.value("objectUuid", std::string());
             t.objectName = tj.value("objectName", std::string());
             std::string propStr = tj.value("property", std::string("Position"));
-            if (propStr == "Rotation")      t.property = AnimTrackProperty::Rotation;
-            else if (propStr == "Scale")    t.property = AnimTrackProperty::Scale;
-            else if (propStr == "LookAt")   t.property = AnimTrackProperty::LookAt;
-            else if (propStr == "Event")    t.property = AnimTrackProperty::Event;
-            else                            t.property = AnimTrackProperty::Position;
+            if (propStr == "Rotation")           t.property = AnimTrackProperty::Rotation;
+            else if (propStr == "Scale")         t.property = AnimTrackProperty::Scale;
+            else if (propStr == "LookAt")        t.property = AnimTrackProperty::LookAt;
+            else if (propStr == "Event")         t.property = AnimTrackProperty::Event;
+            else if (propStr == "UiX")           t.property = AnimTrackProperty::UiX;
+            else if (propStr == "UiY")           t.property = AnimTrackProperty::UiY;
+            else if (propStr == "UiScale")       t.property = AnimTrackProperty::UiScale;
+            else if (propStr == "UiRotation")    t.property = AnimTrackProperty::UiRotation;
+            else if (propStr == "UiOpacity")     t.property = AnimTrackProperty::UiOpacity;
+            else if (propStr == "UiFrame")       t.property = AnimTrackProperty::UiFrame;
+            else                                 t.property = AnimTrackProperty::Position;
+            if (animTrackPropertyIsUi(t.property))
+            {
+                t.widgetId   = tj.value("widgetId", -1);
+                t.widgetName = tj.value("widgetName", std::string());
+            }
 
             if (tj.contains("keyframes"))
             {
@@ -285,21 +397,50 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
         }
     }
 
+    audioCues.clear();
+    if (j.contains("audio") && j["audio"].is_array())
+    {
+        for (const auto& aj : j["audio"])
+        {
+            AnimAudioCue a;
+            a.time                = aj.value("time", 0.0f);
+            a.audioUuid           = aj.value("audioUuid", std::string());
+            a.audioName           = aj.value("audioName", std::string());
+            a.audioFile           = aj.value("audioFile", std::string());
+            a.volume              = aj.value("volume", 1.0f);
+            a.loop                = aj.value("loop", false);
+            a.fadeIn              = aj.value("fadeIn", 0.0f);
+            a.fadeOut             = aj.value("fadeOut", 0.0f);
+            a.crossFadeTargetUuid = aj.value("crossFadeTargetUuid", std::string());
+            a.crossFadeTargetFile = aj.value("crossFadeTargetFile", std::string());
+            a.crossFadeDuration   = aj.value("crossFadeDuration", 0.0f);
+            audioCues.push_back(a);
+        }
+    }
+
     dirty = false;
 }
 
 void AnimationDoc::addKeyframe(const std::string& objUuid, const std::string& objName,
-                                AnimTrackProperty prop, float time, kVec3 value)
+                                AnimTrackProperty prop, float time, kVec3 value,
+                                int widgetId, const std::string& widgetName)
 {
-    AnimTrack* track = findTrack(objUuid, prop);
+    AnimTrack* track = findTrack(objUuid, prop, widgetId);
     if (!track)
     {
         AnimTrack t;
         t.objectUuid = objUuid;
         t.objectName = objName;
         t.property   = prop;
+        t.widgetId   = widgetId;
+        t.widgetName = widgetName;
         tracks.push_back(t);
         track = &tracks.back();
+    }
+    else if (!widgetName.empty() && track->widgetName.empty())
+    {
+        // Back-fill the display name when the track was created from a UUID.
+        track->widgetName = widgetName;
     }
 
     for (auto& kf : track->keyframes)
@@ -320,9 +461,10 @@ void AnimationDoc::addKeyframe(const std::string& objUuid, const std::string& ob
     dirty = true;
 }
 
-void AnimationDoc::removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time)
+void AnimationDoc::removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time,
+                                  int widgetId)
 {
-    AnimTrack* track = findTrack(objUuid, prop);
+    AnimTrack* track = findTrack(objUuid, prop, widgetId);
     if (!track) return;
 
     track->keyframes.erase(
@@ -332,18 +474,19 @@ void AnimationDoc::removeKeyframe(const std::string& objUuid, AnimTrackProperty 
     dirty = true;
 }
 
-AnimTrack* AnimationDoc::findTrack(const std::string& objUuid, AnimTrackProperty prop)
+AnimTrack* AnimationDoc::findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId)
 {
     for (auto& t : tracks)
-        if (t.objectUuid == objUuid && t.property == prop) return &t;
+        if (t.objectUuid == objUuid && t.property == prop && t.widgetId == widgetId) return &t;
     return nullptr;
 }
 
-kVec3 AnimationDoc::evaluate(const std::string& objUuid, AnimTrackProperty prop, float time) const
+kVec3 AnimationDoc::evaluate(const std::string& objUuid, AnimTrackProperty prop, float time,
+                             int widgetId) const
 {
     for (const auto& t : tracks)
     {
-        if (t.objectUuid != objUuid || t.property != prop) continue;
+        if (t.objectUuid != objUuid || t.property != prop || t.widgetId != widgetId) continue;
         if (t.keyframes.empty()) return kVec3(0);
 
         if (time <= t.keyframes.front().time) return t.keyframes.front().value;
@@ -613,6 +756,13 @@ void PanelAnimation::promptAddObjectTrack()
     requestAddObjectTrack = true;
 }
 
+void PanelAnimation::promptAddUiTrack()
+{
+    if (doc.type != "scene") return;
+    // Deferred for the same reason as promptAddObjectTrack().
+    requestAddUiTrack = true;
+}
+
 kObject* PanelAnimation::findSceneObject(const std::string& uuid) const
 {
     if (uuid.empty()) return nullptr;
@@ -654,6 +804,84 @@ void PanelAnimation::addDefaultTracksForObject(kObject* obj)
     }
 }
 
+void PanelAnimation::addDefaultTracksForUiWidget(const kString& uiObjectUuid,
+                                                 const kString& objectName,
+                                                 const GuiWidget& widget,
+                                                 bool includeFrame)
+{
+    if (uiObjectUuid.empty() || widget.id < 0) return;
+
+    const std::string name = objectName.empty() ? std::string(uiObjectUuid) : std::string(objectName);
+    const std::string widgetName = widget.name;
+
+    // Seed one keyframe per channel at the cursor with the widget's authored
+    // value so the track starts from what the layout already displays.
+    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiX,        currentTime,
+                    kVec3(widget.x, 0.0f, 0.0f), widget.id, widgetName);
+    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiY,        currentTime,
+                    kVec3(widget.y, 0.0f, 0.0f), widget.id, widgetName);
+    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiScale,    currentTime,
+                    kVec3(widget.scale, 0.0f, 0.0f), widget.id, widgetName);
+    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiRotation, currentTime,
+                    kVec3(widget.rotation, 0.0f, 0.0f), widget.id, widgetName);
+    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiOpacity,  currentTime,
+                    kVec3(widget.opacity, 0.0f, 0.0f), widget.id, widgetName);
+    // Flipbook frame track is opt-in (seeded with the widget's start frame) so
+    // adding UI tracks does not pin an Image flipbook that should run on its own.
+    if (includeFrame)
+        doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiFrame, currentTime,
+                        kVec3((float)widget.flipbookStartFrame, 0.0f, 0.0f), widget.id, widgetName);
+    doc.dirty = true;
+    lastPreviewTime = -1.0f;
+
+    // Auto-select the X track so "Set Key" is immediately usable.
+    selectedTrackIdx    = -1;
+    selectedKeyframeIdx = -1;
+    for (int i = 0; i < (int)doc.tracks.size(); ++i)
+    {
+        const auto& t = doc.tracks[i];
+        if (t.objectUuid == uiObjectUuid && t.property == AnimTrackProperty::UiX &&
+            t.widgetId == widget.id)
+        {
+            selectedTrackIdx = i;
+            break;
+        }
+    }
+}
+
+std::shared_ptr<GuiLayout> PanelAnimation::findUiTrackLayout(const AnimTrack& track) const
+{
+    if (!manager || !animTrackPropertyIsUi(track.property) || track.widgetId < 0)
+        return nullptr;
+    const kString assetUuid = manager->getObjectUiAsset(track.objectUuid);
+    if (assetUuid.empty()) return nullptr;
+    return manager->getGuiLayoutForAsset(assetUuid);
+}
+
+bool PanelAnimation::collectPreviewUiOverrides(const kString& uiObjectUuid,
+                                               GuiWidgetOverrideMap& out) const
+{
+    if (!cinematicEditing) return false;
+
+    bool any = false;
+    for (const auto& track : doc.tracks)
+    {
+        if (!animTrackPropertyIsUi(track.property)) continue;
+        if (track.objectUuid != uiObjectUuid) continue;
+        if (track.keyframes.empty()) continue;
+
+        const int channel = animTrackUiChannel(track.property);
+        if (channel < 0) continue;
+
+        // UI channels store their scalar in value.x; sampled at the timeline
+        // cursor so scrubbing and playback preview the animated values.
+        const kVec3 v = doc.evaluate(track.objectUuid, track.property, currentTime, track.widgetId);
+        guiApplyWidgetOverride(out, track.widgetId, channel, v.x);
+        any = true;
+    }
+    return any;
+}
+
 void PanelAnimation::applyCinematicPreview(float time)
 {
     if (!manager) return;
@@ -666,7 +894,11 @@ void PanelAnimation::applyCinematicPreview(float time)
 
     for (const auto& track : doc.tracks)
     {
-        if (track.property == AnimTrackProperty::Event || track.keyframes.empty())
+        // UI tracks never touch the scene: they are sampled on demand by
+        // collectPreviewUiOverrides() when the Game panel draws the layout.
+        if (track.property == AnimTrackProperty::Event ||
+            animTrackPropertyIsUi(track.property) ||
+            track.keyframes.empty())
             continue;
 
         auto it = objectsByUuid.find(track.objectUuid);
@@ -798,10 +1030,23 @@ void PanelAnimation::drawPopups()
         else
             ImGui::OpenPopup("##AddObjectTrack");
     }
+    if (requestAddUiTrack)
+    {
+        requestAddUiTrack = false;
+        if (!manager || manager->getObjectUiAssets().empty())
+            ImGui::OpenPopup("##NoUiObjects");
+        else
+            ImGui::OpenPopup("##AddUiTrack");
+    }
     if (requestAddEventKeyframe)
     {
         requestAddEventKeyframe = false;
         ImGui::OpenPopup("##AddEventKeyframe");
+    }
+    if (requestAddAudioCue)
+    {
+        requestAddAudioCue = false;
+        ImGui::OpenPopup("##AddAudioCue");
     }
     if (requestCinematicSettings)
     {
@@ -819,6 +1064,101 @@ void PanelAnimation::drawPopups()
         ImGui::EndPopup();
     }
 
+    if (ImGui::BeginPopup("##NoUiObjects"))
+    {
+        ImGui::TextUnformatted("No .ui objects in the scene.");
+        ImGui::TextDisabled("Drop a .ui asset into the scene first, then animate its widgets.");
+        ImGui::Separator();
+        if (ImGui::Button("OK"))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopup("##AddUiTrack"))
+    {
+        ImGui::TextUnformatted("Select UI Object & Widget:");
+        ImGui::Separator();
+
+        // Resolve the scene objects that display a .ui layout.
+        struct UiObjEntry { kObject* obj = nullptr; kString assetUuid; std::string name; };
+        std::vector<UiObjEntry> uiObjs;
+        if (manager)
+        {
+            for (const auto& kv : manager->getObjectUiAssets())
+            {
+                kObject* o = manager->findObjectByUuid(kv.first);
+                if (!o) continue;
+                UiObjEntry e;
+                e.obj = o;
+                e.assetUuid = kv.second;
+                e.name = o->getName().empty() ? std::string(kv.first) : std::string(o->getName());
+                uiObjs.push_back(e);
+            }
+        }
+
+        if (uiObjs.empty())
+        {
+            ImGui::TextDisabled("(no UI objects in the scene)");
+        }
+        else
+        {
+            static int uiObjSel = 0;
+            if (uiObjSel < 0 || uiObjSel >= (int)uiObjs.size())
+                uiObjSel = 0;
+
+            ImGui::SetNextItemWidth(320.0f);
+            if (ImGui::BeginCombo("UI Object", uiObjs[uiObjSel].name.c_str()))
+            {
+                for (int i = 0; i < (int)uiObjs.size(); ++i)
+                {
+                    std::string label = uiObjs[i].name + "##uio" + std::to_string(i);
+                    if (ImGui::Selectable(label.c_str(), uiObjSel == i))
+                        uiObjSel = i;
+                }
+                ImGui::EndCombo();
+            }
+
+            static bool uiIncludeFrame = false;
+            ImGui::Checkbox("Include Flipbook Frame (UiFrame)", &uiIncludeFrame);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Also create a UiFrame track keyed with the widget's flipbook start frame.\n"
+                                  "Leave off for flipbooks that should keep running on their own clock.");
+
+            std::shared_ptr<GuiLayout> layout =
+                manager->getGuiLayoutForAsset(uiObjs[uiObjSel].assetUuid);
+            if (!layout)
+            {
+                ImGui::TextDisabled("(layout not available)");
+            }
+            else
+            {
+                ImGui::TextUnformatted("Widget:");
+                ImGui::BeginChild("##uiWidgetList", ImVec2(360.0f, 260.0f), true);
+                std::function<void(int, int)> drawNode = [&](int widgetId, int depth)
+                {
+                    const GuiWidget* w = layout->findWidget(widgetId);
+                    if (!w) return;
+                    std::string label(depth * 2, ' ');
+                    label += w->name + "  #" + std::to_string(w->id);
+                    if (ImGui::Selectable(label.c_str()))
+                    {
+                        addDefaultTracksForUiWidget(uiObjs[uiObjSel].obj->getUuid(),
+                                                    std::string(uiObjs[uiObjSel].name).c_str(), *w,
+                                                    uiIncludeFrame);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    for (int cid : w->children)
+                        drawNode(cid, depth + 1);
+                };
+                for (int rid : layout->rootIds())
+                    drawNode(rid, 0);
+                ImGui::EndChild();
+            }
+        }
+
+        ImGui::EndPopup();
+    }
+
     if (ImGui::BeginPopup("##AddObjectTrack"))
     {
         ImGui::TextUnformatted("Select Object:");
@@ -830,6 +1170,10 @@ void PanelAnimation::drawPopups()
 
         for (auto* obj : objects)
         {
+            // UI objects own a .ui layout: their widgets are animated through
+            // "Add UI Track" instead of the object's (unused) scene transform.
+            if (manager && !manager->getObjectUiAsset(obj->getUuid()).empty())
+                continue;
             kString objName = obj->getName().empty() ? obj->getUuid() : obj->getName();
             if (ImGui::Selectable(objName.c_str()))
             {
@@ -961,6 +1305,133 @@ void PanelAnimation::drawPopups()
             paramsBuf[0] = 0;
             ImGui::CloseCurrentPopup();
         }
+
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopup("##AddAudioCue"))
+    {
+        ImGui::TextUnformatted("Cinematic Audio");
+        ImGui::Separator();
+
+        // Existing cues: time, clip and remove button.
+        if (!doc.audioCues.empty())
+        {
+            ImGui::TextUnformatted("Cues:");
+            int removeIdx = -1;
+            ImGui::BeginChild("##AudioCueList", ImVec2(380.0f, 110.0f), true);
+            for (int i = 0; i < (int)doc.audioCues.size(); ++i)
+            {
+                const AnimAudioCue &c = doc.audioCues[i];
+                ImGui::PushID(i);
+                std::string label = c.audioName.empty() ? c.audioUuid : c.audioName;
+                ImGui::Text("%.2fs  %s", c.time, label.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("X"))
+                    removeIdx = i;
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+            if (removeIdx >= 0)
+            {
+                doc.audioCues.erase(doc.audioCues.begin() + removeIdx);
+                doc.dirty = true;
+            }
+        }
+        ImGui::Separator();
+        ImGui::Text("Add Cue at %.2fs", currentTime);
+
+        std::vector<std::string> audioUuids = {""};
+        std::vector<std::string> audioNames = {"(None)"};
+        if (manager)
+        {
+            for (const auto &kv : manager->fileMap)
+            {
+                if (kv.second.type == "audio")
+                {
+                    audioUuids.push_back(kv.first);
+                    audioNames.push_back(fs::path(kv.second.path).stem().string());
+                }
+            }
+        }
+
+        static int clipSel = 0;
+        static int crossSel = 0;
+        static float volume = 1.0f;
+        static bool loop = false;
+        static float fadeIn = 0.0f;
+        static float fadeOut = 0.0f;
+        static float crossDur = 0.0f;
+        if (clipSel >= (int)audioUuids.size()) clipSel = 0;
+        if (crossSel >= (int)audioUuids.size()) crossSel = 0;
+
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::BeginCombo("Audio Clip", audioNames[clipSel].c_str()))
+        {
+            for (int i = 0; i < (int)audioNames.size(); ++i)
+            {
+                if (ImGui::Selectable((audioNames[i] + "##ac" + std::to_string(i)).c_str(), clipSel == i))
+                    clipSel = i;
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::DragFloat("Volume", &volume, 0.01f, 0.0f, 4.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::Checkbox("Loop", &loop);
+
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::DragFloat("Fade In (s)", &fadeIn, 0.05f, 0.0f, 60.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::DragFloat("Fade Out (s)", &fadeOut, 0.05f, 0.0f, 60.0f, "%.2f");
+
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::BeginCombo("Cross-fade To", audioNames[crossSel].c_str()))
+        {
+            for (int i = 0; i < (int)audioNames.size(); ++i)
+            {
+                if (ImGui::Selectable((audioNames[i] + "##cf" + std::to_string(i)).c_str(), crossSel == i))
+                    crossSel = i;
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Clip to cross-fade into when the primary clip finishes (non-looping).");
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::DragFloat("Cross-fade (s)", &crossDur, 0.05f, 0.0f, 60.0f, "%.2f");
+
+        ImGui::BeginDisabled(clipSel <= 0);
+        if (ImGui::Button("Add", ImVec2(80, 0)))
+        {
+            AnimAudioCue cue;
+            cue.time = currentTime;
+            cue.audioUuid = audioUuids[clipSel];
+            cue.audioName = audioNames[clipSel];
+            cue.audioFile = animationProjectRelativePath(
+                manager, manager ? manager->resolveAudioAssetPath(cue.audioUuid).string() : std::string());
+            cue.volume = volume;
+            cue.loop = loop;
+            cue.fadeIn = std::max(0.0f, fadeIn);
+            cue.fadeOut = std::max(0.0f, fadeOut);
+            if (crossSel > 0)
+            {
+                cue.crossFadeTargetUuid = audioUuids[crossSel];
+                cue.crossFadeTargetFile = animationProjectRelativePath(
+                    manager, manager ? manager->resolveAudioAssetPath(cue.crossFadeTargetUuid).string()
+                                     : std::string());
+                cue.crossFadeDuration = std::max(0.0f, crossDur);
+            }
+            doc.audioCues.push_back(cue);
+            std::sort(doc.audioCues.begin(), doc.audioCues.end(),
+                      [](const AnimAudioCue &a, const AnimAudioCue &b) { return a.time < b.time; });
+            doc.dirty = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(80, 0)))
+            ImGui::CloseCurrentPopup();
 
         ImGui::EndPopup();
     }
@@ -1243,7 +1714,9 @@ void PanelAnimation::drawTimelineTab()
     ImGui::Checkbox("Rot", &showRotationTracks); ImGui::SameLine();
     ImGui::Checkbox("Scl", &showScaleTracks);    ImGui::SameLine();
     ImGui::Checkbox("LA",  &showLookAtTracks);   ImGui::SameLine();
-    ImGui::Checkbox("Evt", &showEventTracks);
+    ImGui::Checkbox("Evt", &showEventTracks);    ImGui::SameLine();
+    ImGui::Checkbox("UI",  &showUiTracks);       ImGui::SameLine();
+    ImGui::Checkbox("Aud", &showAudioTracks);
 
     ImGui::SameLine();
     ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
@@ -1252,8 +1725,18 @@ void PanelAnimation::drawTimelineTab()
     if (ImGui::Button("+ Add Object Track"))
         promptAddObjectTrack();
     ImGui::SameLine();
+    if (ImGui::Button("+ Add UI Track"))
+        promptAddUiTrack();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Animate a widget of a .ui layout displayed by a scene object");
+    ImGui::SameLine();
     if (ImGui::Button("+ Add Event"))
         requestAddEventKeyframe = true; // deferred: see drawPopups()
+    ImGui::SameLine();
+    if (ImGui::Button("+ Add Audio"))
+        requestAddAudioCue = true; // deferred: see drawPopups()
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Play an audio clip at the timeline cursor with optional fade in/out and cross-fade");
     ImGui::SameLine();
     if (ImGui::Button("Set Key"))
         addKeyframeAtCursor();
@@ -1286,6 +1769,7 @@ void PanelAnimation::drawTimelineTab()
         if (t.property == AnimTrackProperty::Scale && !showScaleTracks) continue;
         if (t.property == AnimTrackProperty::LookAt && !showLookAtTracks) continue;
         if (t.property == AnimTrackProperty::Event && !showEventTracks) continue;
+        if (animTrackPropertyIsUi(t.property) && !showUiTracks) continue;
         visibleTrackIndices.push_back(i);
     }
 
@@ -1293,6 +1777,11 @@ void PanelAnimation::drawTimelineTab()
     {
         if (std::find(visibleTrackIndices.begin(), visibleTrackIndices.end(), -1) == visibleTrackIndices.end())
             visibleTrackIndices.push_back(-1);
+    }
+    if (showAudioTracks && !doc.audioCues.empty())
+    {
+        if (std::find(visibleTrackIndices.begin(), visibleTrackIndices.end(), -2) == visibleTrackIndices.end())
+            visibleTrackIndices.push_back(-2);
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1363,7 +1852,7 @@ void PanelAnimation::drawTimelineTab()
         if (ti >= 0)
         {
             const auto& track = doc.tracks[ti];
-            std::string label = track.objectName + " " + trackPropShortName(track.property);
+            std::string label = trackDisplayLabel(track);
             dl->AddText({ rowTL.x + 4, rowTL.y + 4 }, IM_COL32(200, 200, 200, 255), label.c_str());
 
             ImU32 col = trackColor(track.property);
@@ -1383,7 +1872,7 @@ void PanelAnimation::drawTimelineTab()
                 }
             }
         }
-        else
+        else if (ti == -1)
         {
             dl->AddText({ rowTL.x + 4, rowTL.y + 4 }, IM_COL32(255, 150, 150, 255), "Events");
 
@@ -1395,6 +1884,19 @@ void PanelAnimation::drawTimelineTab()
 
                 dl->AddTriangleFilled({ ex, ey - 5 }, { ex - 5, ey + 5 }, { ex + 5, ey + 5 }, IM_COL32(255, 80, 80, 220));
                 dl->AddText({ ex + 7, ey - 6 }, IM_COL32(255, 150, 150, 200), ev.functionName.c_str());
+            }
+        }
+        else
+        {
+            dl->AddText({ rowTL.x + 4, rowTL.y + 4 }, IM_COL32(150, 220, 255, 255), "Audio");
+
+            for (const auto& cue : doc.audioCues)
+            {
+                float ax = timeToScreen(cue.time, timeX, timeW);
+                float ay = rowTL.y + TRACK_ROW_H * 0.5f;
+                dl->AddRectFilled({ ax, ay - 6 }, { ax + 10, ay + 6 }, IM_COL32(80, 200, 255, 230));
+                std::string label = cue.audioName.empty() ? cue.audioUuid : cue.audioName;
+                dl->AddText({ ax + 14, ay - 7 }, IM_COL32(170, 225, 255, 220), label.c_str());
             }
         }
 
@@ -1448,7 +1950,7 @@ void PanelAnimation::drawTimelineTab()
         {
             int eventRowIdx = -1;
             for (size_t vi = 0; vi < visibleTrackIndices.size(); ++vi)
-                if (visibleTrackIndices[vi] < 0) { eventRowIdx = (int)vi; break; }
+                if (visibleTrackIndices[vi] == -1) { eventRowIdx = (int)vi; break; }
 
             if (eventRowIdx >= 0)
             {
@@ -1528,8 +2030,17 @@ void PanelAnimation::drawTimelineTab()
                 ImGui::Text("Keyframe at %.2fs", kf.time);
                 ImGui::Separator();
 
-                ImGui::DragFloat3("Value", &kf.value.x, 0.05f);
-                if (ImGui::IsItemDeactivatedAfterEdit()) doc.dirty = true;
+                if (animTrackPropertyIsUi(track.property))
+                {
+                    // UI channels are scalar: the value lives in value.x.
+                    ImGui::DragFloat("Value", &kf.value.x, 0.05f);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) doc.dirty = true;
+                }
+                else
+                {
+                    ImGui::DragFloat3("Value", &kf.value.x, 0.05f);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) doc.dirty = true;
+                }
 
                 const char* easingItems[] = {
                     "Linear", "Step", "Ease In", "Ease Out", "Ease In/Out",
@@ -1658,9 +2169,60 @@ void PanelAnimation::addKeyframeAtCursor()
     const std::string objUuid   = doc.tracks[selectedTrackIdx].objectUuid;
     const std::string objName   = doc.tracks[selectedTrackIdx].objectName;
     const AnimTrackProperty prop = doc.tracks[selectedTrackIdx].property;
+    const int widgetId          = doc.tracks[selectedTrackIdx].widgetId;
+    const std::string widgetName = doc.tracks[selectedTrackIdx].widgetName;
     if (prop == AnimTrackProperty::Event)
     {
         setStatusMessage("Set Key: the Events track cannot hold transform keys");
+        return;
+    }
+
+    if (animTrackPropertyIsUi(prop))
+    {
+        // Sample the previewed value when the track already has keys; otherwise
+        // seed the key from the widget's authored value in the .ui layout.
+        kVec3 val = doc.evaluate(objUuid, prop, currentTime, widgetId);
+        if (doc.tracks[selectedTrackIdx].keyframes.empty())
+        {
+            if (std::shared_ptr<GuiLayout> layout = findUiTrackLayout(doc.tracks[selectedTrackIdx]))
+            {
+                if (const GuiWidget* w = layout->findWidget(widgetId))
+                {
+                    switch (prop)
+                    {
+                        case AnimTrackProperty::UiX:        val = kVec3(w->x, 0.0f, 0.0f); break;
+                        case AnimTrackProperty::UiY:        val = kVec3(w->y, 0.0f, 0.0f); break;
+                        case AnimTrackProperty::UiScale:    val = kVec3(w->scale, 0.0f, 0.0f); break;
+                        case AnimTrackProperty::UiRotation: val = kVec3(w->rotation, 0.0f, 0.0f); break;
+                        case AnimTrackProperty::UiOpacity:  val = kVec3(w->opacity, 0.0f, 0.0f); break;
+                        case AnimTrackProperty::UiFrame:    val = kVec3((float)w->flipbookStartFrame, 0.0f, 0.0f); break;
+                        default: break;
+                    }
+                }
+            }
+        }
+
+        doc.addKeyframe(objUuid, objName, prop, currentTime, val, widgetId, widgetName);
+        doc.dirty = true;
+        lastPreviewTime = -1.0f;
+
+        if (AnimTrack* track = doc.findTrack(objUuid, prop, widgetId))
+        {
+            selectedKeyframeIdx = -1;
+            for (int i = 0; i < (int)track->keyframes.size(); ++i)
+            {
+                if (std::abs(track->keyframes[i].time - currentTime) < 0.001f)
+                {
+                    selectedKeyframeIdx = i;
+                    break;
+                }
+            }
+        }
+
+        char uiMsg[256];
+        snprintf(uiMsg, sizeof(uiMsg), "Set Key: %s.%s %s @ %.2fs",
+                 objName.c_str(), widgetName.c_str(), trackPropName(prop), currentTime);
+        setStatusMessage(uiMsg);
         return;
     }
 
@@ -1769,7 +2331,7 @@ void PanelAnimation::drawGraphEditorTab()
         const auto& t = doc.tracks[i];
         if (t.property == AnimTrackProperty::Event) continue;
 
-        std::string label = t.objectName + " " + trackPropShortName(t.property);
+        std::string label = trackDisplayLabel(t);
         bool isSelected = (i == graphSelectedTrack);
         if (ImGui::Selectable(label.c_str(), &isSelected))
             graphSelectedTrack = i;
@@ -1981,8 +2543,8 @@ void PanelAnimation::drawGraphCurve(ImDrawList* dl, const AnimTrack& track,
         float t0 = (float)i / segments * doc.duration;
         float t1 = (float)(i + 1) / segments * doc.duration;
 
-        kVec3 v0 = doc.evaluate(track.objectUuid, track.property, t0);
-        kVec3 v1 = doc.evaluate(track.objectUuid, track.property, t1);
+        kVec3 v0 = doc.evaluate(track.objectUuid, track.property, t0, track.widgetId);
+        kVec3 v1 = doc.evaluate(track.objectUuid, track.property, t1, track.widgetId);
 
         float val0 = (channel == 0) ? v0.x : (channel == 1) ? v0.y : v0.z;
         float val1 = (channel == 0) ? v1.x : (channel == 1) ? v1.y : v1.z;

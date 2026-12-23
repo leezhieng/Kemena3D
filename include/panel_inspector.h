@@ -59,6 +59,8 @@ private:
 	ImTextureRef iconObjTerrain = nullptr; ///< Icon for terrain objects.
 	ImTextureRef iconObjPrefab = nullptr;  ///< Icon for prefab-instance roots.
 	ImTextureRef iconObjPrefabEdited = nullptr; ///< Icon for dirty prefab-instance roots (cube-orange).
+	ImTextureRef iconObjParticle = nullptr; ///< Icon for particle system objects.
+	ImTextureRef iconObjUi = nullptr;      ///< Icon for Ingame UI layout objects.
 
 	// File type icons
 	ImTextureRef iconFileModel = nullptr;	 ///< Icon for model/mesh asset files.

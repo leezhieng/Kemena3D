@@ -148,6 +148,11 @@ endif()
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE
         /W3
+        # The editor's manager.cpp translation unit is enormous (thousands of
+        # lines with heavy template/inline usage from the SDK headers) and
+        # overflows the COFF object section limit with C1128. /bigobj raises
+        # the limit to 2^32 sections.
+        /bigobj
         # Serialize writes to the shared program database. MSBuild compiles
         # several translation units in parallel while /Zi directs them all at
         # one .pdb; without /FS the concurrent writers fail with C1041
