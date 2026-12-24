@@ -1174,7 +1174,7 @@ void PanelProject::drawThumbnailNode(const Node& currentDir)
 				ImGui::Separator();
 				if (ImGui::MenuItem("Animator"))
 					{ manager->createNewAnimator();   needRefreshList = true; }
-				if (ImGui::MenuItem("Cinematic Clip"))
+				if (ImGui::MenuItem("Cinematic"))
 					{ manager->createNewAnimation();  needRefreshList = true; }
 				if (ImGui::MenuItem("UI"))
 					{ manager->createNewGui();        needRefreshList = true; }

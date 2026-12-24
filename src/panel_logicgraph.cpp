@@ -207,7 +207,15 @@ namespace
             if (!ec && !relStr.empty() && relStr.rfind("..", 0) != 0)
                 return relStr;
         }
-        return p.generic_string();
+        // Asset-registry paths are relative to the project's Assets/ folder
+        // ("cinematic/Foo.cinematic"), while playCinematic() resolves its
+        // argument from the project root: store the project-relative form
+        // ("Assets/cinematic/Foo.cinematic") so both the editor and a built
+        // game find the file.
+        std::string relStr = p.generic_string();
+        if (relStr.rfind("Assets/", 0) != 0)
+            relStr = (fs::path("Assets") / relStr).generic_string();
+        return relStr;
     }
 
     /** @brief Lower-cases an ASCII string for case-insensitive list filtering. */
@@ -274,9 +282,8 @@ void PanelLogicGraph::newGraph()
     // Seed with an On Update event so the canvas is not empty.
     graph.nodes.push_back(graph.makeNode(kScriptNodeType::EventUpdate, 120.0f, 120.0f));
 
-    // A brand-new document starts with a clean undo history.
-    if (manager)
-        manager->undoRedo.clear();
+    // The undo history is shared with every panel; a new document only resets
+    // this panel's local baseline. Stale graph steps are guarded by graph UUID.
     resetUndoBaseline();
 }
 
@@ -309,10 +316,8 @@ bool PanelLogicGraph::loadGraph(const std::string &path)
     selectedNode = 0;
     logStatus(LogLevel::Info, "Loaded " + fs::path(path).filename().string());
 
-    // Opening a document discards prior history so undo can never restore a
-    // different graph's JSON into this one.
-    if (manager)
-        manager->undoRedo.clear();
+    // Keep the shared undo history intact; steps recorded for a different graph
+    // are skipped by the graph-UUID guard in syncUndoSnapshot().
     resetUndoBaseline();
     return true;
 }
@@ -351,19 +356,22 @@ void PanelLogicGraph::syncUndoSnapshot()
 
     const std::string beforeJson = undoBaselineJson;
     const std::string afterJson  = current;
+    const std::string graphUuid  = graph.uuid;
 
     if (manager)
     {
         manager->undoRedo.push(std::make_unique<PropertyCommand>(
-            [this, beforeJson]()
+            [this, beforeJson, graphUuid]()
             {
+                if (graph.uuid != graphUuid) return; // step belongs to another document
                 graph.fromJson(kJson::parse(beforeJson));
                 undoBaselineJson = beforeJson;
                 graph.dirty = true;
                 regenerateScript();
             },
-            [this, afterJson]()
+            [this, afterJson, graphUuid]()
             {
+                if (graph.uuid != graphUuid) return;
                 graph.fromJson(kJson::parse(afterJson));
                 undoBaselineJson = afterJson;
                 graph.dirty = true;

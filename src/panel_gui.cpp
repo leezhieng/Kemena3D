@@ -529,8 +529,12 @@ static std::vector<int> sortedByDrawOrder(const GuiLayout& layout, const std::ve
 // the expected parent -> child hierarchy.
 // ===========================================================================
 
+/** @brief Virtual camera distance (screen pixels) behind the tilt perspective divide. */
+static constexpr float kGuiTiltCameraDistance = 1000.0f;
+
 GuiAffine GuiAffine::fromTransform(ImVec2 pivot, float scale, float rotationDeg,
-                                   float shearXDeg, float shearYDeg)
+                                   float shearXDeg, float shearYDeg,
+                                   float tiltXDeg, float tiltYDeg, float tiltZDeg)
 {
     const float rad = rotationDeg * (IM_PI / 180.0f);
     const float c = cosf(rad);
@@ -554,14 +558,66 @@ GuiAffine GuiAffine::fromTransform(ImVec2 pivot, float scale, float rotationDeg,
     const float d = s * scale;
     const float e = c * scale;
 
-    GuiAffine a2;
-    a2.m[0] = a + b * ky;
-    a2.m[1] = a * kx + b;
-    a2.m[3] = d + e * ky;
-    a2.m[4] = d * kx + e;
-    a2.m[2] = pivot.x - (a2.m[0] * pivot.x + a2.m[1] * pivot.y);
-    a2.m[5] = pivot.y - (a2.m[3] * pivot.x + a2.m[4] * pivot.y);
-    return a2;
+    const float a00 = a + b * ky;
+    const float a01 = a * kx + b;
+    const float a10 = d + e * ky;
+    const float a11 = d * kx + e;
+
+    GuiAffine r;
+
+    // No tilt: plain 2D affine about the pivot (bottom row stays 0, 0, 1).
+    if (tiltXDeg == 0.0f && tiltYDeg == 0.0f && tiltZDeg == 0.0f)
+    {
+        r.m[0] = a00;
+        r.m[1] = a01;
+        r.m[2] = pivot.x - (a00 * pivot.x + a01 * pivot.y);
+        r.m[3] = a10;
+        r.m[4] = a11;
+        r.m[5] = pivot.y - (a10 * pivot.x + a11 * pivot.y);
+        return r;
+    }
+
+    const float rx = tiltXDeg * (IM_PI / 180.0f);
+    const float ry = tiltYDeg * (IM_PI / 180.0f);
+    const float rz = tiltZDeg * (IM_PI / 180.0f);
+    const float cx = cosf(rx), sx = sinf(rx);
+    const float cy = cosf(ry), sy = sinf(ry);
+    const float cz = cosf(rz), sz = sinf(rz);
+
+    // 3D rotation R = Rz * Ry * Rx applied to the widget plane (local z = 0):
+    // only the first two columns matter for points in that plane.
+    const float r00 = cz * cy;
+    const float r01 = cz * sy * sx - sz * cx;
+    const float r10 = sz * cy;
+    const float r11 = sz * sy * sx + cz * cx;
+    const float r20 = -sy;
+    const float r21 = cy * sx;
+
+    // In-plane 2D transform first, then the tilt about the same pivot.
+    const float m00 = r00 * a00 + r01 * a10;
+    const float m01 = r00 * a01 + r01 * a11;
+    const float m10 = r10 * a00 + r11 * a10;
+    const float m11 = r10 * a01 + r11 * a11;
+    const float m20 = r20 * a00 + r21 * a10;
+    const float m21 = r20 * a01 + r21 * a11;
+
+    // Perspective divide: the virtual camera sits camDist in front of the
+    // widget plane, so w = 1 - z / camDist (points tipped toward the viewer
+    // grow, points tipped away shrink).
+    const float invD = 1.0f / kGuiTiltCameraDistance;
+    const float px = pivot.x;
+    const float py = pivot.y;
+
+    r.m[0] = m00 - px * m20 * invD;
+    r.m[1] = m01 - px * m21 * invD;
+    r.m[2] = px - (r.m[0] * px + r.m[1] * py);
+    r.m[3] = m10 - py * m20 * invD;
+    r.m[4] = m11 - py * m21 * invD;
+    r.m[5] = py - (r.m[3] * px + r.m[4] * py);
+    r.m[6] = -m20 * invD;
+    r.m[7] = -m21 * invD;
+    r.m[8] = 1.0f + (m20 * px + m21 * py) * invD;
+    return r;
 }
 
 GuiAffine GuiAffine::fromRotScale(ImVec2 pivot, float scale, float rotationDeg)
@@ -572,50 +628,69 @@ GuiAffine GuiAffine::fromRotScale(ImVec2 pivot, float scale, float rotationDeg)
 GuiAffine GuiAffine::compose(const GuiAffine& rhs) const
 {
     GuiAffine r;
-    r.m[0] = m[0] * rhs.m[0] + m[1] * rhs.m[3];
-    r.m[1] = m[0] * rhs.m[1] + m[1] * rhs.m[4];
-    r.m[2] = m[0] * rhs.m[2] + m[1] * rhs.m[5] + m[2];
-    r.m[3] = m[3] * rhs.m[0] + m[4] * rhs.m[3];
-    r.m[4] = m[3] * rhs.m[1] + m[4] * rhs.m[4];
-    r.m[5] = m[3] * rhs.m[2] + m[4] * rhs.m[5] + m[5];
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int col = 0; col < 3; ++col)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                sum += m[row * 3 + k] * rhs.m[k * 3 + col];
+            r.m[row * 3 + col] = sum;
+        }
+    }
     return r;
 }
 
 ImVec2 GuiAffine::transform(ImVec2 p) const
 {
-    return ImVec2(m[0] * p.x + m[1] * p.y + m[2],
-                  m[3] * p.x + m[4] * p.y + m[5]);
+    float w = m[6] * p.x + m[7] * p.y + m[8];
+    if (w > -1e-4f && w < 1e-4f)
+        w = (w < 0.0f) ? -1e-4f : 1e-4f;
+    return ImVec2((m[0] * p.x + m[1] * p.y + m[2]) / w,
+                  (m[3] * p.x + m[4] * p.y + m[5]) / w);
 }
 
 GuiAffine GuiAffine::inverse() const
 {
-    const float det = m[0] * m[4] - m[1] * m[3];
-    if (det > -1e-9f && det < 1e-9f)
+    const float a = m[0], b = m[1], c = m[2];
+    const float d = m[3], e = m[4], f = m[5];
+    const float g = m[6], h = m[7], i = m[8];
+
+    const float cof0 = e * i - f * h;
+    const float cof1 = -(d * i - f * g);
+    const float cof2 = d * h - e * g;
+    const float det  = a * cof0 + b * cof1 + c * cof2;
+    if (det > -1e-12f && det < 1e-12f)
         return GuiAffine{};
 
-    GuiAffine r;
     const float inv = 1.0f / det;
-    r.m[0] =  m[4] * inv;
-    r.m[1] = -m[1] * inv;
-    r.m[3] = -m[3] * inv;
-    r.m[4] =  m[0] * inv;
-    r.m[2] = -(r.m[0] * m[2] + r.m[1] * m[5]);
-    r.m[5] = -(r.m[3] * m[2] + r.m[4] * m[5]);
+    GuiAffine r;
+    r.m[0] =  cof0 * inv;
+    r.m[1] = -(b * i - c * h) * inv;
+    r.m[2] =  (b * f - c * e) * inv;
+    r.m[3] =  cof1 * inv;
+    r.m[4] =  (a * i - c * g) * inv;
+    r.m[5] = -(a * f - c * d) * inv;
+    r.m[6] =  cof2 * inv;
+    r.m[7] = -(a * h - b * g) * inv;
+    r.m[8] =  (a * e - b * d) * inv;
     return r;
 }
 
-/** @brief True when a widget has a non-identity local rotation/scale/shear. */
+/** @brief True when a widget has a non-identity local rotation/scale/shear/tilt. */
 static bool hasGuiTransform(const GuiWidget& w)
 {
     return w.rotation != 0.0f || w.scale != 1.0f ||
-           w.shearX != 0.0f || w.shearY != 0.0f;
+           w.shearX != 0.0f || w.shearY != 0.0f ||
+           w.tiltX != 0.0f || w.tiltY != 0.0f || w.tiltZ != 0.0f;
 }
 
 /** @brief True when an accumulated transform is not the identity. */
 static bool isIdentityXf(const GuiAffine& xf)
 {
-    return xf.m[0] == 1.0f && xf.m[1] == 0.0f &&
-           xf.m[3] == 0.0f && xf.m[4] == 1.0f;
+    return xf.m[0] == 1.0f && xf.m[1] == 0.0f && xf.m[2] == 0.0f &&
+           xf.m[3] == 0.0f && xf.m[4] == 1.0f && xf.m[5] == 0.0f &&
+           xf.m[6] == 0.0f && xf.m[7] == 0.0f && xf.m[8] == 1.0f;
 }
 
 /** @brief Rotate/scale every vertex in [vtxBegin, vtxEnd) about @p pivot. */
@@ -964,6 +1039,9 @@ nlohmann::json GuiLayout::toJson() const
         jw["scale"] = w.scale;
         jw["shearX"] = w.shearX;
         jw["shearY"] = w.shearY;
+        jw["tiltX"] = w.tiltX;
+        jw["tiltY"] = w.tiltY;
+        jw["tiltZ"] = w.tiltZ;
         jw["opacity"] = w.opacity;
         jw["order"] = w.order;
         jw["visible"] = w.visible;
@@ -1135,6 +1213,9 @@ void GuiLayout::fromJson(const nlohmann::json& j)
             w.scale = jw.value("scale", 1.0f);
             w.shearX = ImClamp(jw.value("shearX", 0.0f), -89.0f, 89.0f);
             w.shearY = ImClamp(jw.value("shearY", 0.0f), -89.0f, 89.0f);
+            w.tiltX = ImClamp(jw.value("tiltX", 0.0f), -89.0f, 89.0f);
+            w.tiltY = ImClamp(jw.value("tiltY", 0.0f), -89.0f, 89.0f);
+            w.tiltZ = ImClamp(jw.value("tiltZ", 0.0f), -360.0f, 360.0f);
             w.opacity = ImClamp(jw.value("opacity", 1.0f), 0.0f, 1.0f);
             w.order = jw.value("order", 0);
             w.visible = jw.value("visible", true);
@@ -2239,7 +2320,8 @@ void PanelGui::drawWidget(ImDrawList* dl, const GuiWidget& w,
     const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
     const bool transformed = hasGuiTransform(w) || !isIdentityXf(accWorld);
     const GuiAffine ownXf = accWorld.compose(
-        GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY));
+        GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY,
+                                 w.tiltX, w.tiltY, w.tiltZ));
     const float alpha = ImClamp(accOpacity * ImClamp(w.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
 
     // Editor canvas has no cinematic override map: the flipbook runs purely on
@@ -2618,11 +2700,12 @@ int PanelGui::hitTestWidgets(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 par
     const ImVec2 p0 = refToScreen(refPos);
     const ImVec2 p1 = refToScreen(ImVec2(refPos.x + w.width, refPos.y + w.height));
 
-    // Mirror the draw path: this widget's own rotation/scale/shear is applied about
-    // the rect centre, on top of the transform inherited from its ancestors.
+    // Mirror the draw path: this widget's own rotation/scale/shear/tilt is applied
+    // about the rect centre, on top of the transform inherited from its ancestors.
     const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
     const GuiAffine ownXf = accWorld.compose(
-        GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY));
+        GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY,
+                                 w.tiltX, w.tiltY, w.tiltZ));
 
     // Higher-order children render in front, so test them first.
     const std::vector<int> kids = sortedByDrawOrder(layout, w.children);
@@ -2729,7 +2812,8 @@ void PanelGui::drawPreview()
         const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
         const bool transformed = hasGuiTransform(w) || !isIdentityXf(accWorld);
         const GuiAffine ownXf = accWorld.compose(
-            GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY));
+            GuiAffine::fromTransform(pivot, w.scale, w.rotation, w.shearX, w.shearY,
+                                     w.tiltX, w.tiltY, w.tiltZ));
         const float effOpacity =
             ImClamp(accOpacity * ImClamp(w.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
 
@@ -4415,6 +4499,21 @@ void PanelGui::drawSelectedInspector()
             layout.dirty = true;
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Vertical shear/skew in degrees. Children follow the widget.");
+        if (ImGui::DragFloat("Tilt X", &w->tiltX, 0.5f, -89.0f, 89.0f, "%.1f deg"))
+            layout.dirty = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Tilts the widget around its horizontal (X) axis in 3D with perspective.\n"
+                              "Children follow the widget.");
+        if (ImGui::DragFloat("Tilt Y", &w->tiltY, 0.5f, -89.0f, 89.0f, "%.1f deg"))
+            layout.dirty = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Tilts the widget around its vertical (Y) axis in 3D with perspective.\n"
+                              "Children follow the widget.");
+        if (ImGui::DragFloat("Tilt Z", &w->tiltZ, 0.5f, -360.0f, 360.0f, "%.1f deg"))
+            layout.dirty = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Spins the widget around its view (Z) axis in degrees.\n"
+                              "Children follow the widget.");
         if (ImGui::DragFloat("Opacity", &w->opacity, 0.01f, 0.0f, 1.0f, "%.2f"))
             layout.dirty = true;
         if (ImGui::IsItemHovered())
@@ -5240,10 +5339,12 @@ static void renderGuiWidgetRuntime(ImDrawList* dl, const GuiWidget& w,
 
     const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
     const bool localTransformed = eff.rotation != 0.0f || eff.scale != 1.0f ||
-                                  w.shearX != 0.0f || w.shearY != 0.0f;
+                                  w.shearX != 0.0f || w.shearY != 0.0f ||
+                                  w.tiltX != 0.0f || w.tiltY != 0.0f || w.tiltZ != 0.0f;
     const bool transformed = localTransformed || !isIdentityXf(accWorld);
     const GuiAffine ownXf = accWorld.compose(
-        GuiAffine::fromTransform(pivot, eff.scale, eff.rotation, w.shearX, w.shearY));
+        GuiAffine::fromTransform(pivot, eff.scale, eff.rotation, w.shearX, w.shearY,
+                                 w.tiltX, w.tiltY, w.tiltZ));
     const float alpha = ImClamp(accOpacity * ImClamp(eff.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
 
     // Radii/borders/fonts follow the same uniform factor as the sizes.
@@ -5676,10 +5777,12 @@ void renderGuiLayout(ImDrawList* dl, const GuiLayout& layout, ImVec2 rectMin, Im
         const ImVec2 p1(p0.x + size.x, p0.y + size.y);
         const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
         const bool localTransformed = eff.rotation != 0.0f || eff.scale != 1.0f ||
-                                      w.shearX != 0.0f || w.shearY != 0.0f;
+                                      w.shearX != 0.0f || w.shearY != 0.0f ||
+                                      w.tiltX != 0.0f || w.tiltY != 0.0f || w.tiltZ != 0.0f;
         const bool transformed = localTransformed || !isIdentityXf(accWorld);
         const GuiAffine ownXf = accWorld.compose(
-            GuiAffine::fromTransform(pivot, eff.scale, eff.rotation, w.shearX, w.shearY));
+            GuiAffine::fromTransform(pivot, eff.scale, eff.rotation, w.shearX, w.shearY,
+                                     w.tiltX, w.tiltY, w.tiltZ));
         const float effOpacity =
             ImClamp(accOpacity * ImClamp(eff.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
 

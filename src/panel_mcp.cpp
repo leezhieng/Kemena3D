@@ -896,8 +896,17 @@ static const char *cinematicPropertyName(AnimTrackProperty p)
         case AnimTrackProperty::UiRotation: return "UiRotation";
         case AnimTrackProperty::UiOpacity:  return "UiOpacity";
         case AnimTrackProperty::UiFrame:    return "UiFrame";
+        case AnimTrackProperty::ObjectProperty: return "Property";
     }
     return "Position";
+}
+
+/** @brief Serialized property name of a track (custom path for ObjectProperty). */
+static std::string cinematicTrackPropertyName(const AnimTrack &t)
+{
+    if (t.property == AnimTrackProperty::ObjectProperty && !t.propertyPath.empty())
+        return t.propertyPath;
+    return cinematicPropertyName(t.property);
 }
 
 static bool cinematicPropertyFromName(const std::string &name, AnimTrackProperty &out)
@@ -1013,7 +1022,7 @@ static nlohmann::json cinematicDocJson(const AnimationDoc &doc)
         nlohmann::json tj;
         tj["objectUuid"] = t.objectUuid;
         tj["objectName"] = t.objectName;
-        tj["property"] = cinematicPropertyName(t.property);
+        tj["property"] = cinematicTrackPropertyName(t);
         if (animTrackPropertyIsUi(t.property))
         {
             tj["widgetId"] = t.widgetId;
@@ -3609,10 +3618,21 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
         AnimTrackProperty prop;
-        if (!cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        std::string propPath;
         {
-            error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity or uiframe.";
-            return false;
+            const std::string rawProp = command.arguments.value("property", std::string());
+            if (cinematicPropertyFromName(rawProp, prop))
+                propPath.clear();
+            else if (!rawProp.empty())
+            {
+                prop = AnimTrackProperty::ObjectProperty;
+                propPath = rawProp;
+            }
+            else
+            {
+                error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity, uiframe or an object/component variable path.";
+                return false;
+            }
         }
         const int widgetId = command.arguments.value("widgetId", -1);
         if (animTrackPropertyIsUi(prop) && widgetId < 0)
@@ -3663,11 +3683,11 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
 
         AnimationDoc &doc = panel->getDocumentMutable();
-        doc.addKeyframe(uuid, name, prop, time, value, widgetId, widgetName);
+        doc.addKeyframe(uuid, name, prop, time, value, widgetId, widgetName, propPath);
         if (command.arguments.contains("easing"))
         {
             const AnimEasing easing = cinematicEasingFromName(command.arguments.value("easing", std::string()));
-            if (AnimTrack *track = doc.findTrack(uuid, prop, widgetId))
+            if (AnimTrack *track = doc.findTrack(uuid, prop, widgetId, propPath))
             {
                 for (auto &kf : track->keyframes)
                 {
@@ -3683,7 +3703,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         result = {
             {"objectUuid", uuid},
             {"objectName", name},
-            {"property", cinematicPropertyName(prop)},
+            {"property", propPath.empty() ? std::string(cinematicPropertyName(prop)) : propPath},
             {"time", time},
             {"value", nlohmann::json::array({value.x, value.y, value.z})}
         };
@@ -3720,11 +3740,23 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
         AnimTrackProperty prop;
-        if (!command.arguments.contains("property") ||
-            !cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        std::string propPath;
         {
-            error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity or uiframe.";
-            return false;
+            const std::string rawProp = command.arguments.contains("property")
+                                      ? command.arguments.value("property", std::string())
+                                      : std::string();
+            if (cinematicPropertyFromName(rawProp, prop))
+                propPath.clear();
+            else if (!rawProp.empty())
+            {
+                prop = AnimTrackProperty::ObjectProperty;
+                propPath = rawProp;
+            }
+            else
+            {
+                error = "'property' must be position, rotation, scale, lookat, uix, uiy, uiscale, uirotation, uiopacity, uiframe or an object/component variable path.";
+                return false;
+            }
         }
         const int widgetId = command.arguments.value("widgetId", -1);
         if (animTrackPropertyIsUi(prop) && widgetId < 0)
@@ -3739,7 +3771,7 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         const float time = command.arguments.value("time", 0.0f);
         AnimationDoc &doc = panel->getDocumentMutable();
-        AnimTrack *track = doc.findTrack(uuid, prop, widgetId);
+        AnimTrack *track = doc.findTrack(uuid, prop, widgetId, propPath);
         if (track == nullptr)
         {
             error = "Track not found.";
@@ -3761,7 +3793,9 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
         panel->markDirty();
-        result = {{"removed", true}, {"objectUuid", uuid}, {"property", cinematicPropertyName(prop)}, {"time", time}};
+        result = {{"removed", true}, {"objectUuid", uuid},
+                  {"property", propPath.empty() ? std::string(cinematicPropertyName(prop)) : propPath},
+                  {"time", time}};
         return true;
     }
 
@@ -3780,12 +3814,26 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         }
         const std::string uuid = command.arguments.value("objectUuid", std::string());
         AnimTrackProperty prop;
-        if (uuid.empty() ||
-            !command.arguments.contains("property") ||
-            !cinematicPropertyFromName(command.arguments.value("property", std::string()), prop))
+        std::string propPath;
+        if (uuid.empty() || !command.arguments.contains("property"))
         {
             error = "Provide 'objectUuid' and a valid 'property'.";
             return false;
+        }
+        {
+            const std::string rawProp = command.arguments.value("property", std::string());
+            if (cinematicPropertyFromName(rawProp, prop))
+                propPath.clear();
+            else if (!rawProp.empty())
+            {
+                prop = AnimTrackProperty::ObjectProperty;
+                propPath = rawProp;
+            }
+            else
+            {
+                error = "Provide 'objectUuid' and a valid 'property'.";
+                return false;
+            }
         }
         const int widgetId = command.arguments.value("widgetId", -1);
         if (animTrackPropertyIsUi(prop) && widgetId < 0)
@@ -3797,7 +3845,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
         bool removed = false;
         for (auto it = doc.tracks.begin(); it != doc.tracks.end(); ++it)
         {
-            if (it->objectUuid == uuid && it->property == prop && it->widgetId == widgetId)
+            if (it->objectUuid == uuid && it->property == prop && it->widgetId == widgetId &&
+                (prop != AnimTrackProperty::ObjectProperty || it->propertyPath == propPath))
             {
                 doc.tracks.erase(it);
                 removed = true;
@@ -3810,7 +3859,8 @@ bool PanelMcp::executeCommand(const McpCommand &command, nlohmann::json &result,
             return false;
         }
         panel->markDirty();
-        result = {{"removed", true}, {"objectUuid", uuid}, {"property", cinematicPropertyName(prop)}};
+        result = {{"removed", true}, {"objectUuid", uuid},
+                  {"property", propPath.empty() ? std::string(cinematicPropertyName(prop)) : propPath}};
         return true;
     }
 

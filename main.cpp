@@ -43,13 +43,28 @@ kString projectVersion = "0.0.1";
 // the viewport). These handlers must be skipped while ImGui owns the pointer.
 static bool imguiOwnsPointer(Manager *mgr)
 {
-    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
-        return true;
-    if (mgr != nullptr && mgr->panelTerrain != nullptr &&
-        (mgr->panelTerrain->isTexturePickerOpen() ||
-         mgr->panelTerrain->isFoliagePickerOpen()))
-        return true;
-    return ImGui::GetIO().WantTextInput;
+	if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+		return true;
+	if (mgr != nullptr && mgr->panelTerrain != nullptr &&
+	    (mgr->panelTerrain->isTexturePickerOpen() ||
+	     mgr->panelTerrain->isFoliagePickerOpen()))
+		return true;
+	if (ImGui::GetIO().WantTextInput)
+		return true;
+
+	// These handlers run before ImGui::NewFrame(), so consult the window ImGui
+	// hovered on the previous frame. A floating editor panel (the Ingame UI
+	// editor, an asset preview, ...) can sit on top of the World viewport; while
+	// the pointer is over any window other than the World panel the viewport
+	// must not react, otherwise clicking that panel also performs a 3D pick and
+	// changes the Hierarchy / Inspector selection.
+	if (ImGuiContext *ctx = ImGui::GetCurrentContext())
+	{
+		if (ctx->HoveredWindow != nullptr && ctx->HoveredWindow->Name != nullptr &&
+		    strncmp(ctx->HoveredWindow->Name, "World", 5) != 0)
+			return true;
+	}
+	return false;
 }
 
 int main()
@@ -1147,6 +1162,26 @@ int main()
 			// Advance .animator controllers (no-op when stopped; frozen
 			// when paused because gameDt is 0).
 			manager->stepAnimators(gameDt);
+
+			// Isolated cinematic editing ("Edit Cinematic"): the particle system is
+			// only started by Play, so start and step it here while a cinematic is
+			// being previewed. Without this an animated particle track (IsActive /
+			// Object.Active / emission values) never spawns in the editor preview.
+			if (panelAnimation && panelAnimation->isCinematicEditing() && world)
+			{
+				if (!world->getParticlesRunning())
+				{
+					if (kParticleManager *pm = world->getParticleManager())
+					{
+						pm->setAssetBasePath(manager->projectPath.string());
+						pm->setPaused(false);
+					}
+					world->startParticles();
+				}
+				const float particleDt = deltaTime > 0.05f ? 0.05f : deltaTime;
+				if (particleDt > 0.0f)
+					world->updateParticles(particleDt);
+			}
 
 			// While stopped, watch script source files and recompile on save.
 			if (panelGame->getPlayState() == GamePlayState::Stopped)

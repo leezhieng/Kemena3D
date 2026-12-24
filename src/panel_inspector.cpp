@@ -642,6 +642,8 @@ ImTextureRef PanelInspector::getFileTypeIcon(const kString &fileType) const
         return iconFileVideo;
     if (fileType == "script")
         return iconFileScript;
+    if (fileType == "cinematic" || fileType == "animation")
+        return iconFileOther;
     if (fileType == "text")
         return iconFileText;
     if (fileType == "world")
@@ -4031,7 +4033,13 @@ namespace
             if (!ec && !relStr.empty() && relStr.rfind("..", 0) != 0)
                 return relStr;
         }
-        return p.generic_string();
+        // Asset-registry paths are relative to the project's Assets/ folder, but
+        // the value is passed straight to playCinematic(), which resolves from
+        // the project root — store the project-relative form.
+        std::string relStr = p.generic_string();
+        if (relStr.rfind("Assets/", 0) != 0)
+            relStr = (fs::path("Assets") / relStr).generic_string();
+        return relStr;
     }
 
     // True when the given object matches a script-global handle-type variable:
@@ -8003,18 +8011,25 @@ void PanelInspector::draw(bool &opened)
     focused = gui->isWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
     // Ingame UI editing takes priority while the UI editor is the last focused
-    // panel, or it currently owns focus, and a widget is selected.
+    // panel, or it currently owns focus, and a widget is selected. While the
+    // Inspector itself owns focus (the user is editing a widget value) the widget
+    // form stays pinned: clicking inside the Inspector must not flip the content
+    // over to a scene object because another panel's selection changed in the
+    // background.
+    const bool keepGuiWidgetContext = focused && lastShowedGuiWidget;
     if (manager->panelGui != nullptr && manager->panelGui->visible &&
         (manager->lastFocusedPanel == Manager::FocusedPanel::Gui ||
-         manager->panelGui->focused) &&
+         manager->panelGui->focused || keepGuiWidgetContext) &&
         manager->panelGui->hasSelectedWidget())
     {
+        lastShowedGuiWidget = true;
         manager->panelGui->drawSelectedInspector();
         gui->windowEnd();
         if (!manager->projectOpened)
             gui->endDisabled();
         return;
     }
+    lastShowedGuiWidget = false;
 
     // Animator editing takes priority while the animator editor is the last
     // focused panel, it currently owns focus, or its animation picker popup is
@@ -8028,6 +8043,23 @@ void PanelInspector::draw(bool &opened)
          manager->panelAnimator->hasSelectedTransition()))
     {
         manager->panelAnimator->drawSelectedInspector();
+        gui->windowEnd();
+        if (!manager->projectOpened)
+            gui->endDisabled();
+        return;
+    }
+
+    // Cinematic editing takes priority while the Cinematic editor is the last
+    // focused panel (or currently owns focus) and a track/keyframe is selected.
+    // The Inspector then shows the variable/property of that key so its value
+    // can be typed and keyed — UI widget tracks have no gizmo, so this is the
+    // only place their animated value can be changed.
+    if (manager->panelAnimation != nullptr &&
+        (manager->lastFocusedPanel == Manager::FocusedPanel::Animation ||
+         manager->panelAnimation->focused) &&
+        manager->panelAnimation->hasSelectedKey())
+    {
+        manager->panelAnimation->drawSelectedInspector();
         gui->windowEnd();
         if (!manager->projectOpened)
             gui->endDisabled();
@@ -8077,7 +8109,8 @@ void PanelInspector::draw(bool &opened)
                 drawModelViewer(asset);
             else if (!asset.isFolder && asset.fileType == "material")
                 drawMaterialViewer(asset);
-            else if (!asset.isFolder && asset.fileType == "animation")
+            else if (!asset.isFolder &&
+                     (asset.fileType == "animation" || asset.fileType == "cinematic"))
                 drawAnimationPreview(asset);
             else if (!asset.isFolder && asset.fileType == "prefab")
                 drawPrefabPreview(asset);

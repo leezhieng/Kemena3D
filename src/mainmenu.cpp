@@ -972,7 +972,7 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 				ImGui::Separator();
 				if (ImGui::MenuItem("Animator"))
 					manager->createNewAnimator();
-				if (ImGui::MenuItem("Animation Clip"))
+				if (ImGui::MenuItem("Cinematic"))
 					manager->createNewAnimation();
 				if (ImGui::MenuItem("Particle"))
 					manager->createNewParticle();

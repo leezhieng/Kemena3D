@@ -9,6 +9,7 @@
 #include <random>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -75,8 +76,17 @@ static const char* trackPropName(AnimTrackProperty p)
         case AnimTrackProperty::UiRotation: return "UiRotation";
         case AnimTrackProperty::UiOpacity:  return "UiOpacity";
         case AnimTrackProperty::UiFrame:    return "UiFrame";
+        case AnimTrackProperty::ObjectProperty: return "Property";
     }
     return "?";
+}
+
+/** @brief Serialized property key for a track (custom path for ObjectProperty). */
+static std::string trackPropKey(const AnimTrack& t)
+{
+    if (t.property == AnimTrackProperty::ObjectProperty && !t.propertyPath.empty())
+        return t.propertyPath;
+    return trackPropName(t.property);
 }
 
 static const char* trackPropShortName(AnimTrackProperty p)
@@ -94,6 +104,7 @@ static const char* trackPropShortName(AnimTrackProperty p)
         case AnimTrackProperty::UiRotation: return "UI Rot";
         case AnimTrackProperty::UiOpacity:  return "UI Op";
         case AnimTrackProperty::UiFrame:    return "UI Frm";
+        case AnimTrackProperty::ObjectProperty: return "Prop";
     }
     return "?";
 }
@@ -113,6 +124,7 @@ static ImU32 trackColor(AnimTrackProperty p)
         case AnimTrackProperty::UiRotation: return IM_COL32(220, 160, 255, 220);
         case AnimTrackProperty::UiOpacity:  return IM_COL32(255, 140, 190, 220);
         case AnimTrackProperty::UiFrame:    return IM_COL32(170, 255, 190, 220);
+        case AnimTrackProperty::ObjectProperty: return IM_COL32(200, 160, 255, 220);
     }
     return IM_COL32(200, 200, 200, 220);
 }
@@ -154,7 +166,10 @@ static std::string trackDisplayLabel(const AnimTrack& t)
     if (animTrackPropertyIsUi(t.property) && !t.widgetName.empty())
         label += "." + t.widgetName;
     label += " ";
-    label += trackPropShortName(t.property);
+    if (t.property == AnimTrackProperty::ObjectProperty && !t.propertyPath.empty())
+        label += t.propertyPath;
+    else
+        label += trackPropShortName(t.property);
     return label;
 }
 
@@ -197,6 +212,517 @@ static float applyEasing(float t, AnimEasing e)
 }
 
 // ===========================================================================
+// Animatable object / component variable catalog
+// ===========================================================================
+
+/** @brief One selectable variable in the "Add Object Track" property picker. */
+struct AnimPropertyInfo
+{
+    std::string path;     ///< Canonical path, e.g. "Light.Power" or "AudioSource[0].Volume".
+    std::string group;    ///< Section heading ("Transform", "Light", ...).
+    std::string label;    ///< Variable display name.
+    bool        vector3 = false; ///< True for 3-component variables.
+};
+
+/**
+ * @brief Splits a canonical property path into group / component index / field.
+ *
+ * Examples: "Light.Power" -> ("Light", -1, "Power");
+ *           "Particle[1].EmissionRate" -> ("Particle", 1, "EmissionRate").
+ */
+static bool splitAnimPropertyPath(const std::string& path, std::string& group,
+                                  int& index, std::string& field)
+{
+    const size_t dot = path.find('.');
+    if (dot == std::string::npos) return false;
+    const std::string lhs = path.substr(0, dot);
+    field = path.substr(dot + 1);
+    index = -1;
+    const size_t lb = lhs.find('[');
+    if (lb != std::string::npos)
+    {
+        const size_t rb = lhs.find(']', lb);
+        if (rb == std::string::npos) return false;
+        index = std::atoi(lhs.substr(lb + 1, rb - lb - 1).c_str());
+        group = lhs.substr(0, lb);
+        return true;
+    }
+    group = lhs;
+    return true;
+}
+
+static kVec3 animBoolVec(bool b) { return kVec3(b ? 1.0f : 0.0f, 0.0f, 0.0f); }
+
+/** @brief Reads the current live value of an animatable object/component variable. */
+static bool getAnimatablePropertyValue(kObject* obj, const std::string& path, kVec3& out)
+{
+    if (!obj) return false;
+
+    if (path == "Position") { out = obj->getPosition(); return true; }
+    if (path == "Rotation") { out = obj->getRotationEuler(); return true; }
+    if (path == "Scale")    { out = obj->getScale(); return true; }
+    if (path == "LookAt")
+    {
+        if (obj->getType() == NODE_TYPE_CAMERA)
+        {
+            out = static_cast<kCamera*>(obj)->getLookAt();
+            return true;
+        }
+        return false;
+    }
+
+    std::string group, field;
+    int idx = -1;
+    if (!splitAnimPropertyPath(path, group, idx, field)) return false;
+
+    if (group == "Object")
+    {
+        if (field == "Active") { out = animBoolVec(obj->getActive()); return true; }
+        return false;
+    }
+
+    if (group == "Camera" && obj->getType() == NODE_TYPE_CAMERA)
+    {
+        kCamera* cam = static_cast<kCamera*>(obj);
+        if (field == "FOV")         { out = kVec3(cam->getFOV(), 0, 0); return true; }
+        if (field == "NearClip")    { out = kVec3(cam->getNearClip(), 0, 0); return true; }
+        if (field == "FarClip")     { out = kVec3(cam->getFarClip(), 0, 0); return true; }
+        if (field == "AspectRatio") { out = kVec3(cam->getAspectRatio(), 0, 0); return true; }
+        return false;
+    }
+
+    if (group == "Light" && obj->getType() == NODE_TYPE_LIGHT)
+    {
+        kLight* light = static_cast<kLight*>(obj);
+        if (field == "Power")             { out = kVec3(light->getPower(), 0, 0); return true; }
+        if (field == "DiffuseColor")      { out = light->getDiffuseColor(); return true; }
+        if (field == "SpecularColor")     { out = light->getSpecularColor(); return true; }
+        if (field == "Direction")         { out = light->getDirection(); return true; }
+        if (field == "CutOff")            { out = kVec3(light->getCutOff(), 0, 0); return true; }
+        if (field == "OuterCutOff")       { out = kVec3(light->getOuterCutOff(), 0, 0); return true; }
+        if (field == "Distance")          { out = kVec3(light->getDistance(), 0, 0); return true; }
+        if (field == "Constant")          { out = kVec3(light->getConstant(), 0, 0); return true; }
+        if (field == "Linear")            { out = kVec3(light->getLinear(), 0, 0); return true; }
+        if (field == "Quadratic")         { out = kVec3(light->getQuadratic(), 0, 0); return true; }
+        if (field == "CastShadows")       { out = animBoolVec(light->getCastShadows()); return true; }
+        if (field == "ShadowDistance")    { out = kVec3(light->getShadowDistance(), 0, 0); return true; }
+        if (field == "TextureScale")      { out = kVec3(light->getLightTextureScale(), 0, 0); return true; }
+        if (field == "TextureScrollSpeed"){ out = kVec3(light->getLightTextureScrollSpeed(), 0, 0); return true; }
+        if (field == "TextureColored")    { out = animBoolVec(light->getLightTextureColored()); return true; }
+        return false;
+    }
+
+    if (group == "Mesh" && obj->getType() == NODE_TYPE_MESH)
+    {
+        kMesh* mesh = static_cast<kMesh*>(obj);
+        if (field == "CastShadow")    { out = animBoolVec(mesh->getCastShadow()); return true; }
+        if (field == "ReceiveShadow") { out = animBoolVec(mesh->getReceiveShadow()); return true; }
+        if (field == "Visible")       { out = animBoolVec(mesh->getVisible()); return true; }
+        return false;
+    }
+
+    if (group == "Decal" && obj->getType() == NODE_TYPE_DECAL)
+    {
+        kDecal* decal = static_cast<kDecal*>(obj);
+        if (field == "SurfaceOffset")  { out = kVec3(decal->getSurfaceOffset(), 0, 0); return true; }
+        if (field == "FadeByDistance") { out = animBoolVec(decal->getFadeByDistance()); return true; }
+        return false;
+    }
+
+    if (group == "AudioSource")
+    {
+        auto& sources = obj->getAudioSources();
+        if (idx < 0 || idx >= (int)sources.size()) return false;
+        kAudioSource& a = sources[idx];
+        if (field == "Volume")      { out = kVec3(a.volume, 0, 0); return true; }
+        if (field == "Pitch")       { out = kVec3(a.pitch, 0, 0); return true; }
+        if (field == "MinDistance") { out = kVec3(a.minDistance, 0, 0); return true; }
+        if (field == "MaxDistance") { out = kVec3(a.maxDistance, 0, 0); return true; }
+        if (field == "FadeIn")      { out = kVec3(a.fadeIn, 0, 0); return true; }
+        if (field == "FadeOut")     { out = kVec3(a.fadeOut, 0, 0); return true; }
+        if (field == "Loop")        { out = animBoolVec(a.loop); return true; }
+        if (field == "IsActive")    { out = animBoolVec(a.isActive); return true; }
+        if (field == "Spatialize")  { out = animBoolVec(a.spatialize); return true; }
+        return false;
+    }
+
+    if (group == "Particle")
+    {
+        auto& particles = obj->getParticles();
+        if (idx < 0 || idx >= (int)particles.size()) return false;
+        kParticle& p = particles[idx];
+        if (field == "EmissionRate")   { out = kVec3(p.emissionRate, 0, 0); return true; }
+        if (field == "Lifetime")       { out = kVec3(p.lifetime, 0, 0); return true; }
+        if (field == "LifetimeVar")    { out = kVec3(p.lifetimeVar, 0, 0); return true; }
+        if (field == "GravityScale")   { out = kVec3(p.gravityScale, 0, 0); return true; }
+        if (field == "StartSpeed")     { out = kVec3(p.startSpeed, 0, 0); return true; }
+        if (field == "SpeedVar")       { out = kVec3(p.speedVar, 0, 0); return true; }
+        if (field == "SizeStart")      { out = kVec3(p.sizeStart, 0, 0); return true; }
+        if (field == "SizeEnd")        { out = kVec3(p.sizeEnd, 0, 0); return true; }
+        if (field == "MaxParticles")   { out = kVec3((float)p.maxParticles, 0, 0); return true; }
+        if (field == "Duration")       { out = kVec3(p.duration, 0, 0); return true; }
+        if (field == "StartTime")      { out = kVec3(p.startTime, 0, 0); return true; }
+        if (field == "EndTime")        { out = kVec3(p.endTime, 0, 0); return true; }
+        if (field == "Prewarm")        { out = kVec3(p.prewarm, 0, 0); return true; }
+        if (field == "StartRotation")  { out = kVec3(p.startRotation, 0, 0); return true; }
+        if (field == "AngularVelocity"){ out = kVec3(p.angularVelocity, 0, 0); return true; }
+        if (field == "IsActive")       { out = animBoolVec(p.isActive); return true; }
+        if (field == "Looping")        { out = animBoolVec(p.looping); return true; }
+        if (field == "StartVelocity")  { out = p.startVelocity; return true; }
+        if (field == "VelocityVariance"){ out = p.velocityVariance; return true; }
+        if (field == "ShapeSize")      { out = p.shapeSize; return true; }
+        if (field == "PhysicsMass")    { out = kVec3(p.physicsMass, 0, 0); return true; }
+        if (field == "PhysicsDrag")    { out = kVec3(p.physicsDrag, 0, 0); return true; }
+        if (field == "GroundY")        { out = kVec3(p.groundY, 0, 0); return true; }
+        if (field == "Bounce")         { out = kVec3(p.bounce, 0, 0); return true; }
+        if (field == "Friction")       { out = kVec3(p.friction, 0, 0); return true; }
+        if (field == "MeshScale")      { out = kVec3(p.meshScale, 0, 0); return true; }
+        if (field == "TrailWidth")     { out = kVec3(p.trailWidth, 0, 0); return true; }
+        if (field == "TrailTime")      { out = kVec3(p.trailTime, 0, 0); return true; }
+        return false;
+    }
+
+    if (group == "Physics" && obj->getHasPhysicsDesc())
+    {
+        kPhysicsObjectDesc& d = obj->getPhysicsDesc();
+        if (field == "Mass")           { out = kVec3(d.mass, 0, 0); return true; }
+        if (field == "Friction")       { out = kVec3(d.friction, 0, 0); return true; }
+        if (field == "Restitution")    { out = kVec3(d.restitution, 0, 0); return true; }
+        if (field == "LinearDamping")  { out = kVec3(d.linearDamping, 0, 0); return true; }
+        if (field == "AngularDamping") { out = kVec3(d.angularDamping, 0, 0); return true; }
+        if (field == "GravityFactor")  { out = kVec3(d.gravityFactor, 0, 0); return true; }
+        if (field == "ShapeRadius")    { out = kVec3(d.shape.radius, 0, 0); return true; }
+        if (field == "ShapeHeight")    { out = kVec3(d.shape.height, 0, 0); return true; }
+        if (field == "ShapeHalfExtents"){ out = d.shape.halfExtents; return true; }
+        if (field == "OffsetPosition") { out = d.offsetPosition; return true; }
+        return false;
+    }
+
+    if (group == "Character" && obj->getHasCharacterDesc())
+    {
+        kCharacterControllerDesc& d = obj->getCharacterDesc();
+        if (field == "Radius")       { out = kVec3(d.radius, 0, 0); return true; }
+        if (field == "Height")       { out = kVec3(d.height, 0, 0); return true; }
+        if (field == "Mass")         { out = kVec3(d.mass, 0, 0); return true; }
+        if (field == "Friction")     { out = kVec3(d.friction, 0, 0); return true; }
+        if (field == "GravityFactor"){ out = kVec3(d.gravityFactor, 0, 0); return true; }
+        if (field == "SlopeLimit")   { out = kVec3(d.slopeLimit, 0, 0); return true; }
+        if (field == "StepHeight")   { out = kVec3(d.stepHeight, 0, 0); return true; }
+        return false;
+    }
+
+    return false;
+}
+
+/** @brief Writes a sampled value into an animatable object/component variable. */
+static void setAnimatablePropertyValue(kObject* obj, const std::string& path, const kVec3& v)
+{
+    if (!obj) return;
+
+    if (path == "Position") { obj->setPositionForced(v); return; }
+    if (path == "Rotation")
+    {
+        // Stored in degrees; glm::quat expects radians.
+        const float d2r = 3.14159265358979f / 180.0f;
+        obj->setRotationForced(kQuat(kVec3(v.x * d2r, v.y * d2r, v.z * d2r)));
+        return;
+    }
+    if (path == "Scale") { obj->setScaleForced(v); return; }
+    if (path == "LookAt")
+    {
+        if (obj->getType() == NODE_TYPE_CAMERA)
+            static_cast<kCamera*>(obj)->setLookAt(v);
+        return;
+    }
+
+    std::string group, field;
+    int idx = -1;
+    if (!splitAnimPropertyPath(path, group, idx, field)) return;
+    const bool b = v.x >= 0.5f;
+
+    if (group == "Object")
+    {
+        if (field == "Active") obj->setActive(b);
+        return;
+    }
+
+    if (group == "Camera" && obj->getType() == NODE_TYPE_CAMERA)
+    {
+        kCamera* cam = static_cast<kCamera*>(obj);
+        if (field == "FOV")              cam->setFOV(v.x);
+        else if (field == "NearClip")    cam->setNearClip(v.x);
+        else if (field == "FarClip")     cam->setFarClip(v.x);
+        else if (field == "AspectRatio") cam->setAspectRatio(v.x);
+        return;
+    }
+
+    if (group == "Light" && obj->getType() == NODE_TYPE_LIGHT)
+    {
+        kLight* light = static_cast<kLight*>(obj);
+        if (field == "Power")              light->setPower(v.x);
+        else if (field == "DiffuseColor")  light->setDiffuseColor(v);
+        else if (field == "SpecularColor") light->setSpecularColor(v);
+        else if (field == "Direction")     light->setDirection(v);
+        else if (field == "CutOff")        light->setCutOff(v.x);
+        else if (field == "OuterCutOff")   light->setOuterCutOff(v.x);
+        else if (field == "Distance")      light->setDistance(v.x);
+        else if (field == "Constant")      light->setConstant(v.x);
+        else if (field == "Linear")        light->setLinear(v.x);
+        else if (field == "Quadratic")     light->setQuadratic(v.x);
+        else if (field == "CastShadows")   light->setCastShadows(b);
+        else if (field == "ShadowDistance")light->setShadowDistance(v.x);
+        else if (field == "TextureScale")  light->setLightTextureScale(v.x);
+        else if (field == "TextureScrollSpeed") light->setLightTextureScrollSpeed(v.x);
+        else if (field == "TextureColored") light->setLightTextureColored(b);
+        return;
+    }
+
+    if (group == "Mesh" && obj->getType() == NODE_TYPE_MESH)
+    {
+        kMesh* mesh = static_cast<kMesh*>(obj);
+        if (field == "CastShadow")         mesh->setCastShadow(b);
+        else if (field == "ReceiveShadow") mesh->setReceiveShadow(b);
+        else if (field == "Visible")       mesh->setVisible(b);
+        return;
+    }
+
+    if (group == "Decal" && obj->getType() == NODE_TYPE_DECAL)
+    {
+        kDecal* decal = static_cast<kDecal*>(obj);
+        if (field == "SurfaceOffset")       decal->setSurfaceOffset(v.x);
+        else if (field == "FadeByDistance") decal->setFadeByDistance(b);
+        return;
+    }
+
+    if (group == "AudioSource")
+    {
+        auto& sources = obj->getAudioSources();
+        if (idx < 0 || idx >= (int)sources.size()) return;
+        kAudioSource& a = sources[idx];
+        if (field == "Volume")           a.volume = v.x;
+        else if (field == "Pitch")       a.pitch = v.x;
+        else if (field == "MinDistance") a.minDistance = v.x;
+        else if (field == "MaxDistance") a.maxDistance = v.x;
+        else if (field == "FadeIn")      a.fadeIn = v.x;
+        else if (field == "FadeOut")     a.fadeOut = v.x;
+        else if (field == "Loop")        a.loop = b;
+        else if (field == "IsActive")    a.isActive = b;
+        else if (field == "Spatialize")  a.spatialize = b;
+        return;
+    }
+
+    if (group == "Particle")
+    {
+        auto& particles = obj->getParticles();
+        if (idx < 0 || idx >= (int)particles.size()) return;
+        kParticle& p = particles[idx];
+        if (field == "EmissionRate")      p.emissionRate = v.x;
+        else if (field == "Lifetime")     p.lifetime = v.x;
+        else if (field == "LifetimeVar")  p.lifetimeVar = v.x;
+        else if (field == "GravityScale") p.gravityScale = v.x;
+        else if (field == "StartSpeed")   p.startSpeed = v.x;
+        else if (field == "SpeedVar")     p.speedVar = v.x;
+        else if (field == "SizeStart")    p.sizeStart = v.x;
+        else if (field == "SizeEnd")      p.sizeEnd = v.x;
+        else if (field == "MaxParticles") p.maxParticles = (int)std::max(0.0f, roundf(v.x));
+        else if (field == "Duration")     p.duration = v.x;
+        else if (field == "StartTime")    p.startTime = v.x;
+        else if (field == "EndTime")      p.endTime = v.x;
+        else if (field == "Prewarm")      p.prewarm = v.x;
+        else if (field == "StartRotation") p.startRotation = v.x;
+        else if (field == "AngularVelocity") p.angularVelocity = v.x;
+        else if (field == "IsActive")     p.isActive = b;
+        else if (field == "Looping")      p.looping = b;
+        else if (field == "StartVelocity") p.startVelocity = v;
+        else if (field == "VelocityVariance") p.velocityVariance = v;
+        else if (field == "ShapeSize")    p.shapeSize = v;
+        else if (field == "PhysicsMass")  p.physicsMass = v.x;
+        else if (field == "PhysicsDrag")  p.physicsDrag = v.x;
+        else if (field == "GroundY")      p.groundY = v.x;
+        else if (field == "Bounce")       p.bounce = v.x;
+        else if (field == "Friction")     p.friction = v.x;
+        else if (field == "MeshScale")    p.meshScale = v.x;
+        else if (field == "TrailWidth")   p.trailWidth = v.x;
+        else if (field == "TrailTime")    p.trailTime = v.x;
+        return;
+    }
+
+    if (group == "Physics" && obj->getHasPhysicsDesc())
+    {
+        kPhysicsObjectDesc& d = obj->getPhysicsDesc();
+        if (field == "Mass")            d.mass = v.x;
+        else if (field == "Friction")   d.friction = v.x;
+        else if (field == "Restitution")d.restitution = v.x;
+        else if (field == "LinearDamping")  d.linearDamping = v.x;
+        else if (field == "AngularDamping") d.angularDamping = v.x;
+        else if (field == "GravityFactor")  d.gravityFactor = v.x;
+        else if (field == "ShapeRadius")    d.shape.radius = v.x;
+        else if (field == "ShapeHeight")    d.shape.height = v.x;
+        else if (field == "ShapeHalfExtents") d.shape.halfExtents = v;
+        else if (field == "OffsetPosition")   d.offsetPosition = v;
+        return;
+    }
+
+    if (group == "Character" && obj->getHasCharacterDesc())
+    {
+        kCharacterControllerDesc& d = obj->getCharacterDesc();
+        if (field == "Radius")           d.radius = v.x;
+        else if (field == "Height")      d.height = v.x;
+        else if (field == "Mass")        d.mass = v.x;
+        else if (field == "Friction")    d.friction = v.x;
+        else if (field == "GravityFactor") d.gravityFactor = v.x;
+        else if (field == "SlopeLimit")  d.slopeLimit = v.x;
+        else if (field == "StepHeight")  d.stepHeight = v.x;
+        return;
+    }
+}
+
+/** @brief Builds the list of variables animatable on @p obj (object + components). */
+static std::vector<AnimPropertyInfo> collectAnimatableProperties(kObject* obj, const Manager* manager)
+{
+    std::vector<AnimPropertyInfo> out;
+    if (!obj) return out;
+
+    auto add = [&](const char* path, const char* group, const char* label, bool vec = false)
+    {
+        AnimPropertyInfo info;
+        info.path = path;
+        info.group = group;
+        info.label = label;
+        info.vector3 = vec;
+        out.push_back(std::move(info));
+    };
+
+    add("Position", "Transform", "Position", true);
+    add("Rotation", "Transform", "Rotation (Euler)", true);
+    add("Scale",    "Transform", "Scale", true);
+
+    add("Object.Active", "Object", "Active (bool)");
+
+    if (obj->getType() == NODE_TYPE_CAMERA)
+    {
+        add("LookAt",             "Camera", "LookAt", true);
+        add("Camera.FOV",         "Camera", "Field of View");
+        add("Camera.NearClip",    "Camera", "Near Clip");
+        add("Camera.FarClip",     "Camera", "Far Clip");
+        add("Camera.AspectRatio", "Camera", "Aspect Ratio");
+    }
+
+    if (obj->getType() == NODE_TYPE_MESH)
+    {
+        add("Mesh.CastShadow",    "Mesh", "Cast Shadow (bool)");
+        add("Mesh.ReceiveShadow", "Mesh", "Receive Shadow (bool)");
+        add("Mesh.Visible",       "Mesh", "Visible (bool)");
+    }
+
+    if (obj->getType() == NODE_TYPE_LIGHT)
+    {
+        add("Light.Power",              "Light", "Power");
+        add("Light.DiffuseColor",       "Light", "Diffuse Color", true);
+        add("Light.SpecularColor",      "Light", "Specular Color", true);
+        add("Light.Direction",          "Light", "Direction", true);
+        add("Light.CutOff",             "Light", "CutOff (cos)");
+        add("Light.OuterCutOff",        "Light", "Outer CutOff (cos)");
+        add("Light.Distance",           "Light", "Distance");
+        add("Light.Constant",           "Light", "Constant Attenuation");
+        add("Light.Linear",             "Light", "Linear Attenuation");
+        add("Light.Quadratic",          "Light", "Quadratic Attenuation");
+        add("Light.CastShadows",        "Light", "Cast Shadows (bool)");
+        add("Light.ShadowDistance",     "Light", "Shadow Distance");
+        add("Light.TextureScale",       "Light", "Cookie Texture Scale");
+        add("Light.TextureScrollSpeed", "Light", "Cookie Scroll Speed");
+        add("Light.TextureColored",     "Light", "Cookie Colored (bool)");
+    }
+
+    if (obj->getType() == NODE_TYPE_DECAL)
+    {
+        add("Decal.SurfaceOffset",  "Decal", "Surface Offset");
+        add("Decal.FadeByDistance", "Decal", "Fade By Distance (bool)");
+    }
+
+    const auto& sources = obj->getAudioSources();
+    for (int i = 0; i < (int)sources.size(); ++i)
+    {
+        const std::string group = "Audio Source " + std::to_string(i) +
+            (sources[i].name.empty() ? std::string() : " (" + sources[i].name + ")");
+        const std::string pre = "AudioSource[" + std::to_string(i) + "].";
+        add((pre + "Volume").c_str(),      group.c_str(), "Volume");
+        add((pre + "Pitch").c_str(),       group.c_str(), "Pitch");
+        add((pre + "MinDistance").c_str(), group.c_str(), "Min Distance");
+        add((pre + "MaxDistance").c_str(), group.c_str(), "Max Distance");
+        add((pre + "FadeIn").c_str(),      group.c_str(), "Fade In");
+        add((pre + "FadeOut").c_str(),     group.c_str(), "Fade Out");
+        add((pre + "Loop").c_str(),        group.c_str(), "Loop (bool)");
+        add((pre + "IsActive").c_str(),    group.c_str(), "Active (bool)");
+        add((pre + "Spatialize").c_str(),  group.c_str(), "Spatialize (bool)");
+    }
+
+    const auto& particles = obj->getParticles();
+    for (int i = 0; i < (int)particles.size(); ++i)
+    {
+        const std::string group = "Particle System " + std::to_string(i) +
+            (particles[i].name.empty() ? std::string() : " (" + particles[i].name + ")");
+        const std::string pre = "Particle[" + std::to_string(i) + "].";
+        add((pre + "EmissionRate").c_str(),   group.c_str(), "Emission Rate");
+        add((pre + "Lifetime").c_str(),       group.c_str(), "Lifetime");
+        add((pre + "LifetimeVar").c_str(),    group.c_str(), "Lifetime Variance");
+        add((pre + "GravityScale").c_str(),   group.c_str(), "Gravity Scale");
+        add((pre + "StartSpeed").c_str(),     group.c_str(), "Start Speed");
+        add((pre + "SpeedVar").c_str(),       group.c_str(), "Speed Variance");
+        add((pre + "SizeStart").c_str(),      group.c_str(), "Size Start");
+        add((pre + "SizeEnd").c_str(),        group.c_str(), "Size End");
+        add((pre + "MaxParticles").c_str(),   group.c_str(), "Max Particles");
+        add((pre + "Duration").c_str(),       group.c_str(), "Duration");
+        add((pre + "StartTime").c_str(),      group.c_str(), "Start Time");
+        add((pre + "EndTime").c_str(),        group.c_str(), "End Time");
+        add((pre + "Prewarm").c_str(),        group.c_str(), "Prewarm");
+        add((pre + "StartRotation").c_str(),  group.c_str(), "Start Rotation");
+        add((pre + "AngularVelocity").c_str(),group.c_str(), "Angular Velocity");
+        add((pre + "IsActive").c_str(),       group.c_str(), "Active (bool)");
+        add((pre + "Looping").c_str(),        group.c_str(), "Looping (bool)");
+        add((pre + "StartVelocity").c_str(),  group.c_str(), "Start Velocity", true);
+        add((pre + "VelocityVariance").c_str(), group.c_str(), "Velocity Variance", true);
+        add((pre + "ShapeSize").c_str(),      group.c_str(), "Shape Size", true);
+        add((pre + "PhysicsMass").c_str(),    group.c_str(), "Physics Mass");
+        add((pre + "PhysicsDrag").c_str(),    group.c_str(), "Physics Drag");
+        add((pre + "GroundY").c_str(),        group.c_str(), "Ground Y");
+        add((pre + "Bounce").c_str(),         group.c_str(), "Bounce");
+        add((pre + "Friction").c_str(),       group.c_str(), "Friction");
+        add((pre + "MeshScale").c_str(),      group.c_str(), "Mesh Scale");
+        add((pre + "TrailWidth").c_str(),     group.c_str(), "Trail Width");
+        add((pre + "TrailTime").c_str(),      group.c_str(), "Trail Time");
+    }
+
+    if (obj->getHasPhysicsDesc())
+    {
+        add("Physics.Mass",            "Physics", "Mass");
+        add("Physics.Friction",        "Physics", "Friction");
+        add("Physics.Restitution",     "Physics", "Restitution");
+        add("Physics.LinearDamping",   "Physics", "Linear Damping");
+        add("Physics.AngularDamping",  "Physics", "Angular Damping");
+        add("Physics.GravityFactor",   "Physics", "Gravity Factor");
+        add("Physics.ShapeRadius",     "Physics", "Shape Radius");
+        add("Physics.ShapeHeight",     "Physics", "Shape Height");
+        add("Physics.ShapeHalfExtents","Physics", "Shape Half Extents", true);
+        add("Physics.OffsetPosition",  "Physics", "Offset Position", true);
+    }
+
+    if (obj->getHasCharacterDesc())
+    {
+        add("Character.Radius",       "Character Controller", "Radius");
+        add("Character.Height",       "Character Controller", "Height");
+        add("Character.Mass",         "Character Controller", "Mass");
+        add("Character.Friction",     "Character Controller", "Friction");
+        add("Character.GravityFactor","Character Controller", "Gravity Factor");
+        add("Character.SlopeLimit",   "Character Controller", "Slope Limit");
+        add("Character.StepHeight",   "Character Controller", "Step Height");
+    }
+
+    (void)manager;
+    return out;
+}
+
+// ===========================================================================
 // AnimationDoc implementation
 // ===========================================================================
 
@@ -230,7 +756,9 @@ nlohmann::json AnimationDoc::toJson() const
         json tj;
         tj["objectUuid"] = t.objectUuid;
         tj["objectName"] = t.objectName;
-        tj["property"]   = trackPropName(t.property);
+        tj["property"]   = trackPropKey(t);
+        if (t.property == AnimTrackProperty::ObjectProperty)
+            tj["propertyPath"] = t.propertyPath;
         // UI widget tracks target one widget inside the object's .ui layout.
         if (animTrackPropertyIsUi(t.property))
         {
@@ -355,7 +883,15 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
             else if (propStr == "UiRotation")    t.property = AnimTrackProperty::UiRotation;
             else if (propStr == "UiOpacity")     t.property = AnimTrackProperty::UiOpacity;
             else if (propStr == "UiFrame")       t.property = AnimTrackProperty::UiFrame;
-            else                                 t.property = AnimTrackProperty::Position;
+            else
+            {
+                // Any other property name is an object/component variable track.
+                t.property = AnimTrackProperty::ObjectProperty;
+                t.propertyPath = propStr;
+            }
+            if (t.property == AnimTrackProperty::ObjectProperty &&
+                t.propertyPath.empty())
+                t.propertyPath = tj.value("propertyPath", propStr);
             if (animTrackPropertyIsUi(t.property))
             {
                 t.widgetId   = tj.value("widgetId", -1);
@@ -423,17 +959,19 @@ void AnimationDoc::fromJson(const nlohmann::json& j)
 
 void AnimationDoc::addKeyframe(const std::string& objUuid, const std::string& objName,
                                 AnimTrackProperty prop, float time, kVec3 value,
-                                int widgetId, const std::string& widgetName)
+                                int widgetId, const std::string& widgetName,
+                                const std::string& customProp)
 {
-    AnimTrack* track = findTrack(objUuid, prop, widgetId);
+    AnimTrack* track = findTrack(objUuid, prop, widgetId, customProp);
     if (!track)
     {
         AnimTrack t;
-        t.objectUuid = objUuid;
-        t.objectName = objName;
-        t.property   = prop;
-        t.widgetId   = widgetId;
-        t.widgetName = widgetName;
+        t.objectUuid   = objUuid;
+        t.objectName   = objName;
+        t.property     = prop;
+        t.propertyPath = (prop == AnimTrackProperty::ObjectProperty) ? customProp : std::string();
+        t.widgetId     = widgetId;
+        t.widgetName   = widgetName;
         tracks.push_back(t);
         track = &tracks.back();
     }
@@ -462,9 +1000,9 @@ void AnimationDoc::addKeyframe(const std::string& objUuid, const std::string& ob
 }
 
 void AnimationDoc::removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time,
-                                  int widgetId)
+                                  int widgetId, const std::string& customProp)
 {
-    AnimTrack* track = findTrack(objUuid, prop, widgetId);
+    AnimTrack* track = findTrack(objUuid, prop, widgetId, customProp);
     if (!track) return;
 
     track->keyframes.erase(
@@ -474,19 +1012,25 @@ void AnimationDoc::removeKeyframe(const std::string& objUuid, AnimTrackProperty 
     dirty = true;
 }
 
-AnimTrack* AnimationDoc::findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId)
+AnimTrack* AnimationDoc::findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId,
+                                   const std::string& customProp)
 {
     for (auto& t : tracks)
-        if (t.objectUuid == objUuid && t.property == prop && t.widgetId == widgetId) return &t;
+    {
+        if (t.objectUuid != objUuid || t.property != prop || t.widgetId != widgetId) continue;
+        if (prop == AnimTrackProperty::ObjectProperty && t.propertyPath != customProp) continue;
+        return &t;
+    }
     return nullptr;
 }
 
 kVec3 AnimationDoc::evaluate(const std::string& objUuid, AnimTrackProperty prop, float time,
-                             int widgetId) const
+                             int widgetId, const std::string& customProp) const
 {
     for (const auto& t : tracks)
     {
         if (t.objectUuid != objUuid || t.property != prop || t.widgetId != widgetId) continue;
+        if (prop == AnimTrackProperty::ObjectProperty && t.propertyPath != customProp) continue;
         if (t.keyframes.empty()) return kVec3(0);
 
         if (time <= t.keyframes.front().time) return t.keyframes.front().value;
@@ -572,9 +1116,20 @@ void PanelAnimation::setCinematicEditing(bool enabled)
         // scene (discarding isolated edits) and roll the dirty flag back — the
         // same revert the Game panel performs when playback stops.
         isPlaying = false;
+        // Stop the particle preview started for isolated editing so live
+        // particles never leak back into the real scene.
+        if (manager)
+        {
+            if (kWorld *w = manager->getWorld())
+                w->stopParticles();
+        }
         SceneStateSnapshot::restore(manager, sceneSnapshot); // clears the snapshot
         if (manager)
         {
+            // Particle descriptors linked to a .particle asset may have been
+            // edited from the Particle editor during the preview; re-sync them
+            // from their assets so the scene rollback does not undo that save.
+            manager->refreshAllObjectParticlesFromAssets();
             manager->projectSaved = projectSavedBeforeEdit;
             manager->refreshWindowTitle();
         }
@@ -609,6 +1164,7 @@ void PanelAnimation::newDoc()
     selectedKeyframeIdx = -1;
     activeTab        = 0;
     lastPreviewTime  = -1.0f;
+    undoBaselineJson = doc.toJson().dump();
 }
 
 // ===========================================================================
@@ -635,8 +1191,98 @@ void PanelAnimation::loadDoc(const std::string& path)
         selectedTrackIdx = -1;
         selectedKeyframeIdx = -1;
         lastPreviewTime  = -1.0f;
+        undoBaselineJson = doc.toJson().dump();
     }
     catch (...) {}
+}
+
+// ---------------------------------------------------------------------------
+// Unified undo/redo (shared Manager::undoRedo)
+// ---------------------------------------------------------------------------
+
+void PanelAnimation::applyDocSnapshot(const std::string& jsonText)
+{
+    try
+    {
+        json j = json::parse(jsonText);
+        doc.fromJson(j);
+        doc.dirty = true;
+
+        // Keep the selection indices valid for the restored document.
+        if (selectedTrackIdx < 0 || selectedTrackIdx >= (int)doc.tracks.size())
+        {
+            selectedTrackIdx = -1;
+            selectedKeyframeIdx = -1;
+        }
+        else if (selectedKeyframeIdx < 0 ||
+                 selectedKeyframeIdx >= (int)doc.tracks[selectedTrackIdx].keyframes.size())
+        {
+            selectedKeyframeIdx = -1;
+        }
+        if (graphSelectedTrack < 0 || graphSelectedTrack >= (int)doc.tracks.size())
+        {
+            graphSelectedTrack = -1;
+            graphSelectedKey = -1;
+        }
+        else if (graphSelectedKey < 0 ||
+                 graphSelectedKey >= (int)doc.tracks[graphSelectedTrack].keyframes.size())
+        {
+            graphSelectedKey = -1;
+        }
+
+        lastPreviewTime = -1.0f;
+        undoBaselineJson = jsonText;
+    }
+    catch (...) {}
+}
+
+void PanelAnimation::syncUndoSnapshot()
+{
+    // Serialise the document and compare against the last committed step. Any
+    // settled edit becomes one shared undo entry, so cinematics participate in
+    // the same undo/redo history as every other panel.
+    const std::string current = doc.toJson().dump();
+
+    if (undoBaselineJson.empty())
+    {
+        undoBaselineJson = current;
+        return;
+    }
+    if (current == undoBaselineJson)
+        return;
+
+    // Coalesce an ongoing interaction (dragging a key, scrubbing, typing in a
+    // field, or a popup interaction) into a single history step.
+    const bool interacting =
+        ImGui::IsAnyItemActive() ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+        ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+        isDraggingTime || isDraggingKeyframe || isDraggingGraphKey || isPanningGraph;
+    if (interacting)
+        return;
+
+    const std::string beforeJson = undoBaselineJson;
+    const std::string afterJson  = current;
+    const std::string docUuid    = doc.uuid;
+
+    if (manager)
+    {
+        manager->undoRedo.push(std::make_unique<PropertyCommand>(
+            [this, beforeJson, docUuid]()
+            {
+                if (doc.uuid == docUuid)
+                    applyDocSnapshot(beforeJson);
+            },
+            [this, afterJson, docUuid]()
+            {
+                if (doc.uuid == docUuid)
+                    applyDocSnapshot(afterJson);
+            }));
+    }
+
+    undoBaselineJson = current;
+    doc.dirty = true;
 }
 
 void PanelAnimation::saveDoc()
@@ -771,6 +1417,212 @@ kObject* PanelAnimation::findSceneObject(const std::string& uuid) const
     return nullptr;
 }
 
+// ===========================================================================
+// Selected keyframe value editing
+// ===========================================================================
+
+bool PanelAnimation::getActiveTrackKeySelection(int& trackIdx, int& keyIdx) const
+{
+    // The Graph Editor keeps its own selection; while that tab is active it
+    // wins, so editing the value of a curve key works from both tabs.
+    if (activeTab == 1 && graphSelectedTrack >= 0 &&
+        graphSelectedTrack < (int)doc.tracks.size())
+    {
+        trackIdx = graphSelectedTrack;
+        keyIdx   = graphSelectedKey;
+        return true;
+    }
+    if (selectedTrackIdx >= 0 && selectedTrackIdx < (int)doc.tracks.size())
+    {
+        trackIdx = selectedTrackIdx;
+        keyIdx   = selectedKeyframeIdx;
+        return true;
+    }
+    return false;
+}
+
+kVec3 PanelAnimation::sampleSelectedTrackValue(const AnimTrack& track, int keyIdx) const
+{
+    if (keyIdx >= 0 && keyIdx < (int)track.keyframes.size())
+        return track.keyframes[keyIdx].value;
+
+    if (!track.keyframes.empty())
+        return doc.evaluate(track.objectUuid, track.property, currentTime,
+                            track.widgetId, track.propertyPath);
+
+    // Empty track: seed from the authored .ui field / live object value so the
+    // first key starts from what the user actually sees instead of zero.
+    if (animTrackPropertyIsUi(track.property))
+    {
+        if (std::shared_ptr<GuiLayout> layout = findUiTrackLayout(track))
+        {
+            if (const GuiWidget* w = layout->findWidget(track.widgetId))
+            {
+                switch (track.property)
+                {
+                    case AnimTrackProperty::UiX:        return kVec3(w->x, 0.0f, 0.0f);
+                    case AnimTrackProperty::UiY:        return kVec3(w->y, 0.0f, 0.0f);
+                    case AnimTrackProperty::UiScale:    return kVec3(w->scale, 0.0f, 0.0f);
+                    case AnimTrackProperty::UiRotation: return kVec3(w->rotation, 0.0f, 0.0f);
+                    case AnimTrackProperty::UiOpacity:  return kVec3(w->opacity, 0.0f, 0.0f);
+                    case AnimTrackProperty::UiFrame:    return kVec3((float)w->flipbookStartFrame, 0.0f, 0.0f);
+                    default: break;
+                }
+            }
+        }
+        return kVec3(0.0f);
+    }
+
+    if (kObject* obj = findSceneObject(track.objectUuid))
+    {
+        if (track.property == AnimTrackProperty::ObjectProperty)
+        {
+            kVec3 live;
+            if (getAnimatablePropertyValue(obj, track.propertyPath, live))
+                return live;
+            return kVec3(0.0f);
+        }
+        switch (track.property)
+        {
+            case AnimTrackProperty::Position: return obj->getPosition();
+            case AnimTrackProperty::Rotation: return obj->getRotationEuler(); // degrees
+            case AnimTrackProperty::Scale:    return obj->getScale();
+            case AnimTrackProperty::LookAt:
+                if (obj->getType() == NODE_TYPE_CAMERA)
+                    return static_cast<kCamera*>(obj)->getLookAt();
+                break;
+            default:
+                break;
+        }
+    }
+    return kVec3(0.0f);
+}
+
+bool PanelAnimation::getSelectedKeyInfo(SelectedKeyInfo& out) const
+{
+    out = SelectedKeyInfo();
+
+    int ti = -1, ki = -1;
+    if (!getActiveTrackKeySelection(ti, ki)) return false;
+
+    const AnimTrack& track = doc.tracks[ti];
+    if (track.property == AnimTrackProperty::Event) return false;
+
+    out.valid   = true;
+    out.hasKey  = (ki >= 0 && ki < (int)track.keyframes.size());
+    out.integer = (track.property == AnimTrackProperty::UiFrame);
+
+    // UI channels carry a single reference-unit scalar in value.x; an object /
+    // component variable is a scalar unless the animatable-property catalog
+    // marks it as a 3-component value.
+    if (animTrackPropertyIsUi(track.property))
+    {
+        out.scalar = true;
+    }
+    else if (track.property == AnimTrackProperty::ObjectProperty)
+    {
+        out.scalar = true;
+        if (kObject* obj = findSceneObject(track.objectUuid))
+        {
+            for (const auto& p : collectAnimatableProperties(obj, manager))
+            {
+                if (p.path == track.propertyPath)
+                {
+                    out.scalar = !p.vector3;
+                    break;
+                }
+            }
+        }
+    }
+
+    out.trackLabel    = trackDisplayLabel(track);
+    out.propertyLabel = (track.property == AnimTrackProperty::ObjectProperty &&
+                         !track.propertyPath.empty())
+                            ? track.propertyPath
+                            : std::string(trackPropName(track.property));
+    out.time  = out.hasKey ? track.keyframes[ki].time : currentTime;
+    out.value = sampleSelectedTrackValue(track, out.hasKey ? ki : -1);
+    return true;
+}
+
+bool PanelAnimation::hasSelectedKey() const
+{
+    SelectedKeyInfo info;
+    return getSelectedKeyInfo(info);
+}
+
+bool PanelAnimation::setSelectedKeyValue(const kVec3& value)
+{
+    int ti = -1, ki = -1;
+    if (!getActiveTrackKeySelection(ti, ki)) return false;
+    if (doc.tracks[ti].property == AnimTrackProperty::Event) return false;
+
+    if (ki >= 0 && ki < (int)doc.tracks[ti].keyframes.size())
+    {
+        // Editing the selected key in place.
+        doc.tracks[ti].keyframes[ki].value = value;
+        doc.dirty = true;
+        lastPreviewTime = -1.0f; // re-pose the scene / re-sample the UI preview
+        return true;
+    }
+
+    // Only the track row (or the graph's track) is selected: drop a key at the
+    // cursor carrying the edited value so it becomes the selected key.
+    return keySelectedTrackAtCursor(value);
+}
+
+bool PanelAnimation::keySelectedTrackAtCursor(const kVec3& value)
+{
+    int ti = -1, ki = -1;
+    if (!getActiveTrackKeySelection(ti, ki)) return false;
+    if (doc.tracks[ti].property == AnimTrackProperty::Event) return false;
+
+    const bool graphActive = (activeTab == 1 && graphSelectedTrack == ti);
+
+    // Copy what is needed: addKeyframe() may append a track and reallocate
+    // doc.tracks, invalidating every reference/pointer into it.
+    const std::string objUuid = doc.tracks[ti].objectUuid;
+    const std::string objName = doc.tracks[ti].objectName;
+    const AnimTrackProperty prop = doc.tracks[ti].property;
+    const std::string propertyPath = doc.tracks[ti].propertyPath;
+    const int widgetId = doc.tracks[ti].widgetId;
+    const std::string widgetName = doc.tracks[ti].widgetName;
+    const float time = currentTime;
+
+    doc.addKeyframe(objUuid, objName, prop, time, value, widgetId, widgetName, propertyPath);
+
+    // Re-resolve the track index and the key index (keys are kept time-sorted).
+    int newTi = ti;
+    int newKi = -1;
+    if (AnimTrack* track = doc.findTrack(objUuid, prop, widgetId, propertyPath))
+    {
+        for (int i = 0; i < (int)doc.tracks.size(); ++i)
+        {
+            if (&doc.tracks[i] == track) { newTi = i; break; }
+        }
+        for (int i = 0; i < (int)track->keyframes.size(); ++i)
+        {
+            if (std::abs(track->keyframes[i].time - time) < 0.001f)
+            {
+                newKi = i;
+                break;
+            }
+        }
+    }
+
+    selectedTrackIdx    = newTi;
+    selectedKeyframeIdx = newKi;
+    if (graphActive)
+    {
+        graphSelectedTrack = newTi;
+        graphSelectedKey   = newKi;
+    }
+
+    doc.dirty = true;
+    lastPreviewTime = -1.0f;
+    return true;
+}
+
 void PanelAnimation::addDefaultTracksForObject(kObject* obj)
 {
     if (!obj) return;
@@ -804,6 +1656,74 @@ void PanelAnimation::addDefaultTracksForObject(kObject* obj)
     }
 }
 
+void PanelAnimation::addPropertyTrackForObject(kObject* obj, const std::string& propertyPath)
+{
+    if (!obj || propertyPath.empty()) return;
+
+    const std::string objUuid = obj->getUuid();
+    const std::string objName = obj->getName().empty() ? objUuid : std::string(obj->getName());
+
+    kVec3 value(0.0f);
+    if (!getAnimatablePropertyValue(obj, propertyPath, value))
+        value = kVec3(0.0f);
+
+    // Built-in transform channels keep their dedicated enum so existing preview
+    // and runtime paths stay untouched; every other variable becomes a generic
+    // ObjectProperty track carrying its canonical path.
+    AnimTrackProperty builtin;
+    bool isBuiltin = true;
+    if (propertyPath == "Position")      builtin = AnimTrackProperty::Position;
+    else if (propertyPath == "Rotation") builtin = AnimTrackProperty::Rotation;
+    else if (propertyPath == "Scale")    builtin = AnimTrackProperty::Scale;
+    else if (propertyPath == "LookAt")   builtin = AnimTrackProperty::LookAt;
+    else isBuiltin = false;
+
+    // Adding a track for a variable that is already animated must not clobber
+    // the keyframes the user authored: an existing track is left untouched and
+    // simply becomes the selected one.
+    const bool alreadyExists = isBuiltin
+        ? (doc.findTrack(objUuid, builtin) != nullptr)
+        : (doc.findTrack(objUuid, AnimTrackProperty::ObjectProperty, -1, propertyPath) != nullptr);
+
+    if (!alreadyExists)
+    {
+        if (isBuiltin)
+            doc.addKeyframe(objUuid, objName, builtin, currentTime, value);
+        else
+            doc.addKeyframe(objUuid, objName, AnimTrackProperty::ObjectProperty, currentTime,
+                            value, -1, std::string(), propertyPath);
+
+        doc.dirty = true;
+        lastPreviewTime = -1.0f;
+    }
+
+    // Auto-select the track so "Set Key" is immediately usable.
+    selectedTrackIdx    = -1;
+    selectedKeyframeIdx = -1;
+    for (int i = 0; i < (int)doc.tracks.size(); ++i)
+    {
+        const auto& t = doc.tracks[i];
+        if (t.objectUuid != objUuid || t.widgetId != -1) continue;
+        if (isBuiltin)
+        {
+            if (t.property == builtin) { selectedTrackIdx = i; break; }
+        }
+        else if (t.property == AnimTrackProperty::ObjectProperty &&
+                 t.propertyPath == propertyPath)
+        {
+            selectedTrackIdx = i;
+            break;
+        }
+    }
+
+    if (alreadyExists)
+        setStatusMessage("Track already exists: " + objName + " " +
+                         (isBuiltin ? std::string(trackPropName(builtin)) : propertyPath) +
+                         " — values kept");
+    else if (!isBuiltin)
+        setStatusMessage("Added track: " + objName + " " + propertyPath);
+}
+
 void PanelAnimation::addDefaultTracksForUiWidget(const kString& uiObjectUuid,
                                                  const kString& objectName,
                                                  const GuiWidget& widget,
@@ -815,24 +1735,39 @@ void PanelAnimation::addDefaultTracksForUiWidget(const kString& uiObjectUuid,
     const std::string widgetName = widget.name;
 
     // Seed one keyframe per channel at the cursor with the widget's authored
-    // value so the track starts from what the layout already displays.
-    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiX,        currentTime,
-                    kVec3(widget.x, 0.0f, 0.0f), widget.id, widgetName);
-    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiY,        currentTime,
-                    kVec3(widget.y, 0.0f, 0.0f), widget.id, widgetName);
-    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiScale,    currentTime,
-                    kVec3(widget.scale, 0.0f, 0.0f), widget.id, widgetName);
-    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiRotation, currentTime,
-                    kVec3(widget.rotation, 0.0f, 0.0f), widget.id, widgetName);
-    doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiOpacity,  currentTime,
-                    kVec3(widget.opacity, 0.0f, 0.0f), widget.id, widgetName);
+    // value so the track starts from what the layout already displays — but
+    // only for channels that have no track yet. Re-adding a UI track for the
+    // same widget must keep the keyframes that were already authored.
+    bool anyAdded = false;
+    auto seed = [&](AnimTrackProperty prop, float value)
+    {
+        if (doc.findTrack(uiObjectUuid, prop, widget.id) != nullptr)
+            return;
+        doc.addKeyframe(uiObjectUuid, name, prop, currentTime,
+                        kVec3(value, 0.0f, 0.0f), widget.id, widgetName);
+        anyAdded = true;
+    };
+
+    seed(AnimTrackProperty::UiX,        widget.x);
+    seed(AnimTrackProperty::UiY,        widget.y);
+    seed(AnimTrackProperty::UiScale,    widget.scale);
+    seed(AnimTrackProperty::UiRotation, widget.rotation);
+    seed(AnimTrackProperty::UiOpacity,  widget.opacity);
     // Flipbook frame track is opt-in (seeded with the widget's start frame) so
     // adding UI tracks does not pin an Image flipbook that should run on its own.
     if (includeFrame)
-        doc.addKeyframe(uiObjectUuid, name, AnimTrackProperty::UiFrame, currentTime,
-                        kVec3((float)widget.flipbookStartFrame, 0.0f, 0.0f), widget.id, widgetName);
-    doc.dirty = true;
-    lastPreviewTime = -1.0f;
+        seed(AnimTrackProperty::UiFrame, (float)widget.flipbookStartFrame);
+
+    if (anyAdded)
+    {
+        doc.dirty = true;
+        lastPreviewTime = -1.0f;
+    }
+    else
+    {
+        setStatusMessage("Tracks already exist for " + name + "." + widgetName +
+                         " — values kept");
+    }
 
     // Auto-select the X track so "Set Key" is immediately usable.
     selectedTrackIdx    = -1;
@@ -905,7 +1840,13 @@ void PanelAnimation::applyCinematicPreview(float time)
         if (it == objectsByUuid.end() || !it->second) continue;
         kObject* obj = it->second;
 
-        kVec3 v = doc.evaluate(track.objectUuid, track.property, time);
+        kVec3 v = doc.evaluate(track.objectUuid, track.property, time,
+                               track.widgetId, track.propertyPath);
+        if (track.property == AnimTrackProperty::ObjectProperty)
+        {
+            setAnimatablePropertyValue(obj, track.propertyPath, v);
+            continue;
+        }
         switch (track.property)
         {
             case AnimTrackProperty::Position:
@@ -1012,6 +1953,9 @@ void PanelAnimation::draw(bool& isOpened)
     // buttons (inside a tab item) match the IDs begun here.
     drawPopups();
 
+    // Commit any settled document edit to the shared undo/redo history.
+    syncUndoSnapshot();
+
     ImGui::End();
 }
 
@@ -1053,11 +1997,17 @@ void PanelAnimation::drawPopups()
         requestCinematicSettings = false;
         ImGui::OpenPopup("##CinematicSettings");
     }
+    if (requestObjectPropertyPicker)
+    {
+        requestObjectPropertyPicker = false;
+        if (!pendingObjectUuid.empty() && findSceneObject(pendingObjectUuid))
+            ImGui::OpenPopup("##AddObjectProperty");
+    }
 
     if (ImGui::BeginPopup("##NoSceneObjects"))
     {
         ImGui::TextUnformatted("No scene objects available.");
-        ImGui::TextDisabled("Open a scene first, or add a track using a custom UUID.");
+        ImGui::TextDisabled("Open a scene and add an object first.");
         ImGui::Separator();
         if (ImGui::Button("OK"))
             ImGui::CloseCurrentPopup();
@@ -1177,41 +2127,53 @@ void PanelAnimation::drawPopups()
             kString objName = obj->getName().empty() ? obj->getUuid() : obj->getName();
             if (ImGui::Selectable(objName.c_str()))
             {
-                addDefaultTracksForObject(obj);
+                // Stage two: let the user pick which variable to animate. The
+                // property picker opens next frame at the root ID scope.
+                pendingObjectUuid = obj->getUuid();
+                pendingObjectName = objName;
+                requestObjectPropertyPicker = true;
                 ImGui::CloseCurrentPopup();
             }
         }
 
-        ImGui::Separator();
-        ImGui::TextUnformatted("Or enter an object UUID:");
+        ImGui::EndPopup();
+    }
 
-        static char uuidBuf[128] = "";
-        ImGui::SetNextItemWidth(300.0f);
-        ImGui::InputText("##CustomObjectUuid", uuidBuf, sizeof(uuidBuf));
-        ImGui::SameLine();
-        ImGui::BeginDisabled(uuidBuf[0] == '\0');
-        if (ImGui::Button("Add"))
+    if (ImGui::BeginPopup("##AddObjectProperty"))
+    {
+        kObject* obj = findSceneObject(pendingObjectUuid);
+        if (!obj)
         {
-            kObject* obj = findSceneObject(uuidBuf);
-            if (obj)
-            {
-                addDefaultTracksForObject(obj);
-            }
-            else
-            {
-                // Track an object that is not (yet) in the scene: create empty
-                // tracks that can be keyed manually.
-                std::string uuid(uuidBuf);
-                doc.addKeyframe(uuid, uuid, AnimTrackProperty::Position, currentTime, kVec3(0));
-                doc.addKeyframe(uuid, uuid, AnimTrackProperty::Rotation, currentTime, kVec3(0));
-                doc.addKeyframe(uuid, uuid, AnimTrackProperty::Scale,    currentTime, kVec3(1));
-                doc.dirty = true;
-            }
-            uuidBuf[0] = '\0';
-            ImGui::CloseCurrentPopup();
+            ImGui::TextDisabled("Object is no longer in the scene.");
         }
-        ImGui::EndDisabled();
+        else
+        {
+            const std::string title = "Animate variable of: " +
+                (pendingObjectName.empty() ? pendingObjectUuid : pendingObjectName);
+            ImGui::TextUnformatted(title.c_str());
+            ImGui::Separator();
 
+            ImGui::BeginChild("##AddObjectPropertyList", ImVec2(400.0f, 420.0f), true);
+            std::string currentGroup;
+            bool first = true;
+            for (const auto& info : collectAnimatableProperties(obj, manager))
+            {
+                if (first || info.group != currentGroup)
+                {
+                    if (!first) ImGui::Separator();
+                    ImGui::TextDisabled("%s", info.group.c_str());
+                    currentGroup = info.group;
+                    first = false;
+                }
+                const std::string label = info.label + "##prop" + info.path;
+                if (ImGui::Selectable(label.c_str()))
+                {
+                    addPropertyTrackForObject(obj, info.path);
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndChild();
+        }
         ImGui::EndPopup();
     }
 
@@ -1657,6 +2619,112 @@ float PanelAnimation::screenToTime(float screenX, float originX, float width) co
     return (screenX - originX) / pixelsPerSec + timelineScroll;
 }
 
+// ===========================================================================
+// Selected keyframe value editor
+// ===========================================================================
+
+namespace
+{
+/**
+ * @brief Drag widget for the selected track/key value.
+ *
+ * Scalar channels (UI widget properties and scalar object variables) edit
+ * value.x; transform-style channels edit all three components.
+ * @return true when the value changed this frame.
+ */
+bool drawKeyValueWidget(const ::PanelAnimation::SelectedKeyInfo& info, kVec3& v,
+                        const char* id, float width)
+{
+    const char* fmt  = info.integer ? "%.0f" : "%.3f";
+    const float step = info.integer ? 1.0f  : 0.01f;
+    ImGui::SetNextItemWidth(width);
+    if (info.scalar)
+        return ImGui::DragFloat(id, &v.x, step, 0.0f, 0.0f, fmt);
+    return ImGui::DragFloat3(id, &v.x, 0.01f, 0.0f, 0.0f, "%.3f");
+}
+}
+
+void PanelAnimation::drawSelectedKeyEditor()
+{
+    SelectedKeyInfo info;
+    if (!getSelectedKeyInfo(info)) return;
+
+    ImGui::TextUnformatted("Key:");
+    ImGui::SameLine();
+    ImGui::TextColored({0.55f, 0.80f, 1.0f, 1.0f}, "%s", info.trackLabel.c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", info.propertyLabel.c_str());
+    ImGui::SameLine();
+    if (info.hasKey)
+    {
+        char tbuf[48];
+        snprintf(tbuf, sizeof(tbuf), "@ %.2fs", info.time);
+        ImGui::TextUnformatted(tbuf);
+    }
+    else
+    {
+        char tbuf[64];
+        snprintf(tbuf, sizeof(tbuf), "@ cursor %.2fs", currentTime);
+        ImGui::TextDisabled("%s", tbuf);
+    }
+    ImGui::SameLine();
+
+    kVec3 v = info.value;
+    if (drawKeyValueWidget(info, v, "##cineKeyValue", 240.0f))
+        setSelectedKeyValue(v);
+
+    ImGui::SameLine();
+    if (ImGui::Button("Key @ Cursor"))
+        keySelectedTrackAtCursor(v);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Write the value above as a keyframe at the timeline cursor\n"
+                          "(the same as Set Key, but using this edited value)");
+}
+
+void PanelAnimation::drawSelectedInspector()
+{
+    SelectedKeyInfo info;
+    if (!getSelectedKeyInfo(info))
+    {
+        ImGui::TextDisabled("No cinematic track selected");
+        return;
+    }
+
+    ImGui::TextUnformatted("Cinematic Keyframe");
+    ImGui::Separator();
+
+    ImGui::TextDisabled("Track");
+    ImGui::SameLine();
+    ImGui::TextUnformatted(info.trackLabel.c_str());
+
+    ImGui::TextDisabled("Variable");
+    ImGui::SameLine();
+    ImGui::TextUnformatted(info.propertyLabel.c_str());
+
+    ImGui::TextDisabled("Time");
+    ImGui::SameLine();
+    if (info.hasKey)
+        ImGui::Text("%.2fs", info.time);
+    else
+        ImGui::Text("%.2fs (cursor)", currentTime);
+
+    ImGui::TextDisabled("Value");
+    kVec3 v = info.value;
+    if (drawKeyValueWidget(info, v, "##cineKeyInspValue",
+                           ImGui::GetContentRegionAvail().x))
+        setSelectedKeyValue(v);
+
+    if (ImGui::Button("Set Key @ Cursor", ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
+        keySelectedTrackAtCursor(v);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Write this value as a keyframe at the timeline cursor");
+
+    if (info.hasKey)
+        ImGui::TextDisabled("Editing key @ %.2fs — changes apply immediately.", info.time);
+    else
+        ImGui::TextDisabled("No key selected — editing keys at the timeline cursor.");
+}
+
 void PanelAnimation::drawTimelineTab()
 {
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1714,6 +2782,7 @@ void PanelAnimation::drawTimelineTab()
     ImGui::Checkbox("Rot", &showRotationTracks); ImGui::SameLine();
     ImGui::Checkbox("Scl", &showScaleTracks);    ImGui::SameLine();
     ImGui::Checkbox("LA",  &showLookAtTracks);   ImGui::SameLine();
+    ImGui::Checkbox("Prop", &showObjectPropertyTracks); ImGui::SameLine();
     ImGui::Checkbox("Evt", &showEventTracks);    ImGui::SameLine();
     ImGui::Checkbox("UI",  &showUiTracks);       ImGui::SameLine();
     ImGui::Checkbox("Aud", &showAudioTracks);
@@ -1748,6 +2817,14 @@ void PanelAnimation::drawTimelineTab()
 
     ImGui::Separator();
 
+    // Value editor for the selected track/key: the only place a UI widget
+    // track's value can be set (widgets have no gizmo in the viewport).
+    if (hasSelectedKey())
+    {
+        drawSelectedKeyEditor();
+        ImGui::Separator();
+    }
+
     // Timeline canvas area: use whatever vertical space is left after the
     // toolbar so the canvas never overflows the panel.
     ImVec2 canvasTL = ImGui::GetCursorScreenPos();
@@ -1768,6 +2845,7 @@ void PanelAnimation::drawTimelineTab()
         if (t.property == AnimTrackProperty::Rotation && !showRotationTracks) continue;
         if (t.property == AnimTrackProperty::Scale && !showScaleTracks) continue;
         if (t.property == AnimTrackProperty::LookAt && !showLookAtTracks) continue;
+        if (t.property == AnimTrackProperty::ObjectProperty && !showObjectPropertyTracks) continue;
         if (t.property == AnimTrackProperty::Event && !showEventTracks) continue;
         if (animTrackPropertyIsUi(t.property) && !showUiTracks) continue;
         visibleTrackIndices.push_back(i);
@@ -1834,10 +2912,20 @@ void PanelAnimation::drawTimelineTab()
         }
     }
 
-    // Track rows
-    float rowY = canvasTL.y + headerH;
+    // Track rows (vertically scrollable below the time ruler).
+    const float rowsTop = canvasTL.y + headerH;
+    const float viewportH = canvasSize.y - headerH;
+    const float contentH = (float)visibleTrackIndices.size() * TRACK_ROW_H;
+    const float maxScrollY = std::max(0.0f, contentH - viewportH);
+    timelineScrollY = std::max(0.0f, std::min(timelineScrollY, maxScrollY));
+
+    dl->PushClipRect({ canvasTL.x, rowsTop }, canvasTL + canvasSize, true);
+    const float baseRowY = rowsTop - timelineScrollY;
     for (size_t vi = 0; vi < visibleTrackIndices.size(); ++vi)
     {
+        const float rowY = baseRowY + (float)vi * TRACK_ROW_H;
+        if (rowY + TRACK_ROW_H < rowsTop || rowY > canvasTL.y + canvasSize.y)
+            continue;
         int ti = visibleTrackIndices[vi];
         ImVec2 rowTL = { canvasTL.x, rowY };
         ImVec2 rowBR = { canvasTL.x + canvasSize.x, rowY + TRACK_ROW_H };
@@ -1899,9 +2987,11 @@ void PanelAnimation::drawTimelineTab()
                 dl->AddText({ ax + 14, ay - 7 }, IM_COL32(170, 225, 255, 220), label.c_str());
             }
         }
-
-        rowY += TRACK_ROW_H;
     }
+    dl->PopClipRect();
+
+    // End-of-cinematic marker: vertical line at the last frame (doc.duration).
+    drawEndFrameMarker(dl, timeX, timeW, canvasTL.y, canvasSize.y);
 
     // Playback cursor
     float cursorX = timeToScreen(currentTime, timeX, timeW);
@@ -1918,27 +3008,39 @@ void PanelAnimation::drawTimelineTab()
     if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
     {
         bool hitKeyframe = false;
+        const bool inRows = (mouse.y >= rowsTop && mouse.y <= canvasTL.y + canvasSize.y);
 
         // Keyframe hit-test (timeline side only).
-        if (mouse.x >= timeX)
+        if (inRows && mouse.x >= timeX)
         {
             for (size_t vi = 0; vi < visibleTrackIndices.size() && !hitKeyframe; ++vi)
             {
                 int ti = visibleTrackIndices[vi];
                 if (ti < 0) continue;
                 const auto& track = doc.tracks[ti];
+                float ky = baseRowY + (float)vi * TRACK_ROW_H + TRACK_ROW_H * 0.5f;
                 for (int ki = 0; ki < (int)track.keyframes.size(); ++ki)
                 {
                     const auto& kf = track.keyframes[ki];
                     float kx = timeToScreen(kf.time, timeX, timeW);
-                    float ky = canvasTL.y + headerH + vi * TRACK_ROW_H + TRACK_ROW_H * 0.5f;
                     float dx = mouse.x - kx, dy = mouse.y - ky;
                     if (dx * dx + dy * dy <= KEYFRAME_HIT_R * KEYFRAME_HIT_R)
                     {
-                        selectedTrackIdx   = ti;
+                        // Only an already-selected key can be dragged. Clicking
+                        // an unselected key just selects it (no accidental move).
+                        const bool wasSelected =
+                            (ti == selectedTrackIdx && ki == selectedKeyframeIdx);
+                        selectedTrackIdx    = ti;
                         selectedKeyframeIdx = ki;
-                        currentTime        = kf.time;
+                        currentTime         = kf.time;
                         hitKeyframe = true;
+                        isDraggingKeyframe = wasSelected;
+                        dragKeyTrackIdx    = wasSelected ? ti : -1;
+                        dragKeyOrigIdx     = wasSelected ? ki : -1;
+                        dragKeyStartTime   = kf.time;
+                        isDraggingTime     = false;
+                        if (!cinematicEditing)
+                            setCinematicEditing(true);
                         break;
                     }
                 }
@@ -1946,7 +3048,7 @@ void PanelAnimation::drawTimelineTab()
         }
 
         // Event marker hit-test, restricted to the event row.
-        if (!hitKeyframe && showEventTracks && !doc.events.empty())
+        if (!hitKeyframe && inRows && showEventTracks && !doc.events.empty())
         {
             int eventRowIdx = -1;
             for (size_t vi = 0; vi < visibleTrackIndices.size(); ++vi)
@@ -1954,7 +3056,7 @@ void PanelAnimation::drawTimelineTab()
 
             if (eventRowIdx >= 0)
             {
-                float ey = canvasTL.y + headerH + eventRowIdx * TRACK_ROW_H + TRACK_ROW_H * 0.5f;
+                float ey = baseRowY + (float)eventRowIdx * TRACK_ROW_H + TRACK_ROW_H * 0.5f;
                 if (std::abs(mouse.y - ey) <= TRACK_ROW_H * 0.5f)
                 {
                     for (const auto& ev : doc.events)
@@ -1977,9 +3079,9 @@ void PanelAnimation::drawTimelineTab()
             // selects without moving the playhead; clicking the timeline side
             // also scrubs. Clicking the ruler or empty space keeps the current
             // selection so "Set Key" keeps working after scrubbing.
-            float relY = mouse.y - (canvasTL.y + headerH);
+            float relY = mouse.y - rowsTop + timelineScrollY;
             int rowIdx = (int)floorf(relY / TRACK_ROW_H);
-            bool overRow = (relY >= 0.0f && rowIdx >= 0 &&
+            bool overRow = (inRows && relY >= 0.0f && rowIdx >= 0 &&
                             rowIdx < (int)visibleTrackIndices.size());
 
             if (overRow)
@@ -2003,6 +3105,29 @@ void PanelAnimation::drawTimelineTab()
         }
     }
 
+    // Move the dragged keyframe along the timeline (time axis). Requires the
+    // key to have been selected before the drag started.
+    if (isDraggingKeyframe && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+    {
+        if (dragKeyTrackIdx >= 0 && dragKeyTrackIdx < (int)doc.tracks.size())
+        {
+            auto& track = doc.tracks[dragKeyTrackIdx];
+            if (dragKeyOrigIdx >= 0 && dragKeyOrigIdx < (int)track.keyframes.size())
+            {
+                float newTime = screenToTime(mouse.x, timeX, timeW);
+                newTime = std::max(0.0f, std::min(newTime, doc.duration));
+                track.keyframes[dragKeyOrigIdx].time = newTime;
+                selectedTrackIdx    = dragKeyTrackIdx;
+                selectedKeyframeIdx = dragKeyOrigIdx;
+                currentTime         = newTime;
+                doc.dirty = true;
+                lastPreviewTime = -1.0f;
+                if (!cinematicEditing)
+                    setCinematicEditing(true);
+            }
+        }
+    }
+
     if (isDraggingTime && ImGui::IsMouseDown(ImGuiMouseButton_Left))
     {
         currentTime = screenToTime(mouse.x, timeX, timeW);
@@ -2010,12 +3135,90 @@ void PanelAnimation::drawTimelineTab()
     }
 
     if (ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+    {
         isDraggingTime = false;
+        if (isDraggingKeyframe)
+        {
+            isDraggingKeyframe = false;
+            if (dragKeyTrackIdx >= 0 && dragKeyTrackIdx < (int)doc.tracks.size())
+            {
+                auto& track = doc.tracks[dragKeyTrackIdx];
+                float movedTime = dragKeyStartTime;
+                if (dragKeyOrigIdx >= 0 && dragKeyOrigIdx < (int)track.keyframes.size())
+                    movedTime = track.keyframes[dragKeyOrigIdx].time;
+                doc.sortKeyframes();
+
+                // Re-locate the moved key after sorting so it stays selected.
+                selectedTrackIdx    = dragKeyTrackIdx;
+                selectedKeyframeIdx = -1;
+                for (int i = 0; i < (int)track.keyframes.size(); ++i)
+                {
+                    if (std::abs(track.keyframes[i].time - movedTime) < 0.001f)
+                    {
+                        selectedKeyframeIdx = i;
+                        break;
+                    }
+                }
+            }
+            dragKeyTrackIdx = -1;
+            dragKeyOrigIdx  = -1;
+        }
+    }
 
     if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
     {
-        if (selectedTrackIdx >= 0 && selectedKeyframeIdx >= 0)
-            ImGui::OpenPopup("##KeyframeCtxMenu");
+        bool openedKeyMenu = false;
+        const bool inRows = (mouse.y >= rowsTop && mouse.y <= canvasTL.y + canvasSize.y);
+
+        // Right-click on a keyframe opens the keyframe context menu.
+        if (inRows && mouse.x >= timeX)
+        {
+            for (size_t vi = 0; vi < visibleTrackIndices.size() && !openedKeyMenu; ++vi)
+            {
+                int ti = visibleTrackIndices[vi];
+                if (ti < 0) continue;
+                const auto& track = doc.tracks[ti];
+                float ky = baseRowY + (float)vi * TRACK_ROW_H + TRACK_ROW_H * 0.5f;
+                for (int ki = 0; ki < (int)track.keyframes.size(); ++ki)
+                {
+                    float kx = timeToScreen(track.keyframes[ki].time, timeX, timeW);
+                    float dx = mouse.x - kx, dy = mouse.y - ky;
+                    if (dx * dx + dy * dy <= KEYFRAME_HIT_R * KEYFRAME_HIT_R)
+                    {
+                        selectedTrackIdx    = ti;
+                        selectedKeyframeIdx = ki;
+                        ImGui::OpenPopup("##KeyframeCtxMenu");
+                        openedKeyMenu = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Right-click on a track row (object/UI/property track) opens the
+        // track context menu with a Delete Track option.
+        if (!openedKeyMenu)
+        {
+            bool selectedRow = false;
+            if (inRows)
+            {
+                float relY = mouse.y - rowsTop + timelineScrollY;
+                int rowIdx = (int)floorf(relY / TRACK_ROW_H);
+                if (relY >= 0.0f && rowIdx >= 0 &&
+                    rowIdx < (int)visibleTrackIndices.size())
+                {
+                    int ti = visibleTrackIndices[rowIdx];
+                    if (ti >= 0)
+                    {
+                        selectedTrackIdx    = ti;
+                        selectedKeyframeIdx = -1;
+                        selectedRow = true;
+                    }
+                }
+            }
+            if (selectedRow || (selectedTrackIdx >= 0 && selectedKeyframeIdx < 0))
+                ImGui::OpenPopup("##TrackCtxMenu");
+        }
     }
 
     if (ImGui::BeginPopup("##KeyframeCtxMenu"))
@@ -2034,12 +3237,20 @@ void PanelAnimation::drawTimelineTab()
                 {
                     // UI channels are scalar: the value lives in value.x.
                     ImGui::DragFloat("Value", &kf.value.x, 0.05f);
-                    if (ImGui::IsItemDeactivatedAfterEdit()) doc.dirty = true;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                    {
+                        doc.dirty = true;
+                        lastPreviewTime = -1.0f;
+                    }
                 }
                 else
                 {
                     ImGui::DragFloat3("Value", &kf.value.x, 0.05f);
-                    if (ImGui::IsItemDeactivatedAfterEdit()) doc.dirty = true;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                    {
+                        doc.dirty = true;
+                        lastPreviewTime = -1.0f;
+                    }
                 }
 
                 const char* easingItems[] = {
@@ -2052,6 +3263,9 @@ void PanelAnimation::drawTimelineTab()
                 {
                     kf.easing = (AnimEasing)easingIdx;
                     doc.dirty = true;
+                    // The playhead time did not change, so force the preview to
+                    // re-sample this segment with the new easing.
+                    lastPreviewTime = -1.0f;
                 }
 
                 ImGui::Separator();
@@ -2062,9 +3276,43 @@ void PanelAnimation::drawTimelineTab()
         ImGui::EndPopup();
     }
 
+    if (ImGui::BeginPopup("##TrackCtxMenu"))
+    {
+        if (selectedTrackIdx >= 0 && selectedTrackIdx < (int)doc.tracks.size())
+        {
+            const std::string label = trackDisplayLabel(doc.tracks[selectedTrackIdx]);
+            ImGui::Text("Track: %s", label.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete Track"))
+            {
+                deleteSelectedTrack();
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    // Mouse wheel: scroll track rows vertically. Ctrl+wheel scrolls the
+    // timeline horizontally; Alt+wheel zooms the time axis in/out.
     if (hovered && ImGui::GetIO().MouseWheel != 0.0f)
     {
-        timelineZoom = std::max(0.1f, std::min(10.0f, timelineZoom + ImGui::GetIO().MouseWheel * 0.1f));
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.KeyAlt)
+        {
+            timelineZoom = std::max(0.1f, std::min(10.0f, timelineZoom + io.MouseWheel * 0.1f));
+        }
+        else if (io.KeyCtrl)
+        {
+            const float pps = 100.0f * timelineZoom;
+            const float maxScroll = std::max(0.0f, doc.duration - timeW / pps);
+            timelineScroll -= io.MouseWheel * (60.0f / pps);
+            timelineScroll = std::max(0.0f, std::min(timelineScroll, maxScroll));
+        }
+        else
+        {
+            timelineScrollY -= io.MouseWheel * TRACK_ROW_H * 2.0f;
+            timelineScrollY = std::max(0.0f, std::min(timelineScrollY, maxScrollY));
+        }
     }
 
     if (hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle))
@@ -2130,6 +3378,22 @@ void PanelAnimation::drawKeyframeDiamond(ImDrawList* dl, ImVec2 center, bool sel
         dl->AddCircle(center, r + 2, IM_COL32(255, 255, 100, 255), 0, 2.0f);
 }
 
+void PanelAnimation::drawEndFrameMarker(ImDrawList* dl, float originX, float width,
+                                        float topY, float height) const
+{
+    // The timeline ends at doc.duration: draw a dashed vertical marker so the
+    // last frame is visible even when the timeline is scrolled or zoomed out.
+    const float endX = timeToScreen(doc.duration, originX, width);
+    if (endX < originX || endX > originX + width) return;
+
+    const ImU32 col = IM_COL32(255, 90, 90, 200);
+    for (float y = topY; y < topY + height; y += 10.0f)
+        dl->AddLine({ endX, y }, { endX, std::min(y + 5.0f, topY + height) }, col, 2.0f);
+
+    // "End" tag just left of the marker (clipped by the canvas clip rect).
+    dl->AddText({ endX - 24.0f, topY + 3.0f }, IM_COL32(255, 120, 120, 230), "End");
+}
+
 void PanelAnimation::drawPlaybackCursor(ImDrawList* dl, float cursorX, float topY, float height)
 {
     // The draw list clip rect already trims the cursor at the canvas bounds.
@@ -2169,6 +3433,7 @@ void PanelAnimation::addKeyframeAtCursor()
     const std::string objUuid   = doc.tracks[selectedTrackIdx].objectUuid;
     const std::string objName   = doc.tracks[selectedTrackIdx].objectName;
     const AnimTrackProperty prop = doc.tracks[selectedTrackIdx].property;
+    const std::string propertyPath = doc.tracks[selectedTrackIdx].propertyPath;
     const int widgetId          = doc.tracks[selectedTrackIdx].widgetId;
     const std::string widgetName = doc.tracks[selectedTrackIdx].widgetName;
     if (prop == AnimTrackProperty::Event)
@@ -2226,37 +3491,46 @@ void PanelAnimation::addKeyframeAtCursor()
         return;
     }
 
-    // Prefer the object's live transform so Set Key records the pose the user
+    // Prefer the object's live value so Set Key records the pose/state the user
     // actually sees; fall back to the curve value when the object is gone.
-    kVec3 val = doc.evaluate(objUuid, prop, currentTime);
+    kVec3 val = doc.evaluate(objUuid, prop, currentTime, -1, propertyPath);
     if (kObject* obj = findSceneObject(objUuid))
     {
-        switch (prop)
+        if (prop == AnimTrackProperty::ObjectProperty)
         {
-            case AnimTrackProperty::Position:
-                val = obj->getPosition();
-                break;
-            case AnimTrackProperty::Rotation:
-                val = obj->getRotationEuler(); // degrees, see applyCinematicPreview()
-                break;
-            case AnimTrackProperty::Scale:
-                val = obj->getScale();
-                break;
-            case AnimTrackProperty::LookAt:
-                if (obj->getType() == NODE_TYPE_CAMERA)
-                    val = static_cast<kCamera *>(obj)->getLookAt();
-                break;
-            default:
-                break;
+            kVec3 live;
+            if (getAnimatablePropertyValue(obj, propertyPath, live))
+                val = live;
+        }
+        else
+        {
+            switch (prop)
+            {
+                case AnimTrackProperty::Position:
+                    val = obj->getPosition();
+                    break;
+                case AnimTrackProperty::Rotation:
+                    val = obj->getRotationEuler(); // degrees, see applyCinematicPreview()
+                    break;
+                case AnimTrackProperty::Scale:
+                    val = obj->getScale();
+                    break;
+                case AnimTrackProperty::LookAt:
+                    if (obj->getType() == NODE_TYPE_CAMERA)
+                        val = static_cast<kCamera *>(obj)->getLookAt();
+                    break;
+                default:
+                    break;
+            }
         }
     }
 
-    doc.addKeyframe(objUuid, objName, prop, currentTime, val);
+    doc.addKeyframe(objUuid, objName, prop, currentTime, val, -1, std::string(), propertyPath);
     doc.dirty = true;
     lastPreviewTime = -1.0f;
 
     // Select the keyframe that was just added/updated.
-    if (AnimTrack* track = doc.findTrack(objUuid, prop))
+    if (AnimTrack* track = doc.findTrack(objUuid, prop, -1, propertyPath))
     {
         selectedKeyframeIdx = -1;
         for (int i = 0; i < (int)track->keyframes.size(); ++i)
@@ -2271,7 +3545,10 @@ void PanelAnimation::addKeyframeAtCursor()
 
     char msg[256];
     snprintf(msg, sizeof(msg), "Set Key: %s %s @ %.2fs",
-             objName.c_str(), trackPropName(prop), currentTime);
+             objName.c_str(),
+             (prop == AnimTrackProperty::ObjectProperty && !propertyPath.empty())
+                ? propertyPath.c_str() : trackPropName(prop),
+             currentTime);
     setStatusMessage(msg);
 }
 
@@ -2285,6 +3562,34 @@ void PanelAnimation::deleteSelectedKeyframe()
     selectedKeyframeIdx = -1;
     doc.dirty = true;
     lastPreviewTime = -1.0f;
+}
+
+void PanelAnimation::deleteSelectedTrack()
+{
+    if (selectedTrackIdx < 0 || selectedTrackIdx >= (int)doc.tracks.size()) return;
+
+    const int removedIdx = selectedTrackIdx;
+    doc.tracks.erase(doc.tracks.begin() + removedIdx);
+
+    selectedTrackIdx    = -1;
+    selectedKeyframeIdx = -1;
+    isDraggingKeyframe  = false;
+    dragKeyTrackIdx     = -1;
+    dragKeyOrigIdx      = -1;
+
+    if (graphSelectedTrack == removedIdx)
+    {
+        graphSelectedTrack = -1;
+        graphSelectedKey   = -1;
+    }
+    else if (graphSelectedTrack > removedIdx)
+    {
+        --graphSelectedTrack;
+    }
+
+    doc.dirty = true;
+    lastPreviewTime = -1.0f;
+    setStatusMessage("Deleted track");
 }
 
 // ===========================================================================
@@ -2320,6 +3625,13 @@ void PanelAnimation::drawGraphEditorTab()
         return;
     }
 
+    // Value editor for the selected curve key (same editor as the dopesheet).
+    if (hasSelectedKey())
+    {
+        drawSelectedKeyEditor();
+        ImGui::Separator();
+    }
+
     float selectorW = 180.0f;
     ImGui::BeginChild("##GraphTrackList", { selectorW, avail.y }, true);
 
@@ -2353,6 +3665,9 @@ void PanelAnimation::drawGraphEditorTab()
     dl->AddRectFilled(canvasTL, canvasTL + canvasSize, IM_COL32(25, 25, 30, 255));
 
     drawGraphGrid(dl, canvasTL, canvasSize);
+
+    // End-of-cinematic marker: vertical line at the last frame (doc.duration).
+    drawEndFrameMarker(dl, canvasTL.x, canvasSize.x, canvasTL.y, canvasSize.y);
 
     if (graphSelectedTrack >= 0 && graphSelectedTrack < (int)doc.tracks.size())
     {
@@ -2448,6 +3763,7 @@ void PanelAnimation::drawGraphEditorTab()
             }
 
             doc.dirty = true;
+            lastPreviewTime = -1.0f;
             doc.sortKeyframes();
         }
     }
@@ -2480,6 +3796,7 @@ void PanelAnimation::drawGraphEditorTab()
                 track.keyframes.erase(track.keyframes.begin() + graphSelectedKey);
                 graphSelectedKey = -1;
                 doc.dirty = true;
+                lastPreviewTime = -1.0f;
             }
         }
     }
@@ -2543,8 +3860,8 @@ void PanelAnimation::drawGraphCurve(ImDrawList* dl, const AnimTrack& track,
         float t0 = (float)i / segments * doc.duration;
         float t1 = (float)(i + 1) / segments * doc.duration;
 
-        kVec3 v0 = doc.evaluate(track.objectUuid, track.property, t0, track.widgetId);
-        kVec3 v1 = doc.evaluate(track.objectUuid, track.property, t1, track.widgetId);
+        kVec3 v0 = doc.evaluate(track.objectUuid, track.property, t0, track.widgetId, track.propertyPath);
+        kVec3 v1 = doc.evaluate(track.objectUuid, track.property, t1, track.widgetId, track.propertyPath);
 
         float val0 = (channel == 0) ? v0.x : (channel == 1) ? v0.y : v0.z;
         float val1 = (channel == 0) ? v1.x : (channel == 1) ? v1.y : v1.z;

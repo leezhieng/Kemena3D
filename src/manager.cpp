@@ -1350,6 +1350,28 @@ void Manager::checkAssetChange()
                 fileUuid = uuid;
                 fileType = info.type;
 
+                // Legacy projects recorded .cinematic files with the generic
+                // "animation" type, but the Cinematic asset picker ("Select
+                // Cinematic") and the script cinematic-reference drop target
+                // only list type == "cinematic". Heal the stale entry in place
+                // (fileMap + assets.json) so existing projects find their
+                // cinematics without deleting assets.json.
+                if (info.type == "animation" &&
+                    p.path().extension() == ".cinematic")
+                {
+                    info.type = "cinematic";
+                    fileType = "cinematic";
+                    anyChanges = true;
+                    for (auto &entry : j["files"])
+                    {
+                        if (entry["uuid"] == uuid)
+                        {
+                            entry["type"] = "cinematic";
+                            break;
+                        }
+                    }
+                }
+
                 // Different checksum
                 if (info.checksum != checksum)
                 {
@@ -1965,7 +1987,7 @@ kString Manager::checkAssetType(const fs::path &p)
     else if (ext == ".animation")
         return "animation";
     else if (ext == ".cinematic")
-        return "animation";
+        return "cinematic"; // dedicated type: the cinematic pickers filter on it
     else if (ext == ".ui")
         return "ui";
     else if (ext == ".inst")
@@ -6381,6 +6403,7 @@ void Manager::createNewGui()
     panel["anchor"] = 0;
     panel["rotation"] = 0.0f; panel["scale"] = 1.0f;
     panel["shearX"] = 0.0f; panel["shearY"] = 0.0f;
+    panel["tiltX"] = 0.0f; panel["tiltY"] = 0.0f; panel["tiltZ"] = 0.0f;
     panel["opacity"] = 1.0f;
     panel["visible"] = true; panel["interactable"] = true;
     panel["color"] = nlohmann::json::array({ 0.0f, 0.0f, 0.0f, 0.0f });
@@ -6408,6 +6431,7 @@ void Manager::createNewGui()
     title["anchor"] = 1; // Top
     title["rotation"] = 0.0f; title["scale"] = 1.0f;
     title["shearX"] = 0.0f; title["shearY"] = 0.0f;
+    title["tiltX"] = 0.0f; title["tiltY"] = 0.0f; title["tiltZ"] = 0.0f;
     title["opacity"] = 1.0f;
     title["visible"] = true; title["interactable"] = true;
     title["color"] = nlohmann::json::array({ 0.2f, 0.22f, 0.26f, 1.0f });
@@ -11353,9 +11377,15 @@ void Manager::refreshParticleAsset(const kString &particleAssetUuid)
     if (touchedAny)
     {
         // Restart a running simulation so the scene shows the new effect now.
-        if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
+        // A running simulation is either Play mode or the Cinematic editor's
+        // isolated preview (which steps the world's particle system too), so
+        // gate on the world rather than on the play state. Clearing the manager
+        // drops the emitters built from the previous descriptors first —
+        // otherwise the refreshed descriptors could register alongside them and
+        // the scene would show the effect twice.
+        if (kWorld *w = getWorld())
         {
-            if (kWorld *w = getWorld())
+            if (w->getParticlesRunning())
             {
                 w->stopParticles();
                 w->startParticles();

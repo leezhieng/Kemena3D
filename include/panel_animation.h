@@ -75,7 +75,8 @@ enum class AnimTrackProperty
     UiScale,    ///< Uniform widget scale.
     UiRotation, ///< Widget rotation in degrees.
     UiOpacity,  ///< Widget opacity (0..1), multiplies the subtree.
-    UiFrame     ///< Image flipbook spritesheet frame (0 .. columns*rows-1).
+    UiFrame,    ///< Image flipbook spritesheet frame (0 .. columns*rows-1).
+    ObjectProperty ///< Any animatable object/component variable (see propertyPath).
 };
 
 /** @brief True for the UI widget channels (UiX..UiOpacity). */
@@ -127,6 +128,7 @@ struct AnimTrack
     std::string          objectUuid;       ///< Scene object UUID (or "self").
     std::string          objectName;       ///< Display name.
     AnimTrackProperty    property   = AnimTrackProperty::Position;
+    std::string          propertyPath;     ///< ObjectProperty: canonical variable path (e.g. "Light.Power").
     int                  widgetId   = -1;  ///< UI track: target widget id in the object's .ui layout.
     std::string          widgetName;       ///< UI track: widget display name.
     std::vector<AnimKeyframe> keyframes;   ///< Sorted by time.
@@ -178,23 +180,26 @@ struct AnimationDoc
     /** @brief Add a keyframe to a track (creates track if needed). */
     void addKeyframe(const std::string& objUuid, const std::string& objName,
                      AnimTrackProperty prop, float time, kVec3 value,
-                     int widgetId = -1, const std::string& widgetName = {});
+                     int widgetId = -1, const std::string& widgetName = {},
+                     const std::string& customProp = {});
 
     /** @brief Remove a keyframe from a track at the given time. */
     void removeKeyframe(const std::string& objUuid, AnimTrackProperty prop, float time,
-                        int widgetId = -1);
+                        int widgetId = -1, const std::string& customProp = {});
 
     /**
      * @brief Get a track by object UUID and property, or nullptr.
      *
      * UI widget tracks are additionally keyed by @p widgetId so several widgets
-     * of the same layout can animate the same channel independently.
+     * of the same layout can animate the same channel independently. Object
+     * property tracks are keyed by @p customProp when @p prop is ObjectProperty.
      */
-    AnimTrack* findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId = -1);
+    AnimTrack* findTrack(const std::string& objUuid, AnimTrackProperty prop, int widgetId = -1,
+                         const std::string& customProp = {});
 
     /** @brief Get interpolated value at a given time (for preview). */
     kVec3 evaluate(const std::string& objUuid, AnimTrackProperty prop, float time,
-                   int widgetId = -1) const;
+                   int widgetId = -1, const std::string& customProp = {}) const;
 
     /** @brief Get sorted unique object UUIDs used in tracks. */
     std::vector<std::string> getTrackObjects() const;
@@ -284,6 +289,48 @@ public:
      */
     void setCinematicEditing(bool enabled);
 
+    // -----------------------------------------------------------------------
+    // Selected keyframe value editing
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Description of the track / keyframe currently selected in the editor.
+     *
+     * Drives the value strip above the timeline and the "Cinematic Keyframe"
+     * form the Inspector renders while the Cinematic editor is focused. UI
+     * widget tracks have no gizmo in the viewport, so this is the only place
+     * their animated variable can be set.
+     */
+    struct SelectedKeyInfo
+    {
+        bool        valid     = false; ///< A non-event track is selected.
+        bool        hasKey    = false; ///< A keyframe (not just the track row) is selected.
+        bool        scalar    = false; ///< Single-component value carried in value.x.
+        bool        integer   = false; ///< Value is an integer (spritesheet frame).
+        std::string trackLabel;        ///< e.g. "Button UI X" / "Player Pos".
+        std::string propertyLabel;     ///< e.g. "UiX" / "Position" / "Light.Power".
+        float       time  = 0.0f;      ///< Selected key time, or the cursor when no key is selected.
+        kVec3       value = {0,0,0};   ///< Selected key value, or the value sampled at the cursor.
+    };
+
+    /** @brief Describes the selected track/keyframe (false when nothing editable is selected). */
+    bool getSelectedKeyInfo(SelectedKeyInfo& out) const;
+
+    /** @brief Whether a non-event track (or keyframe) is selected and can be edited. */
+    bool hasSelectedKey() const;
+
+    /**
+     * @brief Writes @p value to the selected keyframe, or keys it at the timeline
+     *        cursor when only the track is selected (empty or key-less selection).
+     */
+    bool setSelectedKeyValue(const kVec3& value);
+
+    /** @brief Writes a keyframe carrying @p value at the timeline cursor and selects it. */
+    bool keySelectedTrackAtCursor(const kVec3& value);
+
+    /** @brief Draws the "Cinematic Keyframe" form in the Inspector panel. */
+    void drawSelectedInspector();
+
 private:
     kGuiManager* gui     = nullptr;
     Manager*     manager = nullptr;
@@ -305,16 +352,28 @@ private:
     // -----------------------------------------------------------------------
     // Timeline state
     // -----------------------------------------------------------------------
-    float timelineZoom   = 1.0f;  ///< Horizontal zoom.
-    float timelineScroll = 0.0f;  ///< Horizontal scroll offset in seconds.
-    float currentTime    = 0.0f;  ///< Current playback cursor position.
-    bool  isPlaying      = false;
-    bool  isDraggingTime = false;
-    bool  loopPlayback   = true;
+    float timelineZoom    = 1.0f;  ///< Horizontal zoom.
+    float timelineScroll  = 0.0f;  ///< Horizontal scroll offset in seconds.
+    float timelineScrollY = 0.0f;  ///< Vertical scroll offset in pixels (track rows).
+    float currentTime     = 0.0f;  ///< Current playback cursor position.
+    bool  isPlaying       = false;
+    bool  isDraggingTime  = false;
+    bool  loopPlayback    = true;
 
     // Selected keyframe for editing
     int    selectedTrackIdx   = -1;
     int    selectedKeyframeIdx = -1;
+
+    // Keyframe drag (dopesheet): move the selected key along the timeline.
+    bool  isDraggingKeyframe = false;
+    int   dragKeyTrackIdx    = -1;
+    int   dragKeyOrigIdx     = -1;
+    float dragKeyStartTime   = 0.0f;
+
+    // Deferred "which variable to animate" picker (second stage of Add Object Track).
+    bool        requestObjectPropertyPicker = false;
+    std::string pendingObjectUuid;
+    std::string pendingObjectName;
 
     // Last time the cinematic pose was pushed into the scene. Used so scrubbing
     // and playback pose the scene, while gizmo edits are not immediately
@@ -343,6 +402,10 @@ private:
     bool showEventTracks    = true;
     bool showUiTracks       = true;
     bool showAudioTracks    = true;
+    bool showObjectPropertyTracks = true;
+
+    // Unified undo/redo: last committed document snapshot (shared Manager::undoRedo).
+    std::string undoBaselineJson;
 
     // -----------------------------------------------------------------------
     // Graph (curve) editor state
@@ -382,6 +445,10 @@ private:
     void drawKeyframeDiamond(ImDrawList* dl, ImVec2 center, bool selected, ImU32 color);
     void drawPlaybackCursor(ImDrawList* dl, float cursorX, float topY, float height);
 
+    /** @brief Draws the end-of-cinematic marker (vertical line at doc.duration). */
+    void drawEndFrameMarker(ImDrawList* dl, float originX, float width,
+                            float topY, float height) const;
+
     // Graph editor sub-drawing
     void drawGraphGrid(ImDrawList* dl, ImVec2 origin, ImVec2 size);
     void drawGraphCurve(ImDrawList* dl, const AnimTrack& track, ImVec2 origin, ImVec2 size, int channel);
@@ -397,7 +464,13 @@ private:
     void saveDocAs();
     void loadDoc(const std::string& path);
 
-    /** @brief Add a scene object track by picking from the scene or entering UUID. */
+    /** @brief Push pending cinematic document edits onto the shared undo history. */
+    void syncUndoSnapshot();
+
+    /** @brief Apply a serialized document snapshot (undo/redo callback). */
+    void applyDocSnapshot(const std::string& jsonText);
+
+    /** @brief Add a scene object track by picking from the scene. */
     void promptAddObjectTrack();
 
     /** @brief Add a UI widget track by picking a .ui scene object and one of its widgets. */
@@ -405,6 +478,9 @@ private:
 
     /** @brief Create Position/Rotation/Scale tracks for a scene object and select them. */
     void addDefaultTracksForObject(kObject* obj);
+
+    /** @brief Create a single track for one animatable variable of @p obj. */
+    void addPropertyTrackForObject(kObject* obj, const std::string& propertyPath);
 
     /** @brief Create X/Y/Scale/Rotation/Opacity UI tracks for a widget and select the first. */
     void addDefaultTracksForUiWidget(const kString& uiObjectUuid, const kString& objectName,
@@ -427,6 +503,18 @@ private:
 
     /** @brief Delete the selected keyframe. */
     void deleteSelectedKeyframe();
+
+    /** @brief Resolves the active (track, keyframe) selection; the key index may be -1. */
+    bool getActiveTrackKeySelection(int& trackIdx, int& keyIdx) const;
+
+    /** @brief Value shown for the selected track/key (key value, cursor sample or authored value). */
+    kVec3 sampleSelectedTrackValue(const AnimTrack& track, int keyIdx) const;
+
+    /** @brief Draws the "Selected Key" value strip above the dopesheet canvas. */
+    void drawSelectedKeyEditor();
+
+    /** @brief Delete the currently selected track (object / UI / property track). */
+    void deleteSelectedTrack();
 
     /** @brief Scan the scene for objects to offer in the add-track dialog. */
     std::vector<kObject*> getSceneObjects() const;

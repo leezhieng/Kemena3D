@@ -521,15 +521,25 @@ void PanelWorld::draw(bool &isOpened, kRenderer *renderer, kCamera *editorCamera
         bool modifiersDown = ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift;
 
         // Robustness: `hovered` and `focused` can both be false while the mouse is
-        // physically over the viewport (another window stealing focus is enough),
-        // which silently disabled every brush. Fall back to a rectangle test so a
-        // stroke lands whenever the cursor is over the panel.
+        // physically over the viewport (an active item or popup blocking it is
+        // enough), which silently disabled every brush. Fall back to a rectangle
+        // test — but only when ImGui still considers the viewport hoverable: a
+        // floating editor panel covering the viewport (Ingame UI, asset preview,
+        // ...) must NOT make the viewport look hovered, because the raw input
+        // handlers key off `hovered` and would then pick 3D objects (changing the
+        // Hierarchy selection) whenever that panel is clicked.
         if (!hovered && !focused)
         {
-            kVec2 m = gui->getMousePos();
-            if (m.x >= panelPos.x && m.x <= panelPos.x + panelSize.x &&
-                m.y >= panelPos.y && m.y <= panelPos.y + panelSize.y)
-                hovered = true;
+            const ImGuiHoveredFlags allowBlocked = (ImGuiHoveredFlags)(
+                ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+            if (ImGui::IsWindowHovered(allowBlocked))
+            {
+                kVec2 m = gui->getMousePos();
+                if (m.x >= panelPos.x && m.x <= panelPos.x + panelSize.x &&
+                    m.y >= panelPos.y && m.y <= panelPos.y + panelSize.y)
+                    hovered = true;
+            }
         }
 
         // When in sculpt or paint mode, block object picking so the user

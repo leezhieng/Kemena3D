@@ -49,6 +49,16 @@ public:
 	bool focused = false;
 
 private:
+	/**
+	 * @brief True when the previous frame showed the Ingame UI widget form.
+	 *
+	 * While the Inspector itself owns focus (the user is typing/dragging a widget
+	 * property) the widget form stays pinned: clicking inside the Inspector must
+	 * not flip the content over to a scene object just because another panel's
+	 * selection changed in the background.
+	 */
+	bool lastShowedGuiWidget = false;
+
 	// Scene object type icons
 	ImTextureRef iconObjMesh = nullptr;	   ///< Icon for mesh scene objects.
 	ImTextureRef iconObjLight = nullptr;   ///< Icon for light scene objects.

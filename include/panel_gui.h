@@ -108,34 +108,47 @@ using GuiTextureResolver = std::function<GuiTextureInfo(const std::string& asset
 using GuiSoundPlayer = std::function<void(const std::string& audioAssetUuid)>;
 
 /**
- * @brief 2D affine transform used to rotate/scale/shear a widget's rendered subtree.
+ * @brief 3x3 homogeneous 2D transform used to rotate/scale/shear/tilt a widget's subtree.
  *
- * Stored row-major as `x' = m[0]*x + m[1]*y + m[2]` and
- * `y' = m[3]*x + m[4]*y + m[5]`, which keeps composition and inversion trivial.
- * A widget's own transform is applied about its rectangle centre so rotation,
- * scale and shear never move the widget's authored anchor position.
+ * Stored row-major as
+ *   x' = (m[0]*x + m[1]*y + m[2]) / w
+ *   y' = (m[3]*x + m[4]*y + m[5]) / w
+ *   w  =  m[6]*x + m[7]*y + m[8]
+ * A pure 2D transform keeps the bottom row at (0, 0, 1); tilting a widget out of
+ * the screen plane fills it in, which yields a perspective divide. A widget's
+ * own transform is applied about its rectangle centre so rotation, scale, shear
+ * and tilt never move the widget's authored anchor position.
  */
 struct GuiAffine
 {
-    float m[6] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    float m[9] = { 1.0f, 0.0f, 0.0f,
+                   0.0f, 1.0f, 0.0f,
+                   0.0f, 0.0f, 1.0f };
 
     /** @brief Build a scale-then-rotate transform about @p pivot. */
     static GuiAffine fromRotScale(ImVec2 pivot, float scale, float rotationDeg);
 
     /**
-     * @brief Build a shear -> scale -> rotate transform about @p pivot.
+     * @brief Build a tilt -> shear -> scale -> rotate transform about @p pivot.
      *
-     * The linear part is `R(rotationDeg) * scale * K(shearXDeg, shearYDeg)` with
-     * the shear matrix `[[1, tan(shearX)], [tan(shearY), 1]]`. Shear angles are
-     * clamped just short of ±90° so the tangent stays finite.
+     * The in-plane part is `R(rotationDeg) * scale * K(shearXDeg, shearYDeg)`
+     * with the shear matrix `[[1, tan(shearX)], [tan(shearY), 1]]`; shear angles
+     * are clamped just short of ±90° so the tangent stays finite.
+     *
+     * The tilt angles rotate the widget about the pivot's X / Y / Z axes in 3D
+     * (degrees) and the result is projected with a perspective divide, so the
+     * widget visibly tips in depth instead of just being squashed. All three
+     * default to 0, which reduces the result to the plain 2D affine transform.
      */
     static GuiAffine fromTransform(ImVec2 pivot, float scale, float rotationDeg,
-                                   float shearXDeg, float shearYDeg);
+                                   float shearXDeg, float shearYDeg,
+                                   float tiltXDeg = 0.0f, float tiltYDeg = 0.0f,
+                                   float tiltZDeg = 0.0f);
 
     /** @brief Compose transforms; the result applies @p rhs first, then `*this`. */
     GuiAffine compose(const GuiAffine& rhs) const;
 
-    /** @brief Apply the transform to a point. */
+    /** @brief Apply the transform to a point (perspective divide included). */
     ImVec2 transform(ImVec2 p) const;
 
     /** @brief Inverse transform (identity when the matrix is singular). */
@@ -239,6 +252,9 @@ struct GuiWidget
     float scale    = 1.0f;   ///< Uniform content/local scale.
     float shearX   = 0.0f;   ///< Horizontal shear/skew in degrees (children follow).
     float shearY   = 0.0f;   ///< Vertical shear/skew in degrees (children follow).
+    float tiltX    = 0.0f;   ///< Tilt about the X axis in degrees (3D, perspective).
+    float tiltY    = 0.0f;   ///< Tilt about the Y axis in degrees (3D, perspective).
+    float tiltZ    = 0.0f;   ///< Tilt about the Z axis in degrees (spin in the widget plane).
     float opacity  = 1.0f;   ///< Opacity override multiplying this widget and all children.
     int   order    = 0;      ///< Draw order among siblings (higher renders in front).
     bool  visible  = true;   ///< Hidden widgets are skipped in the preview.
