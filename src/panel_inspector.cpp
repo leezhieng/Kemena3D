@@ -3952,6 +3952,11 @@ namespace
 
         static const std::string kTypes[] = {
             "kAnimator@", "kAudioSource@", "kMaterial@", "kObject@",
+            // UI widget handles generated for "UI -> Text / Image / Panel ..."
+            // variables.
+            "kUiText@", "kUiImage@", "kUiPanel@", "kUiButton@", "kUiSpacer@",
+            "kUiLine@", "kUiScrollView@", "kUiProgressBar@", "kUiToggle@",
+            "kUiSlider@", "kUiInputField@", "kUiParticle@",
             "kVec3", "string", "bool", "float", "int",
         };
 
@@ -5164,6 +5169,88 @@ static void drawScriptsSection(kGuiManager *gui, kObject *obj, Manager *manager,
                                     }
                                 }
                                 ImGui::EndDragDropTarget();
+                            }
+                        }
+                        else if (decl.typeName.rfind("kUi", 0) == 0 &&
+                                 !decl.typeName.empty() && decl.typeName.back() == '@')
+                        {
+                            // UI widget handle: bind the scene object that displays
+                            // a .ui layout (stored in valueStr) plus the widget id
+                            // inside it (stored in valueFloat[0]).
+                            const std::string objUuid = binding->valueStr;
+                            std::string objLabel = "(select UI object)";
+                            if (kObject *uiObj = manager->findObjectByUuid(objUuid))
+                                objLabel = uiObj->getName();
+
+                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 24.0f);
+                            if (ImGui::BeginCombo("##uiobj", objLabel.c_str()))
+                            {
+                                for (const auto &kv : manager->getObjectUiAssets())
+                                {
+                                    kObject *o = manager->findObjectByUuid(kv.first);
+                                    if (!o)
+                                        continue;
+                                    const bool sel = (kv.first == binding->valueStr);
+                                    if (ImGui::Selectable(o->getName().c_str(), sel))
+                                    {
+                                        binding->valueStr = kv.first;
+                                        binding->assigned = true;
+                                        manager->projectSaved = false;
+                                    }
+                                    if (sel)
+                                        ImGui::SetItemDefaultFocus();
+                                }
+                                ImGui::EndCombo();
+                            }
+
+                            // Widget picker: list the selected object's .ui widgets
+                            // so the user picks by name instead of typing an id.
+                            if (kObject *uiObj = manager->findObjectByUuid(objUuid))
+                            {
+                                const kString assetUuid = manager->getObjectUiAsset(uiObj->getUuid());
+                                auto layout = manager->getGuiLayoutForAsset(assetUuid);
+                                const int wid = (int)binding->valueFloat[0];
+
+                                std::string wLabel = "(select widget)";
+                                if (layout)
+                                {
+                                    for (const auto &w : layout->widgets)
+                                    {
+                                        if (w.id == wid)
+                                        {
+                                            wLabel = w.name + "  #" + std::to_string(w.id);
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 24.0f);
+                                if (ImGui::BeginCombo("##uiwidget", wLabel.c_str()))
+                                {
+                                    if (layout)
+                                    {
+                                        for (const auto &w : layout->widgets)
+                                        {
+                                            const bool sel = (w.id == wid);
+                                            const std::string label =
+                                                w.name + "  #" + std::to_string(w.id) +
+                                                "  (" + guiWidgetTypeName(w.type) + ")";
+                                            if (ImGui::Selectable(label.c_str(), sel))
+                                            {
+                                                binding->valueFloat[0] = (float)w.id;
+                                                binding->assigned = true;
+                                                manager->projectSaved = false;
+                                            }
+                                            if (sel)
+                                                ImGui::SetItemDefaultFocus();
+                                        }
+                                    }
+                                    ImGui::EndCombo();
+                                }
+                            }
+                            else
+                            {
+                                ImGui::TextDisabled("Pick a UI object first");
                             }
                         }
                         else

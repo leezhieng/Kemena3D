@@ -1157,27 +1157,9 @@ void PanelProject::drawThumbnailNode(const Node& currentDir)
 		{
 			if (ImGui::BeginMenu("Create"))
 			{
-				if (ImGui::MenuItem("Folder"))
-					{ manager->createNewFolder();     needRefreshList = true; }
-				if (ImGui::MenuItem("Shader"))
-					{ manager->createNewShader();     needRefreshList = true; }
-				if (ImGui::MenuItem("Raw Shader"))
-					{ manager->createNewRawShader();  needRefreshList = true; }
-				if (ImGui::MenuItem("Material"))
-					{ manager->createNewMaterial();   needRefreshList = true; }
-				if (ImGui::MenuItem("Volume Material"))
-					{ manager->createNewVolumeMaterial(); needRefreshList = true; }
-				if (ImGui::MenuItem("Script"))
-					{ manager->createNewScript();     needRefreshList = true; }
-				if (ImGui::MenuItem("Logic Graph"))
-					{ manager->createNewLogicGraph(); needRefreshList = true; }
-				ImGui::Separator();
-				if (ImGui::MenuItem("Animator"))
-					{ manager->createNewAnimator();   needRefreshList = true; }
-				if (ImGui::MenuItem("Cinematic"))
-					{ manager->createNewAnimation();  needRefreshList = true; }
-				if (ImGui::MenuItem("UI"))
-					{ manager->createNewGui();        needRefreshList = true; }
+				// Same asset types as the top Assets > Create menu.
+				if (manager->drawAssetCreateMenuItems())
+					needRefreshList = true;
 				ImGui::EndMenu();
 			}
 			ImGui::Separator();

@@ -86,6 +86,11 @@ namespace
             case kScriptNodeType::SetCinematicTime:
             case kScriptNodeType::SetCinematicSpeed:
             case kScriptNodeType::SetCursor:
+            case kScriptNodeType::ExitGame:
+            case kScriptNodeType::OpenWorld:
+            case kScriptNodeType::MergeWorld:
+            case kScriptNodeType::ClearWorld:
+            case kScriptNodeType::ClearScene:
             case kScriptNodeType::MoveCharacter:   return NodeCategory::Action;
             case kScriptNodeType::GetSelf:
             case kScriptNodeType::GetPosition:
@@ -113,6 +118,10 @@ namespace
             case kScriptNodeType::GetCinematicTime:
             case kScriptNodeType::IsCinematicPlaying:
             case kScriptNodeType::GetCinematicSpeed:
+            case kScriptNodeType::GetWorldLoadProgress:
+            case kScriptNodeType::IsWorldLoading:
+            case kScriptNodeType::GetScene:
+            case kScriptNodeType::GetWorld:
             case kScriptNodeType::IsPhysicsActive: return NodeCategory::Getter;
             case kScriptNodeType::LiteralFloat:
             case kScriptNodeType::LiteralBool:
@@ -148,6 +157,7 @@ namespace
             case kScriptPinType::Vec3:   return IM_COL32(150, 150, 232, 255);
             case kScriptPinType::Object: return IM_COL32(224, 200, 120, 255);
             case kScriptPinType::Cinematic: return IM_COL32(226, 124, 200, 255);
+            case kScriptPinType::UiWidget: return IM_COL32(112, 200, 222, 255);
             default:                     return IM_COL32(200, 200, 200, 255);
         }
     }
@@ -583,9 +593,13 @@ void PanelLogicGraph::drawToolbar()
 
 void PanelLogicGraph::drawVariablesPanel()
 {
+    // Type categories shown in the type combo. Entries 0..9 line up with the
+    // kScriptVarType values Int..Cinematic; the trailing "ui" entry is a
+    // category that fans out to the per-widget UI variable types through a
+    // second combo below it (so a variable selects "UI -> Text / Image / ...").
     static const char *varTypeNames[] = {
         "int", "float", "bool", "vector3", "string",
-        "object", "animator", "audio source", "material", "cinematic",
+        "object", "animator", "audio source", "material", "cinematic", "ui",
     };
 
     ImGui::BeginChild("##scriptvars", ImVec2(variablesPanelWidth, 0.0f), true);
@@ -665,12 +679,46 @@ void PanelLogicGraph::drawVariablesPanel()
                 // --- Type ---
                 ImGui::TableSetColumnIndex(1);
                 {
-                    int vt = (int)v.type;
+                    const int uiCategory = (int)IM_ARRAYSIZE(varTypeNames) - 1;
+                    int vt = kScriptVarTypeIsUi(v.type) ? uiCategory : (int)v.type;
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     if (ImGui::Combo("##type", &vt, varTypeNames, IM_ARRAYSIZE(varTypeNames)))
                     {
-                        v.type = (kScriptVarType)vt;
+                        if (vt == uiCategory)
+                        {
+                            // Enter the UI category: keep the widget kind when
+                            // already a UI variable, otherwise start at Text.
+                            if (!kScriptVarTypeIsUi(v.type))
+                            {
+                                v.type = kScriptUiVarTypes().front();
+                                v.defInt = -1; // widget id default (none)
+                            }
+                        }
+                        else
+                        {
+                            v.type = (kScriptVarType)vt;
+                        }
                         graph.dirty = true;
+                    }
+                    if (kScriptVarTypeIsUi(v.type))
+                    {
+                        // Second-level selector: which UI widget kind.
+                        ImGui::SetNextItemWidth(-FLT_MIN);
+                        if (ImGui::BeginCombo("##uikind", kScriptVarTypeUiKindName(v.type)))
+                        {
+                            for (kScriptVarType uit : kScriptUiVarTypes())
+                            {
+                                const bool sel = (uit == v.type);
+                                if (ImGui::Selectable(kScriptVarTypeUiKindName(uit), sel))
+                                {
+                                    v.type = uit;
+                                    graph.dirty = true;
+                                }
+                                if (sel)
+                                    ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
                     }
                 }
 
@@ -730,6 +778,28 @@ void PanelLogicGraph::drawVariablesPanel()
                             ImGui::SetTooltip("%s", v.defStr.empty()
                                                         ? "Pick a .cinematic asset from the project"
                                                         : v.defStr.c_str());
+                        break;
+                    }
+                    case kScriptVarType::UiText:
+                    case kScriptVarType::UiImage:
+                    case kScriptVarType::UiPanel:
+                    case kScriptVarType::UiButton:
+                    case kScriptVarType::UiSpacer:
+                    case kScriptVarType::UiLine:
+                    case kScriptVarType::UiScrollView:
+                    case kScriptVarType::UiProgressBar:
+                    case kScriptVarType::UiToggle:
+                    case kScriptVarType::UiSlider:
+                    case kScriptVarType::UiInputField:
+                    case kScriptVarType::UiParticle:
+                    {
+                        // UI variables reference a widget inside the object's
+                        // .ui layout; the default is its widget id (-1 = none).
+                        ImGui::SetNextItemWidth(-FLT_MIN);
+                        if (ImGui::DragInt("##def", &v.defInt, 0.1f, -1, 99999))
+                            graph.dirty = true;
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("Default widget id inside the object's .ui layout (-1 = none)");
                         break;
                     }
                     default:
@@ -916,15 +986,21 @@ void PanelLogicGraph::drawNode(ImDrawList *dl, kScriptGraphNode &node, ImVec2 or
                 }
                 else
                 {
-                    char buf[128];
+                    char buf[256];
                     strncpy_s(buf, sizeof(buf), p.defStr.c_str(), _TRUNCATE);
                     buf[sizeof(buf) - 1] = '\0';
-                    ImGui::SetNextItemWidth(78.0f * z);
+                    // World paths are longer than a typical pin value, give the
+                    // Open World / Merge World Path pins more room.
+                    const bool worldPath = (node.type == kScriptNodeType::OpenWorld ||
+                                            node.type == kScriptNodeType::MergeWorld);
+                    ImGui::SetNextItemWidth((worldPath ? 130.0f : 78.0f) * z);
                     if (ImGui::InputText("##d", buf, sizeof(buf)))
                     {
                         p.defStr = buf;
                         graph.dirty = true;
                     }
+                    if (worldPath && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Path to the .world file, e.g. Assets/Worlds/Town.world");
                 }
             }
             else if (p.type == kScriptPinType::Cinematic)
@@ -947,6 +1023,16 @@ void PanelLogicGraph::drawNode(ImDrawList *dl, kScriptGraphNode &node, ImVec2 or
                     ImGui::SetTooltip("%s", p.defStr.empty()
                                                 ? "Pick a .cinematic asset from the project"
                                                 : p.defStr.c_str());
+            }
+            else if (p.type == kScriptPinType::UiWidget)
+            {
+                // Unconnected UI widget input: default is a widget id inside the
+                // object's .ui layout (-1 = none).
+                ImGui::SetNextItemWidth(64.0f * z);
+                if (ImGui::DragInt("##d", &p.defInt, 0.1f, -1, 99999))
+                    graph.dirty = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Widget id inside the object's .ui layout (-1 = none)");
             }
             ImGui::PopID();
         }
@@ -1405,6 +1491,17 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
     static const Entry cursorActions[] = {
         {"Set Cursor", kScriptNodeType::SetCursor},
     };
+    static const Entry worldActions[] = {
+        {"Exit Game", kScriptNodeType::ExitGame},
+        {"Open World", kScriptNodeType::OpenWorld},
+        {"Merge World", kScriptNodeType::MergeWorld},
+        {"Clear World", kScriptNodeType::ClearWorld},
+        {"Clear Scene", kScriptNodeType::ClearScene},
+        {"Get World Load Progress", kScriptNodeType::GetWorldLoadProgress},
+        {"Is World Loading", kScriptNodeType::IsWorldLoading},
+        {"Get Scene", kScriptNodeType::GetScene},
+        {"Get World", kScriptNodeType::GetWorld},
+    };
     static const Entry physics[] = {
         {"Get Physics Object", kScriptNodeType::GetPhysicsObject},
         {"Apply Force", kScriptNodeType::ApplyForce},
@@ -1473,6 +1570,7 @@ void PanelLogicGraph::drawAddNodeMenu(ImVec2 spawn)
     submenu("Animation", animation, IM_ARRAYSIZE(animation));
     submenu("Cinematic", cinematic, IM_ARRAYSIZE(cinematic));
     submenu("Cursor",   cursorActions, IM_ARRAYSIZE(cursorActions));
+    submenu("World",    worldActions, IM_ARRAYSIZE(worldActions));
     submenu("Physics",  physics, IM_ARRAYSIZE(physics));
     submenu("Values",   values,  IM_ARRAYSIZE(values));
     submenu("Math/Logic", math,  IM_ARRAYSIZE(math));

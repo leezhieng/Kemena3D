@@ -1926,6 +1926,163 @@ void Manager::resetToFreshWorld()
     std::cout << "New world created." << std::endl;
 }
 
+void Manager::clearActiveSceneObjects()
+{
+    kScene *s = getCreationScene();
+    if (!s || !s->getRootNode())
+        return;
+
+    // A running game drives the very objects that are about to be deleted.
+    if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
+        panelGame->pressStop();
+
+    stopAnimators();
+    clearAllNavMeshes();
+
+    // Terrain tiles own the mesh they registered in the scene; release the
+    // terrain manager before the scene objects go away (same reasoning as
+    // clearWorld()).
+    if (terrainManager)
+    {
+        terrainManager->clear();
+        delete terrainManager;
+        terrainManager = nullptr;
+    }
+
+    const std::vector<kObject *> kids = s->getRootNode()->getChildren();
+    for (kObject *child : kids)
+    {
+        if (!child)
+            continue;
+        switch (child->getType())
+        {
+            case NODE_TYPE_LIGHT:
+                s->removeLight(static_cast<kLight *>(child));
+                break;
+            case NODE_TYPE_MESH:
+                s->removeMesh(static_cast<kMesh *>(child));
+                break;
+            default:
+                // Cameras are unregistered from the world by deleteObjectRecursive.
+                s->removeObject(child);
+                break;
+        }
+        deleteObjectRecursive(child);
+    }
+    s->getRootNode()->getChildren().clear();
+
+    selectedObject = nullptr;
+    selectedScene = nullptr;
+    selectedObjects.clear();
+    defaultGameCamera = nullptr;
+    clearObjectUiAssets();
+    clearObjectParticleAssets();
+    undoRedo.clear();
+
+    if (renderer)
+        renderer->setOctreeDirty();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+
+    projectSaved = false;
+    refreshWindowTitle();
+}
+
+bool Manager::mergeWorldFile(const kString &path)
+{
+    if (!world)
+        return false;
+
+    // Resolve the path: absolute first, then relative to the project folder so
+    // script-authored paths like "Assets/Worlds/Town.world" just work.
+    std::error_code ec;
+    fs::path srcPath(path);
+    if (!fs::exists(srcPath, ec) || !fs::is_regular_file(srcPath, ec))
+        srcPath = projectPath / path;
+    if (!fs::exists(srcPath, ec) || !fs::is_regular_file(srcPath, ec))
+    {
+        std::cerr << "mergeWorldFile: file not found: " << path << "\n";
+        return false;
+    }
+
+    if (panelGame && panelGame->getPlayState() != GamePlayState::Stopped)
+        panelGame->pressStop();
+
+    // Load through the standalone loader into a throw-away world, then adopt
+    // its scenes and cameras.
+    kWorld *temp = new kWorld();
+    temp->setAssetManager(world->getAssetManager());
+    const bool loaded = temp->loadFromFile(srcPath.string());
+    if (!loaded)
+    {
+        delete temp;
+        return false;
+    }
+
+    std::vector<kScene *> merged = temp->getScenes();
+    if (merged.empty())
+    {
+        delete temp;
+        return false;
+    }
+
+    for (kScene *scene : merged)
+    {
+        if (!scene)
+            continue;
+        scene->setAssetManager(world->getAssetManager());
+        world->addScene(scene, scene->getUuid());
+    }
+    for (kCamera *cam : temp->getCameras())
+        if (cam)
+            world->addCamera(cam, cam->getUuid());
+    // temp owns neither the scenes nor the cameras (its destructor only frees
+    // its own script manager), so deleting it leaves the adopted nodes intact.
+    delete temp;
+
+    // Make sure the adopted objects' script assets are known to the open
+    // world's script manager (the temporary world registered them on its own).
+    kScriptManager *sm = world->getScriptManager();
+    if (sm)
+    {
+        std::function<void(kObject *)> registerScripts = [&](kObject *o)
+        {
+            if (!o)
+                return;
+            for (kScript &comp : o->getScripts())
+            {
+                const kString sid = comp.scriptUuid.empty() ? comp.uuid : comp.scriptUuid;
+                if (sid.empty() || sm->getScriptAsset(sid))
+                    continue;
+                if (!comp.fileName.empty())
+                    sm->registerScriptAsset(sid, comp.fileName);
+            }
+            for (kObject *c : o->getChildren())
+                registerScripts(c);
+        };
+        for (kScene *scene : merged)
+            if (scene && scene->getRootNode())
+                registerScripts(scene->getRootNode());
+    }
+
+    // Show the merged content in the editor.
+    if (merged.front())
+        setScene(merged.front());
+    selectedObject = nullptr;
+    selectedScene = nullptr;
+    selectedObjects.clear();
+    defaultGameCamera = nullptr;
+
+    if (renderer)
+        renderer->setOctreeDirty();
+    if (panelHierarchy)
+        panelHierarchy->refreshList();
+
+    projectSaved = false;
+    refreshWindowTitle();
+    return true;
+}
+
 void Manager::deleteObjectRecursive(kObject *node)
 {
     if (!node)
@@ -5980,6 +6137,45 @@ void Manager::selectProjectAssetByPath(const fs::path &filePath)
         panelProject->pendingSelectUuid = it->second;
         panelProject->triggerRefresh();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shared "Create" menu items (top menu + Project panel context menu)
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief Draws the asset-creation menu items shared by every "Create" menu.
+ *
+ * Both the top Assets > Create menu and the Project panel's right-click Create
+ * menu call this so the two lists can never drift apart again.
+ */
+bool Manager::drawAssetCreateMenuItems()
+{
+    bool created = false;
+    if (ImGui::MenuItem("Folder"))
+        { createNewFolder(); created = true; }
+    if (ImGui::MenuItem("Shader"))
+        { createNewShader(); created = true; }
+    if (ImGui::MenuItem("Raw Shader"))
+        { createNewRawShader(); created = true; }
+    if (ImGui::MenuItem("Material"))
+        { createNewMaterial(); created = true; }
+    if (ImGui::MenuItem("Volume Material"))
+        { createNewVolumeMaterial(); created = true; }
+    if (ImGui::MenuItem("Script"))
+        { createNewScript(); created = true; }
+    if (ImGui::MenuItem("Logic Graph"))
+        { createNewLogicGraph(); created = true; }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Animator"))
+        { createNewAnimator(); created = true; }
+    if (ImGui::MenuItem("Cinematic"))
+        { createNewAnimation(); created = true; }
+    if (ImGui::MenuItem("Particle"))
+        { createNewParticle(); created = true; }
+    if (ImGui::MenuItem("Ingame UI"))
+        { createNewGui(); created = true; }
+    return created;
 }
 
 void Manager::createNewMaterial()
@@ -11949,6 +12145,68 @@ static bool uiScriptIsTypewriterPlayingSelf(int widgetId)
            g_uiScriptManager->isUiTypewriterPlaying(object->getUuid(), widgetId);
 }
 
+// --- UI widget handle script helpers ----------------------------------------
+// kUiText@ / kUiImage@ / ... handles share the kUiWidget backing record; the
+// methods forward to the per-object UI runtime by (objectUuid, widgetId).
+
+template <int KIND>
+static kUiWidget *uiScriptGetWidget(const std::string &target, int widgetId)
+{
+    kObject *object = uiScriptResolveTarget(target);
+    if (!object)
+        return nullptr;
+    return uiScriptWidgetHandle(object->getUuid(), widgetId, KIND);
+}
+
+template <int KIND>
+static kUiWidget *uiScriptGetWidgetSelf(int widgetId)
+{
+    kObject *object = uiScriptSelfObject();
+    if (!object)
+        return nullptr;
+    return uiScriptWidgetHandle(object->getUuid(), widgetId, KIND);
+}
+
+template <int KIND>
+static void registerUiKindFactories(asIScriptEngine *engine, kScriptManager *scriptManager,
+                                    const char *typeName)
+{
+    // "kUiText" -> "getUiText", "kUiImage" -> "getUiImage", ...
+    const std::string base(typeName + 1);
+    const std::string declObj =
+        std::string(typeName) + "@ get" + base + "(const string &in uiObject, int widgetId)";
+    const std::string declSelf =
+        std::string(typeName) + "@ get" + base + "(int widgetId)";
+    if (engine->GetGlobalFunctionByDecl(declObj.c_str()) == nullptr)
+        scriptManager->registerGlobalFunction(declObj, asFUNCTION(uiScriptGetWidget<KIND>));
+    if (engine->GetGlobalFunctionByDecl(declSelf.c_str()) == nullptr)
+        scriptManager->registerGlobalFunction(declSelf, asFUNCTION(uiScriptGetWidgetSelf<KIND>));
+}
+
+static bool uiWidgetScriptSetText(kUiWidget *w, const std::string &text)
+{
+    return w && g_uiScriptManager && !w->objectUuid.empty() &&
+           g_uiScriptManager->setUiWidgetText(w->objectUuid, w->widgetId, text);
+}
+
+static bool uiWidgetScriptPlayTypewriter(kUiWidget *w)
+{
+    return w && g_uiScriptManager && !w->objectUuid.empty() &&
+           g_uiScriptManager->playUiTypewriter(w->objectUuid, w->widgetId);
+}
+
+static bool uiWidgetScriptCompleteTypewriter(kUiWidget *w)
+{
+    return w && g_uiScriptManager && !w->objectUuid.empty() &&
+           g_uiScriptManager->completeUiTypewriter(w->objectUuid, w->widgetId);
+}
+
+static bool uiWidgetScriptIsTypewriterPlaying(kUiWidget *w)
+{
+    return w && g_uiScriptManager && !w->objectUuid.empty() &&
+           g_uiScriptManager->isUiTypewriterPlaying(w->objectUuid, w->widgetId);
+}
+
 void Manager::registerUiScriptFunctions()
 {
     if (!world)
@@ -11983,6 +12241,38 @@ void Manager::registerUiScriptFunctions()
         asFUNCTION(uiScriptIsTypewriterPlaying));
     add("bool isUiTypewriterPlaying(int widgetId)",
         asFUNCTION(uiScriptIsTypewriterPlayingSelf));
+
+    // --- UI widget handle types: methods + per-kind factories ----------------
+    // The handle types themselves are registered by the SDK's
+    // registerScriptBindings(); here we add the editor-side behaviour that
+    // forwards to the live UI runtime, plus getUi<Kind>(...) factories.
+    for (kScriptVarType uit : kScriptUiVarTypes())
+    {
+        const char *tn = kScriptVarTypeUiHandleName(uit);
+        if (!tn || !tn[0])
+            continue;
+        engine->RegisterObjectMethod(tn, "bool setText(const string &in)",
+                                     asFUNCTION(uiWidgetScriptSetText), asCALL_CDECL_OBJFIRST);
+        engine->RegisterObjectMethod(tn, "bool playTypewriter()",
+                                     asFUNCTION(uiWidgetScriptPlayTypewriter), asCALL_CDECL_OBJFIRST);
+        engine->RegisterObjectMethod(tn, "bool completeTypewriter()",
+                                     asFUNCTION(uiWidgetScriptCompleteTypewriter), asCALL_CDECL_OBJFIRST);
+        engine->RegisterObjectMethod(tn, "bool isTypewriterPlaying() const",
+                                     asFUNCTION(uiWidgetScriptIsTypewriterPlaying), asCALL_CDECL_OBJFIRST);
+    }
+
+    registerUiKindFactories<(int)kScriptVarType::UiText>(engine, scriptManager, "kUiText");
+    registerUiKindFactories<(int)kScriptVarType::UiImage>(engine, scriptManager, "kUiImage");
+    registerUiKindFactories<(int)kScriptVarType::UiPanel>(engine, scriptManager, "kUiPanel");
+    registerUiKindFactories<(int)kScriptVarType::UiButton>(engine, scriptManager, "kUiButton");
+    registerUiKindFactories<(int)kScriptVarType::UiSpacer>(engine, scriptManager, "kUiSpacer");
+    registerUiKindFactories<(int)kScriptVarType::UiLine>(engine, scriptManager, "kUiLine");
+    registerUiKindFactories<(int)kScriptVarType::UiScrollView>(engine, scriptManager, "kUiScrollView");
+    registerUiKindFactories<(int)kScriptVarType::UiProgressBar>(engine, scriptManager, "kUiProgressBar");
+    registerUiKindFactories<(int)kScriptVarType::UiToggle>(engine, scriptManager, "kUiToggle");
+    registerUiKindFactories<(int)kScriptVarType::UiSlider>(engine, scriptManager, "kUiSlider");
+    registerUiKindFactories<(int)kScriptVarType::UiInputField>(engine, scriptManager, "kUiInputField");
+    registerUiKindFactories<(int)kScriptVarType::UiParticle>(engine, scriptManager, "kUiParticle");
 }
 
 // Creates a scene object that displays an Ingame UI (.ui) layout in the Game

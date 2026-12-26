@@ -696,6 +696,19 @@ public:
 
     // --- Asset creation -----------------------------------------------------
     void selectProjectAssetByPath(const fs::path &filePath);
+
+    /**
+     * @brief Draws the asset-creation menu items shared by every "Create" menu.
+     *
+     * The top Assets > Create menu and the Project panel's right-click Create
+     * menu both call this so they always offer the same asset types. Must be
+     * called inside an already-open ImGui menu; each item runs the matching
+     * create function (which checks projectOpened itself).
+     *
+     * @return True when an item was activated and an asset was created.
+     */
+    bool drawAssetCreateMenuItems();
+
     void createNewMaterial();
     void createNewVolumeMaterial();
     void createNewFolder();
@@ -772,6 +785,27 @@ public:
     void closeEditor();
     void clearWorld(bool forced = false);
     void resetToFreshWorld();
+
+    /**
+     * @brief Deletes every object in the active game scene (editor Clear Scene).
+     *
+     * Keeps the scene itself (and the editor scene) alive. Play is stopped
+     * first so physics/script runtimes never touch freed objects.
+     */
+    void clearActiveSceneObjects();
+
+    /**
+     * @brief Merges another .world file's scenes into the open world.
+     *
+     * Editor-side implementation of the logic graph's "Merge World" request:
+     * loads the file through the standalone loader into a temporary world and
+     * adopts its scenes and cameras. Relative paths ("Assets/...") resolve
+     * against the project folder.
+     *
+     * @param path Absolute path, project-relative path, or "Assets/..." path.
+     * @return true when at least one scene was merged.
+     */
+    bool mergeWorldFile(const kString &path);
     void deleteObjectRecursive(kObject *node);
     void saveWorld();
     void saveWorldAs(const kString &path);

@@ -22,6 +22,8 @@
 #include "splash_screen.h"
 #include "crashhandler.h"
 
+#include "kemena/kscriptbindings.h" // consumeExitGameRequest() (logic graph Exit Game)
+
 #include <cstdlib>
 #include <cstring>
 
@@ -144,6 +146,10 @@ int main()
 
 	// Create the world and scene
 	kWorld *world = createWorld(assetManager);
+	// The editor routes script-requested world operations (logic graph Open
+	// World / Merge World / Clear World / Clear Scene) itself, so the world
+	// must not apply them behind the editor's back.
+	world->setAutoProcessWorldOps(false);
 	kScene *sceneEditor = world->createScene("_EditorScene_");
 	kScene *scene = world->createScene("Scene");
 
@@ -1157,6 +1163,49 @@ int main()
 				world->fixedUpdateScripts(gameDt);
 				world->updateScripts(gameDt);
 				world->updateParticles(gameDt);
+
+				// ---- Script-requested engine operations ---------------------
+				// Logic graph nodes (Exit Game / Open World / Merge World /
+				// Clear World / Clear Scene) queue requests on the world. The
+				// editor routes them through its own safe paths instead of
+				// letting the SDK mutate the scene graph being edited.
+				if (consumeExitGameRequest())
+					panelGame->pressStop();
+
+				kString worldOpPath;
+				const kWorld::kWorldOp worldOp = world->takePendingWorldOp(worldOpPath);
+				if (worldOp != kWorld::kWorldOp::None)
+				{
+					panelGame->pressStop();
+					switch (worldOp)
+					{
+						case kWorld::kWorldOp::OpenReplace:
+						{
+							// Reuse the editor's streaming world loader (progress
+							// overlay included). Resolve project-relative paths so
+							// "Assets/Worlds/X.world" works from a script.
+							std::error_code ec;
+							std::filesystem::path p(worldOpPath);
+							if (!std::filesystem::exists(p, ec))
+								p = manager->projectPath / worldOpPath;
+							if (std::filesystem::exists(p, ec))
+								manager->requestLoadWorld(p.string());
+							break;
+						}
+						case kWorld::kWorldOp::OpenMerge:
+							manager->mergeWorldFile(worldOpPath);
+							break;
+						case kWorld::kWorldOp::ClearWorld:
+							manager->clearWorld(true);
+							manager->resetToFreshWorld();
+							break;
+						case kWorld::kWorldOp::ClearScene:
+							manager->clearActiveSceneObjects();
+							break;
+						default:
+							break;
+					}
+				}
 			}
 
 			// Advance .animator controllers (no-op when stopped; frozen

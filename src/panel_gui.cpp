@@ -162,7 +162,8 @@ static GuiWidgetType widgetTypeFromKey(const std::string& key)
 static const char* kAnchorNames[] = {
     "Top Left", "Top", "Top Right",
     "Middle Left", "Center", "Middle Right",
-    "Bottom Left", "Bottom", "Bottom Right"
+    "Bottom Left", "Bottom", "Bottom Right",
+    "Stretch Horizontal", "Stretch Vertical", "Stretch All"
 };
 static const char* kTextAlignNames[] = { "Left", "Center", "Right" };
 static const char* kImageModeNames[] = { "Simple", "Sliced", "Tiled", "Filled" };
@@ -1035,6 +1036,10 @@ nlohmann::json GuiLayout::toJson() const
         jw["x"] = w.x; jw["y"] = w.y;
         jw["width"] = w.width; jw["height"] = w.height;
         jw["anchor"] = (int)w.anchor;
+        jw["offsetLeft"]   = w.offsetLeft;
+        jw["offsetRight"]  = w.offsetRight;
+        jw["offsetTop"]    = w.offsetTop;
+        jw["offsetBottom"] = w.offsetBottom;
         jw["rotation"] = w.rotation;
         jw["scale"] = w.scale;
         jw["shearX"] = w.shearX;
@@ -1208,7 +1213,11 @@ void GuiLayout::fromJson(const nlohmann::json& j)
 
             w.x = jw.value("x", 0.0f); w.y = jw.value("y", 0.0f);
             w.width = jw.value("width", 200.0f); w.height = jw.value("height", 100.0f);
-            w.anchor = (GuiAnchor)ImClamp(jw.value("anchor", 0), 0, 8);
+            w.anchor = (GuiAnchor)ImClamp(jw.value("anchor", 0), 0, 11);
+            w.offsetLeft   = jw.value("offsetLeft", 0.0f);
+            w.offsetRight  = jw.value("offsetRight", 0.0f);
+            w.offsetTop    = jw.value("offsetTop", 0.0f);
+            w.offsetBottom = jw.value("offsetBottom", 0.0f);
             w.rotation = jw.value("rotation", 0.0f);
             w.scale = jw.value("scale", 1.0f);
             w.shearX = ImClamp(jw.value("shearX", 0.0f), -89.0f, 89.0f);
@@ -1524,23 +1533,110 @@ void PanelGui::saveLayoutAs()
 // Geometry
 // ===========================================================================
 
+// Anchor fractions of a widget: 0 = left/top, 0.5 = centre, 1 = right/bottom.
+// Stretch anchors ignore the fraction on their stretched axis(es); the
+// remaining axis behaves like TopLeft (0), i.e. top for a horizontal stretch
+// and left for a vertical one.
+static ImVec2 anchorFractions(GuiAnchor anchor)
+{
+    switch (anchor)
+    {
+        case GuiAnchor::TopLeft:      return ImVec2(0.0f, 0.0f);
+        case GuiAnchor::Top:          return ImVec2(0.5f, 0.0f);
+        case GuiAnchor::TopRight:     return ImVec2(1.0f, 0.0f);
+        case GuiAnchor::MiddleLeft:   return ImVec2(0.0f, 0.5f);
+        case GuiAnchor::MiddleCenter: return ImVec2(0.5f, 0.5f);
+        case GuiAnchor::MiddleRight:  return ImVec2(1.0f, 0.5f);
+        case GuiAnchor::BottomLeft:   return ImVec2(0.0f, 1.0f);
+        case GuiAnchor::Bottom:       return ImVec2(0.5f, 1.0f);
+        case GuiAnchor::BottomRight:  return ImVec2(1.0f, 1.0f);
+        case GuiAnchor::StretchHorizontal:
+        case GuiAnchor::StretchVertical:
+        case GuiAnchor::StretchAll:   return ImVec2(0.0f, 0.0f);
+    }
+    return ImVec2(0.0f, 0.0f);
+}
+
+/** @brief True when the anchor stretches the widget along X (fills parent width). */
+static bool guiAnchorStretchX(GuiAnchor anchor)
+{
+    return anchor == GuiAnchor::StretchHorizontal || anchor == GuiAnchor::StretchAll;
+}
+
+/** @brief True when the anchor stretches the widget along Y (fills parent height). */
+static bool guiAnchorStretchY(GuiAnchor anchor)
+{
+    return anchor == GuiAnchor::StretchVertical || anchor == GuiAnchor::StretchAll;
+}
+
+/**
+ * @brief Resolve a widget's rectangle inside its parent's rectangle.
+ *
+ * Every argument and output uses one consistent space: reference units for the
+ * editor preview, pixels for the runtime viewport. @p scaleX / @p scaleY convert
+ * the authored reference-unit offsets and sizes into that space, which is how
+ * the runtime stretches a layout to a different aspect ratio per axis.
+ *
+ * A stretch anchor ignores the authored size on the stretched axis(es): the
+ * widget fills the parent rect there and the offsetLeft/Right/Top/Bottom margins
+ * pull its edges inward. Because root widgets' parent rect is the canvas in the
+ * editor and the whole viewport at runtime, a stretched root widget tracks the
+ * viewport as it resizes.
+ *
+ * @param effX,effY Post-override position offsets (reference units).
+ */
+static void guiResolveWidgetRect(const GuiWidget& w, ImVec2 parentPos, ImVec2 parentSize,
+                                 float effX, float effY, float scaleX, float scaleY,
+                                 ImVec2& outP0, ImVec2& outP1)
+{
+    const ImVec2 af = anchorFractions(w.anchor);
+
+    float left, right, top, bottom;
+    if (guiAnchorStretchX(w.anchor))
+    {
+        left  = w.offsetLeft * scaleX;
+        right = parentSize.x - w.offsetRight * scaleX;
+        // Negative margins collapse the widget instead of inverting it.
+        if (right < left) right = left;
+    }
+    else
+    {
+        const float width = w.width * scaleX;
+        left  = af.x * parentSize.x + effX * scaleX - af.x * width;
+        right = left + width;
+    }
+
+    if (guiAnchorStretchY(w.anchor))
+    {
+        top    = w.offsetTop * scaleY;
+        bottom = parentSize.y - w.offsetBottom * scaleY;
+        if (bottom < top) bottom = top;
+    }
+    else
+    {
+        const float height = w.height * scaleY;
+        top    = af.y * parentSize.y + effY * scaleY - af.y * height;
+        bottom = top + height;
+    }
+
+    outP0 = ImVec2(parentPos.x + left, parentPos.y + top);
+    outP1 = ImVec2(parentPos.x + right, parentPos.y + bottom);
+}
+
+void PanelGui::widgetRefRect(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 parentSize,
+                             ImVec2& outPos, ImVec2& outSize) const
+{
+    ImVec2 p0, p1;
+    guiResolveWidgetRect(w, parentRefPos, parentSize, w.x, w.y, 1.0f, 1.0f, p0, p1);
+    outPos  = p0;
+    outSize = ImVec2(p1.x - p0.x, p1.y - p0.y);
+}
+
 ImVec2 PanelGui::widgetRefPos(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 parentSize) const
 {
-    float ax = 0.0f, ay = 0.0f;
-    switch (w.anchor)
-    {
-        case GuiAnchor::TopLeft:      ax = 0.0f; ay = 0.0f; break;
-        case GuiAnchor::Top:          ax = 0.5f; ay = 0.0f; break;
-        case GuiAnchor::TopRight:     ax = 1.0f; ay = 0.0f; break;
-        case GuiAnchor::MiddleLeft:   ax = 0.0f; ay = 0.5f; break;
-        case GuiAnchor::MiddleCenter: ax = 0.5f; ay = 0.5f; break;
-        case GuiAnchor::MiddleRight:  ax = 1.0f; ay = 0.5f; break;
-        case GuiAnchor::BottomLeft:   ax = 0.0f; ay = 1.0f; break;
-        case GuiAnchor::Bottom:       ax = 0.5f; ay = 1.0f; break;
-        case GuiAnchor::BottomRight:  ax = 1.0f; ay = 1.0f; break;
-    }
-    return ImVec2(parentRefPos.x + ax * parentSize.x + w.x - ax * w.width,
-                  parentRefPos.y + ay * parentSize.y + w.y - ay * w.height);
+    ImVec2 pos, size;
+    widgetRefRect(w, parentRefPos, parentSize, pos, size);
+    return pos;
 }
 
 // ===========================================================================
@@ -2311,9 +2407,10 @@ void PanelGui::drawWidget(ImDrawList* dl, const GuiWidget& w,
     const int vtxBegin = dl->VtxBuffer.Size;
 
     const float scale = previewScale;
-    const ImVec2 refPos = widgetRefPos(w, parentRefPos, parentSize);
+    ImVec2 refPos, refSize;
+    widgetRefRect(w, parentRefPos, parentSize, refPos, refSize);
     const ImVec2 p0 = refToScreen(refPos);
-    const ImVec2 p1 = refToScreen(ImVec2(refPos.x + w.width, refPos.y + w.height));
+    const ImVec2 p1 = refToScreen(ImVec2(refPos.x + refSize.x, refPos.y + refSize.y));
 
     // Rotation/scale/shear pivot the widget rectangle about its own centre; the
     // accumulated transform lets clip rects stay in sync with the geometry.
@@ -2568,13 +2665,15 @@ void PanelGui::drawWidget(ImDrawList* dl, const GuiWidget& w,
             if (w.vertical)
             {
                 float cx = (p0.x + p1.x) * 0.5f;
-                float t = ImMax(1.0f, w.width * scale);
+                // Thickness is the resolved width so a horizontally stretched
+                // line keeps its authored thickness.
+                float t = ImMax(1.0f, p1.x - p0.x);
                 dl->AddRectFilled(ImVec2(cx - t * 0.5f, p0.y), ImVec2(cx + t * 0.5f, p1.y), c);
             }
             else
             {
                 float cy = (p0.y + p1.y) * 0.5f;
-                float t = ImMax(1.0f, w.height * scale);
+                float t = ImMax(1.0f, p1.y - p0.y);
                 dl->AddRectFilled(ImVec2(p0.x, cy - t * 0.5f), ImVec2(p1.x, cy + t * 0.5f), c);
             }
             break;
@@ -2696,9 +2795,10 @@ int PanelGui::hitTestWidgets(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 par
 {
     if (!w.visible) return -1;
 
-    const ImVec2 refPos = widgetRefPos(w, parentRefPos, parentSize);
+    ImVec2 refPos, refSize;
+    widgetRefRect(w, parentRefPos, parentSize, refPos, refSize);
     const ImVec2 p0 = refToScreen(refPos);
-    const ImVec2 p1 = refToScreen(ImVec2(refPos.x + w.width, refPos.y + w.height));
+    const ImVec2 p1 = refToScreen(ImVec2(refPos.x + refSize.x, refPos.y + refSize.y));
 
     // Mirror the draw path: this widget's own rotation/scale/shear/tilt is applied
     // about the rect centre, on top of the transform inherited from its ancestors.
@@ -2713,7 +2813,7 @@ int PanelGui::hitTestWidgets(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 par
     {
         if (const GuiWidget* child = layout.findWidget(*it))
         {
-            int hit = hitTestWidgets(*child, refPos, ImVec2(w.width, w.height), mouse, ownXf);
+            int hit = hitTestWidgets(*child, refPos, refSize, mouse, ownXf);
             if (hit >= 0) return hit;
         }
     }
@@ -2806,9 +2906,10 @@ void PanelGui::drawPreview()
                        bool hasClip, ImVec2 clipMin, ImVec2 clipMax)
     {
         if (!w.visible) return;
-        const ImVec2 refPos = widgetRefPos(w, parentRefPos, parentSize);
+        ImVec2 refPos, refSize;
+        widgetRefRect(w, parentRefPos, parentSize, refPos, refSize);
         const ImVec2 p0 = refToScreen(refPos);
-        const ImVec2 p1 = refToScreen(ImVec2(refPos.x + w.width, refPos.y + w.height));
+        const ImVec2 p1 = refToScreen(ImVec2(refPos.x + refSize.x, refPos.y + refSize.y));
         const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
         const bool transformed = hasGuiTransform(w) || !isIdentityXf(accWorld);
         const GuiAffine ownXf = accWorld.compose(
@@ -2853,13 +2954,13 @@ void PanelGui::drawPreview()
         if (w.type == GuiWidgetType::ScrollView)
         {
             if (w.scrollDirection != GuiScrollDirection::Horizontal)
-                childParentPos.y -= w.scrollPosition * w.height * 0.5f;
+                childParentPos.y -= w.scrollPosition * refSize.y * 0.5f;
             if (w.scrollDirection != GuiScrollDirection::Vertical)
-                childParentPos.x -= w.scrollPosition * w.width * 0.5f;
+                childParentPos.x -= w.scrollPosition * refSize.x * 0.5f;
         }
         for (int cid : w.children)
             if (const GuiWidget* child = layout.findWidget(cid))
-                collectItems(*child, childParentPos, ImVec2(w.width, w.height),
+                collectItems(*child, childParentPos, refSize,
                              ownXf, effOpacity, childClip, cmin, cmax);
     };
     for (int rid : layout.rootIds())
@@ -2962,8 +3063,14 @@ void PanelGui::drawPreview()
         if (GuiWidget* w = layout.findWidget(selectedWidget))
         {
             float s = (previewScale > 0.0f) ? previewScale : 1.0f;
-            w->x += mdelta.x / s;
-            w->y += mdelta.y / s;
+            const float dx = mdelta.x / s;
+            const float dy = mdelta.y / s;
+            // A stretched axis has no free position: dragging it edits the
+            // leading edge offset so the trailing edge stays put.
+            if (guiAnchorStretchX(w->anchor)) w->offsetLeft += dx;
+            else                              w->x += dx;
+            if (guiAnchorStretchY(w->anchor)) w->offsetTop += dy;
+            else                              w->y += dy;
             layout.dirty = true;
         }
     }
@@ -3302,7 +3409,7 @@ void PanelGui::drawTexturePickerPopup()
                 const float cellW = thumb + 12.0f;
                 const float cellH = thumb + ImGui::GetTextLineHeightWithSpacing() + 6.0f;
                 float availw = ImGui::GetContentRegionAvail().x;
-                int cols = std::max(1, (int)(availw / cellW));
+                int cols = ImMax(1, (int)(availw / cellW));
                 int col = 0;
 
                 for (const auto& e : entries)
@@ -4470,18 +4577,67 @@ void PanelGui::drawSelectedInspector()
             w->anchor = (GuiAnchor)anchor;
             layout.dirty = true;
         }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Which point of the parent (the viewport for root widgets) the widget is\n"
+                              "placed from. Stretch anchors make the widget fill the parent on the\n"
+                              "stretched axis(es); the Left/Right/Top/Bottom offsets inset its edges.");
 
-        float xy[2] = { w->x, w->y };
-        if (ImGui::DragFloat2("Position", xy, 1.0f))
+        // Stretch anchors derive their size from the parent (the viewport for
+        // root widgets), so the stretched axis(es) are driven by edge offsets
+        // while any unstretched axis keeps the plain Position/Size controls.
+        const bool stretchX = guiAnchorStretchX(w->anchor);
+        const bool stretchY = guiAnchorStretchY(w->anchor);
+        if (!stretchX && !stretchY)
         {
-            w->x = xy[0]; w->y = xy[1];
-            layout.dirty = true;
+            float xy[2] = { w->x, w->y };
+            if (ImGui::DragFloat2("Position", xy, 1.0f))
+            {
+                w->x = xy[0]; w->y = xy[1];
+                layout.dirty = true;
+            }
+            float wh[2] = { w->width, w->height };
+            if (ImGui::DragFloat2("Size", wh, 1.0f, 0.0f, 20000.0f))
+            {
+                w->width = wh[0]; w->height = wh[1];
+                layout.dirty = true;
+            }
         }
-        float wh[2] = { w->width, w->height };
-        if (ImGui::DragFloat2("Size", wh, 1.0f, 0.0f, 20000.0f))
+        else
         {
-            w->width = wh[0]; w->height = wh[1];
-            layout.dirty = true;
+            if (stretchX)
+            {
+                if (ImGui::DragFloat("Left Offset", &w->offsetLeft, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Distance from the parent's left edge.");
+                if (ImGui::DragFloat("Right Offset", &w->offsetRight, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Distance from the parent's right edge.");
+            }
+            if (stretchY)
+            {
+                if (ImGui::DragFloat("Top Offset", &w->offsetTop, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Distance from the parent's top edge.");
+                if (ImGui::DragFloat("Bottom Offset", &w->offsetBottom, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Distance from the parent's bottom edge.");
+            }
+            if (!stretchX)
+            {
+                if (ImGui::DragFloat("Position X", &w->x, 1.0f)) layout.dirty = true;
+                if (ImGui::DragFloat("Width", &w->width, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+            }
+            if (!stretchY)
+            {
+                if (ImGui::DragFloat("Position Y", &w->y, 1.0f)) layout.dirty = true;
+                if (ImGui::DragFloat("Height", &w->height, 1.0f, 0.0f, 20000.0f))
+                    layout.dirty = true;
+            }
         }
         if (ImGui::DragFloat("Rotation", &w->rotation, 0.5f, -360.0f, 360.0f, "%.1f deg"))
             layout.dirty = true;
@@ -5146,24 +5302,6 @@ bool loadGuiLayoutFromFile(const std::string& path, GuiLayout& outLayout)
     }
 }
 
-// Anchor fractions of a widget: 0 = left/top, 0.5 = centre, 1 = right/bottom.
-static ImVec2 anchorFractions(GuiAnchor anchor)
-{
-    switch (anchor)
-    {
-        case GuiAnchor::TopLeft:      return ImVec2(0.0f, 0.0f);
-        case GuiAnchor::Top:          return ImVec2(0.5f, 0.0f);
-        case GuiAnchor::TopRight:     return ImVec2(1.0f, 0.0f);
-        case GuiAnchor::MiddleLeft:   return ImVec2(0.0f, 0.5f);
-        case GuiAnchor::MiddleCenter: return ImVec2(0.5f, 0.5f);
-        case GuiAnchor::MiddleRight:  return ImVec2(1.0f, 0.5f);
-        case GuiAnchor::BottomLeft:   return ImVec2(0.0f, 1.0f);
-        case GuiAnchor::Bottom:       return ImVec2(0.5f, 1.0f);
-        case GuiAnchor::BottomRight:  return ImVec2(1.0f, 1.0f);
-    }
-    return ImVec2(0.0f, 0.0f);
-}
-
 // Recursive runtime widget painter (no interaction, no selection UI).
 //
 // Layout rule — the .ui's reference canvas is only an authoring guide: at
@@ -5174,6 +5312,9 @@ static ImVec2 anchorFractions(GuiAnchor anchor)
 //     bottom-right really lands in the bottom-right corner of the viewport.
 //   * SIZES scale per axis with the same factors, so a full-screen panel really
 //     covers the viewport even when its aspect ratio differs from the reference.
+//   * STRETCH anchors bypass both: the widget fills the parent rect on the
+//     stretched axis(es) minus its edge offsets, so a root widget tracks the
+//     viewport size directly.
 // ---------------------------------------------------------------------------
 // Animated widget overrides (cinematic UI tracks)
 // ---------------------------------------------------------------------------
@@ -5327,15 +5468,20 @@ static void renderGuiWidgetRuntime(ImDrawList* dl, const GuiWidget& w,
     // thickness, font size), averaged over the two axes.
     const float scale = (scaleX + scaleY) * 0.5f;
 
-    // Widget rect tracks the destination along each axis. Scaling both axes
-    // independently is what lets a right/bottom anchored widget reach the real
-    // viewport edge instead of stopping at the letterbox of the saved ratio.
-    const ImVec2 size(w.width * scaleX, w.height * scaleY);
+    // Resolve the widget rect: fixed anchors scale the authored size per axis
+    // (what lets a right/bottom anchored widget reach the real viewport edge
+    // instead of stopping at the letterbox of the saved ratio), while stretch
+    // anchors fill the parent (the viewport for root widgets) minus their edge
+    // offsets.
+    ImVec2 p0, p1;
+    guiResolveWidgetRect(w, parentPxMin, parentPxSize, eff.x, eff.y, scaleX, scaleY, p0, p1);
+    const ImVec2 size(p1.x - p0.x, p1.y - p0.y);
 
-    const ImVec2 af = anchorFractions(w.anchor);
-    const ImVec2 p0(parentPxMin.x + af.x * parentPxSize.x + eff.x * scaleX - af.x * size.x,
-                    parentPxMin.y + af.y * parentPxSize.y + eff.y * scaleY - af.y * size.y);
-    const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+    // Widget size in reference units for detail sizes (corner radii, borders,
+    // line thickness, image boxes). Stretched axes take their extent from the
+    // resolved rect so those details follow the stretch as well.
+    const ImVec2 refSize(guiAnchorStretchX(w.anchor) ? size.x / scaleX : w.width,
+                         guiAnchorStretchY(w.anchor) ? size.y / scaleY : w.height);
 
     const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
     const bool localTransformed = eff.rotation != 0.0f || eff.scale != 1.0f ||
@@ -5568,8 +5714,8 @@ static void renderGuiWidgetRuntime(ImDrawList* dl, const GuiWidget& w,
                     if (w.imageFit == GuiImageFit::Fill)
                     {
                         const float k  = ImMin(scaleX, scaleY);
-                        const float bw = w.width * k;
-                        const float bh = w.height * k;
+                        const float bw = refSize.x * k;
+                        const float bh = refSize.y * k;
                         boxMin = ImVec2((p0.x + p1.x) * 0.5f - bw * 0.5f,
                                         (p0.y + p1.y) * 0.5f - bh * 0.5f);
                         boxMax = ImVec2(boxMin.x + bw, boxMin.y + bh);
@@ -5600,13 +5746,13 @@ static void renderGuiWidgetRuntime(ImDrawList* dl, const GuiWidget& w,
             if (w.vertical)
             {
                 float cx = (p0.x + p1.x) * 0.5f;
-                float t = ImMax(1.0f, w.width * scale);
+                float t = ImMax(1.0f, refSize.x * scale);
                 dl->AddRectFilled(ImVec2(cx - t * 0.5f, p0.y), ImVec2(cx + t * 0.5f, p1.y), c);
             }
             else
             {
                 float cy = (p0.y + p1.y) * 0.5f;
-                float t = ImMax(1.0f, w.height * scale);
+                float t = ImMax(1.0f, refSize.y * scale);
                 dl->AddRectFilled(ImVec2(p0.x, cy - t * 0.5f), ImVec2(p1.x, cy + t * 0.5f), c);
             }
             break;
@@ -5770,11 +5916,9 @@ void renderGuiLayout(ImDrawList* dl, const GuiLayout& layout, ImVec2 rectMin, Im
         if (guiResolveFlipbookCrop(w, eff.hasFrame, eff.frame,
                                    clock ? clock->time : 0.0f, eff.crop))
             eff.hasCrop = true;
-        const ImVec2 size(w.width * scaleX, w.height * scaleY);
-        const ImVec2 af = anchorFractions(w.anchor);
-        const ImVec2 p0(parentPxMin.x + af.x * parentPxSize.x + eff.x * scaleX - af.x * size.x,
-                        parentPxMin.y + af.y * parentPxSize.y + eff.y * scaleY - af.y * size.y);
-        const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+        ImVec2 p0, p1;
+        guiResolveWidgetRect(w, parentPxMin, parentPxSize, eff.x, eff.y, scaleX, scaleY, p0, p1);
+        const ImVec2 size(p1.x - p0.x, p1.y - p0.y);
         const ImVec2 pivot((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
         const bool localTransformed = eff.rotation != 0.0f || eff.scale != 1.0f ||
                                       w.shearX != 0.0f || w.shearY != 0.0f ||

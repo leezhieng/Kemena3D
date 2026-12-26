@@ -955,29 +955,9 @@ void MainMenu::draw(kWindow *window, ShowPanel &showPanel)
 		{
 			if (ImGui::BeginMenu("Create", manager->projectOpened))
 			{
-				if (ImGui::MenuItem("Folder"))
-					manager->createNewFolder();
-				if (ImGui::MenuItem("Shader"))
-					manager->createNewShader();
-				if (ImGui::MenuItem("Raw Shader"))
-					manager->createNewRawShader();
-				if (ImGui::MenuItem("Material"))
-					manager->createNewMaterial();
-				if (ImGui::MenuItem("Volume Material"))
-					manager->createNewVolumeMaterial();
-				if (ImGui::MenuItem("Script"))
-					manager->createNewScript();
-				if (ImGui::MenuItem("Logic Graph"))
-					manager->createNewLogicGraph();
-				ImGui::Separator();
-				if (ImGui::MenuItem("Animator"))
-					manager->createNewAnimator();
-				if (ImGui::MenuItem("Cinematic"))
-					manager->createNewAnimation();
-				if (ImGui::MenuItem("Particle"))
-					manager->createNewParticle();
-				if (ImGui::MenuItem("Ingame UI"))
-					manager->createNewGui();
+				// Shared with the Project panel's right-click Create menu so both
+				// always offer the same asset types.
+				manager->drawAssetCreateMenuItems();
 				ImGui::EndMenu();
 			}
 			if (gui->menuItem("Show In Explorer", "", false, manager->projectOpened))

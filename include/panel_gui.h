@@ -55,12 +55,21 @@ const std::vector<GuiWidgetType>& guiWidgetTypes();
 
 /**
  * @brief Where a widget anchors inside its parent's (or the canvas') rect.
+ *
+ * The first nine anchors place the widget at a fixed point of the parent and
+ * keep its authored size. The last three are *stretch* anchors: the widget
+ * fills the parent (at runtime, the whole viewport) on the stretched axis(es)
+ * and GuiWidget::offsetLeft/Right/Top/Bottom pull its edges inward, so a
+ * stretched widget follows the viewport as it resizes.
  */
 enum class GuiAnchor
 {
     TopLeft, Top, TopRight,
     MiddleLeft, MiddleCenter, MiddleRight,
-    BottomLeft, Bottom, BottomRight
+    BottomLeft, Bottom, BottomRight,
+    StretchHorizontal,  ///< Fill the parent's width; Y behaves like Top (uses y/height).
+    StretchVertical,    ///< Fill the parent's height; X behaves like TopLeft (uses x/width).
+    StretchAll          ///< Fill the parent on both axes (all four edge offsets apply).
 };
 
 /** @brief Horizontal alignment of a widget's text. */
@@ -245,9 +254,16 @@ struct GuiWidget
     // --- Layout -----------------------------------------------------------
     float x        = 0.0f;   ///< Position along X (relative to the anchor point).
     float y        = 0.0f;   ///< Position along Y (relative to the anchor point).
-    float width    = 200.0f; ///< Width in reference units.
-    float height   = 100.0f; ///< Height in reference units.
+    float width    = 200.0f; ///< Width in reference units (ignored on a stretched axis).
+    float height   = 100.0f; ///< Height in reference units (ignored on a stretched axis).
     GuiAnchor anchor = GuiAnchor::TopLeft; ///< Anchor used to place the widget.
+
+    // --- Stretch margins (Stretch* anchors only) ---------------------------
+    float offsetLeft   = 0.0f; ///< Inward margin from the parent's left edge.
+    float offsetRight  = 0.0f; ///< Inward margin from the parent's right edge.
+    float offsetTop    = 0.0f; ///< Inward margin from the parent's top edge.
+    float offsetBottom = 0.0f; ///< Inward margin from the parent's bottom edge.
+
     float rotation = 0.0f;   ///< Rotation in degrees about the widget centre.
     float scale    = 1.0f;   ///< Uniform content/local scale.
     float shearX   = 0.0f;   ///< Horizontal shear/skew in degrees (children follow).
@@ -536,6 +552,18 @@ private:
 
     /** @brief Compute a widget's top-left in reference space, honouring its anchor. */
     ImVec2 widgetRefPos(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 parentSize) const;
+
+    /**
+     * @brief Compute a widget's rect in reference space, honouring its anchor.
+     *
+     * Stretch anchors derive the size from the parent size minus the widget's
+     * edge margins, so the resolved size can differ from width/height.
+     *
+     * @param outPos  Receives the top-left corner in reference space.
+     * @param outSize Receives the resolved size in reference space.
+     */
+    void widgetRefRect(const GuiWidget& w, ImVec2 parentRefPos, ImVec2 parentSize,
+                       ImVec2& outPos, ImVec2& outSize) const;
 
     /** @brief Convert a reference-space point to screen space using the cached preview transform. */
     ImVec2 refToScreen(ImVec2 ref) const
